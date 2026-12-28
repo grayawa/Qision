@@ -598,6 +598,11 @@ func TestApplyCodePatches(t *testing.T) {
 	}
 	activePatches[1] = codePatch{addr: 0x20040, expect: []uint32{0x22222222, 0x33333333}, words: []uint32{0xBBBBBBBB, 0xCCCCCCCC}}
 
+	activePatches = []codePatch{
+		{addr: 0x10040, expect: []uint32{0x11111111}, words: []uint32{0xAAAAAAAA}},
+		{addr: 0x20040, expect: []uint32{0x22222222, 0x33333333}, words: []uint32{0xBBBBBBBB, 0xCCCCCCCC}},
+	}
+
 	// What a cache with a list of its own replaced, for ikernel to put back for a GPU.
 	reset("5d2c3c24243038ad87c8de1e45cab89c")
 	b = patchCacheFile(0x48)

@@ -894,8 +894,8 @@ func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 	if err := os.MkdirAll(disks, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Existing non-empty disk0s1 lets makeDisk return without invoking ikernel.
-	if err := os.WriteFile(filepath.Join(disks, "disk0s1"), []byte("x"), 0o644); err != nil {
+	// Existing formatted disk0s1 lets makeDisk return without invoking ikernel.
+	if err := os.WriteFile(filepath.Join(disks, "disk0s1"), append(make([]byte, 32), "NXSB"...), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	sysDir := filepath.Join(root, "System/Library/CoreServices")
@@ -1116,7 +1116,7 @@ func TestPrepareDataMalformedManagedGlobalPrefs(t *testing.T) {
 		if err := os.MkdirAll(disks, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(disks, "disk0s1"), []byte{1}, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(disks, "disk0s1"), append(make([]byte, 32), "NXSB"...), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		sysVer := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
@@ -1143,7 +1143,7 @@ func TestPrepareDataMalformedManagedGlobalPrefs(t *testing.T) {
 		if err := os.WriteFile(path, bad, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := prepareData(root, "", false, "no"); err != nil {
+		if err := prepareData(root, "", false, "no", diskForBoot); err != nil {
 			t.Fatalf("prepareData failed on malformed prefs %q: %v", bad, err)
 		}
 		if got, err := os.ReadFile(path); err != nil || string(got) != string(bad) {
@@ -1164,7 +1164,7 @@ func TestPrepareDataMalformedManagedGlobalPrefs(t *testing.T) {
 	if err := os.Mkdir(path, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := prepareData(root, "", false, "no"); err == nil {
+	if err := prepareData(root, "", false, "no", diskForBoot); err == nil {
 		t.Fatal("prepareData succeeded when .GlobalPreferences.plist is a directory")
 	} else if errors.Is(err, errMalformedManagedGlobalPrefs) {
 		t.Fatalf("I/O error was misclassified as malformed: %v", err)

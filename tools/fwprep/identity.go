@@ -56,6 +56,8 @@ func writeIdentity(dir string, dt *dtNode) error {
 	}
 	if strings.HasPrefix(model, "iPad") {
 		lines = append(lines, "hostname=iPad")
+	} else if isVisionModel(model) {
+		lines = append(lines, "hostname="+visionHostname)
 	}
 	var sv struct {
 		ProductVersion      string

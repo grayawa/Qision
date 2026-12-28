@@ -987,6 +987,7 @@ func jobCmd(args []string) (result error) {
 	carPlay := fl.Bool("carplay", false, "restore the iPhone's CarPlay services on demand")
 	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
 	islandFill := fl.String("island-fill", "", "yes or no: draw the idle Dynamic Island pill in SpringBoard; empty: leave it")
+	fast := fl.Bool("vision-90hz", false, "visionOS: wakeboardd's V201 compositor at 90 a second, not 60")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
@@ -1050,6 +1051,67 @@ func jobCmd(args []string) (result error) {
 		}
 		return refreshMacDefaultWallpaper(*root)
 	}
+	// visionOS keeps the firmware's jobs but for its own disabled ones (vision.go); what
+	// launchd set aside at the last boot is cleared as on iOS. Its cache patches and its
+	// executables' patches are brought up to date as on iOS.
+	//
+	// An error is of a step visionOS cannot do without, and the app does not start it then
+	// (docs/vision/starting.md, "When a start fails", has the list). Any other is a line on stderr,
+	// which the app puts into its log.
+	if keepsFirmwareLaunchd(*root) {
+		clearSetAside(*root)
+		if err := pruneVisionLaunchd(*root); err != nil {
+			return err
+		}
+		if err := refreshCachePatches(*root); err != nil {
+			return err
+		}
+		if err := noteFirmwareApps(*root, nil); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot list the firmware's own apps: %v\n", err)
+		}
+		if err := seedVisionAudioBlockSize(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set Virtual Audio's block size: %v\n", err)
+		}
+		if err := installVisionSpeakerGraph(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot install the speaker graph: %v\n", err)
+		}
+		if err := seedVisionShellPrefs(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set SurfBoard's managed preferences: %v\n", err)
+		}
+		if err := seedVisionAssistantPrefs(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set assistantd's managed preferences: %v\n", err)
+		}
+		if err := seedVisionRenderPrefs(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set RealitySimulation's managed preferences: %v\n", err)
+		}
+		if err := setVisionWornPref(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot say how visionOS learns that the headset is worn: %v\n", err)
+		}
+		if err := seedVisionPipelinePrefs(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set backboardd's managed preferences: %v\n", err)
+		}
+		if err := syncVisionTextPref(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot say how sharp visionOS draws text: %v\n", err)
+		}
+		if err := seedVisionFrameLimit(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set wakeboardd's frame limit: %v\n", err)
+		}
+		if err := seedVisionBootLogo(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot say when wakeboardd shows the logo: %v\n", err)
+		}
+		if err := syncVisionClock(*root, *fast); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set wakeboardd's rate: %v\n", err)
+		}
+		// The executables' patches and this one are the job's error, once the rest is done.
+		compositeErr := installVisionComposite(*root)
+		if compositeErr != nil {
+			compositeErr = fmt.Errorf("cannot put our composite into wakeboardd's library: %w", compositeErr)
+		}
+		if err := seedVisionCalibrationPrefs(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set cvcalibrationd's defaults: %v\n", err)
+		}
+		return errors.Join(patchRootFiles(*root), compositeErr)
+	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written (pruneLaunchdCache does nothing
@@ -1109,6 +1171,9 @@ func jobCmd(args []string) (result error) {
 		return errors.Join(packagesErr, stageErr, jobErr)
 	}
 	if err := refreshCachePatches(*root); err != nil {
+		return errors.Join(err, ensureOwnJobs(*root))
+	}
+	if err := patchRootFiles(*root); err != nil {
 		return errors.Join(err, ensureOwnJobs(*root))
 	}
 	if err := refreshSoftPacga(*root, pacgaByCore); err != nil {

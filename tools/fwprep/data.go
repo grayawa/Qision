@@ -25,7 +25,7 @@ import (
 // a root that has booted (scripts/prepare-data.sh runs it before every boot from a
 // computer): what the system has made since is kept, except where it says otherwise.
 // lockscreen leaves the phone's lock screen as the firmware has it.
-func prepareData(root, ikernel string, lockscreen bool, islandFill string) error {
+func prepareData(root, ikernel string, lockscreen bool, islandFill string, use diskUse) error {
 	v := filepath.Join(root, "private/var")
 	devID, err := ensureDeviceIdentity(root)
 	if err != nil {
@@ -58,7 +58,7 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 		return err
 	}
 
-	if err := makeDisk(root, ikernel); err != nil {
+	if err := makeDisk(root, ikernel, use); err != nil {
 		return err
 	}
 
@@ -136,6 +136,9 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 	}
 	if err := markMigrated(root, v); err != nil {
 		return err
+	}
+	if keepsFirmwareLaunchd(root) {
+		return pruneVisionLaunchd(root) // vision.go
 	}
 	if err := pruneLaunchdCache(root); err != nil {
 		return err
@@ -413,6 +416,7 @@ func stageSystemApps(root string) error {
 	var existing map[string]string
 	var indexErr error
 	indexChecked := false
+	var firmware []string // the containers its apps went into (firmware_apps.go)
 	stage := func(src string, replace bool) error {
 		bundleID, err := appBundleID(src)
 		if err != nil {
@@ -432,7 +436,13 @@ func stageSystemApps(root string) error {
 		if existing == nil {
 			existing = existingBundleContainers(bundles)
 		}
-		return stageIntoBundleContainer(src, bundles, bundleID, existing, replace)
+		dir, had := existing[bundleID]
+		kept := had && !replace && hasAppBundle(dir) // an app that is there already stays; whose it is, is not known
+		if err := stageIntoBundleContainer(src, bundles, bundleID, existing, replace); err != nil || kept {
+			return err
+		}
+		firmware = append(firmware, existing[bundleID])
+		return nil
 	}
 
 	if entries, err := os.ReadDir(staged); err == nil {
@@ -481,7 +491,7 @@ func stageSystemApps(root string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return indexErr
+	return errors.Join(indexErr, noteFirmwareApps(root, firmware))
 }
 
 // markMigrated records the current firmware build as already migrated when no migration
@@ -523,17 +533,90 @@ func markMigrated(root, v string) error {
 	})
 }
 
+func diskFormatted(image string) (bool, error) {
+	f, err := os.Open(image)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	var magic [4]byte
+	if _, err := f.ReadAt(magic[:], 32); err != nil {
+		return false, fmt.Errorf("read %s superblock: %w", image, err)
+	}
+	return string(magic[:]) == "NXSB", nil
+}
+
+type diskUse int
+
+const (
+	diskForBoot diskUse = iota
+	diskForInstall
+)
+
+// install writes both markers only after prepareData succeeds. Android builds
+// root.new beside the published root, which shares its disk. If inspection
+// fails, do not treat the disk as disposable.
+func unfinishedInstall(root string) bool {
+	for _, dir := range []string{root, filepath.Join(filepath.Dir(root), "root")} {
+		finished := true
+		for _, marker := range volumeMarkers {
+			if _, err := os.Stat(filepath.Join(dir, marker)); os.IsNotExist(err) {
+				finished = false
+				break
+			} else if err != nil {
+				return false
+			}
+		}
+		if finished {
+			return false
+		}
+	}
+	return true
+}
+
 // makeDisk makes the disk. IOKit publishes the phone's storage (disk0, its APFS container
 // disk0s1 and the volumes), and devfs has its nodes; what disk0s1 holds is the image
 // disks/disk0s1 beside the root. Restore formats the container: here the firmware's own
-// newfs_apfs does, once (an image that is there is kept). The files live in the host
+// newfs_apfs does, once (a formatted image is kept). The files live in the host
 // directory, not in the image: the image is what a raw read of the disk sees, which is what
 // the boot-time fsck checks.
-func makeDisk(root, ikernel string) error {
+func makeDisk(root, ikernel string, use diskUse) error {
 	disks := filepath.Join(filepath.Dir(root), "disks")
 	image := filepath.Join(disks, "disk0s1")
-	if info, err := os.Stat(image); err == nil && info.Size() > 0 {
+	// install -no-disk, on a host that cannot run ikernel: the next `fwprep data` makes it.
+	if ikernel == "" {
+		fmt.Fprintln(os.Stderr, "fwprep: no ikernel: disks/disk0s1 is left to fwprep data")
 		return nil
+	}
+	const size = 128 << 30
+	var st unix.Stat_t
+	if err := unix.Lstat(image, &st); err == nil {
+		if st.Mode&unix.S_IFMT != unix.S_IFREG {
+			return fmt.Errorf("%s is not a regular image", image)
+		}
+		if st.Size > 0 {
+			ok, err := diskFormatted(image)
+			if ok {
+				return nil
+			}
+			// A killed formatter can leave allocated blocks or a short file.
+			// Only a first installation may discard either one.
+			partial := use == diskForInstall && unfinishedInstall(root) && (err == nil || errors.Is(err, io.EOF))
+			blank := err == nil && st.Size == size && st.Blocks == 0
+			if !partial && !blank {
+				if err == nil {
+					err = fmt.Errorf("%s has no APFS superblock", image)
+				}
+				if use == diskForBoot && isVision(root) {
+					// Computer-side boots used to accept any nonempty image.
+					fmt.Fprintf(os.Stderr, "fwprep: %v, leaving it untouched\n", err)
+					return nil
+				}
+				return fmt.Errorf("%w, leaving it untouched", err)
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("inspect %s: %w", image, err)
 	}
 	if err := os.MkdirAll(disks, 0o755); err != nil {
 		return err
@@ -542,7 +625,7 @@ func makeDisk(root, ikernel string) error {
 	if err != nil {
 		return err
 	}
-	err = f.Truncate(128 << 30) // sparse
+	err = f.Truncate(size) // sparse
 	f.Close()
 	if err != nil {
 		return err
@@ -559,12 +642,11 @@ func makeDisk(root, ikernel string) error {
 	cmd.Dir = filepath.Dir(root)
 	out, err := cmd.CombinedOutput()
 	os.RemoveAll(scratch)
-	magic := make([]byte, 4)
-	if g, e := os.Open(image); e == nil {
-		g.ReadAt(magic, 32)
-		g.Close()
+	formatted, readErr := diskFormatted(image)
+	if readErr != nil {
+		return readErr
 	}
-	if string(magic) != "NXSB" {
+	if !formatted {
 		os.Remove(image)
 		return fmt.Errorf("newfs_apfs did not format disk0s1 (%v): %s", err, lastLines(out, 10))
 	}
@@ -829,7 +911,7 @@ func dataCmd(args []string) error {
 	if *ikernel == "" {
 		usage()
 	}
-	if err := prepareData(*root, *ikernel, *lockscreen, *islandFill); err != nil {
+	if err := prepareData(*root, *ikernel, *lockscreen, *islandFill, diskForBoot); err != nil {
 		return err
 	}
 	clearSetAside(*root)

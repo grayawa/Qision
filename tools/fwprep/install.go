@@ -170,6 +170,8 @@ func openLocal(source *os.File, fw firmwareSet, img func(string) string, treePat
 	}, nil
 }
 
+var volumeMarkers = []string{".system-volume", "private/var/.data-volume"}
+
 // install makes a root ikernel boots out of the downloaded members, in `root`, which must
 // not exist yet or be what an interrupted install left (it is started over).
 func install(args []string) error {
@@ -181,9 +183,13 @@ func install(args []string) error {
 	socket := fl.String("local-ipsw-socket", "", "private Unix socket for IPSW descriptor")
 	keep := fl.Bool("keep", false, "keep the images afterwards")
 	device := fl.String("device", phoneDevice, "the device the firmware is for")
+	noDisk := fl.Bool("no-disk", false, "leave the Data volume's disk image to a later `fwprep data` (a host that cannot run ikernel)")
 	fl.Parse(args)
-	if *firmware == "" || *root == "" || *ikernel == "" {
+	if *firmware == "" || *root == "" || (*ikernel == "" && !*noDisk) {
 		usage()
+	}
+	if *noDisk {
+		*ikernel = ""
 	}
 	fw, ok := firmwares[*device]
 	if !ok {
@@ -350,13 +356,13 @@ func install(args []string) error {
 			return fmt.Errorf("macOS data volume: %w", err)
 		}
 	} else {
-		if err := prepareData(*root, *ikernel, false, "no"); err != nil {
+		if err := prepareData(*root, *ikernel, false, "no", diskForInstall); err != nil {
 			return fmt.Errorf("data volume: %w", err)
 		}
 	}
 
 	// What scripts/demo.sh marks a root it installed with.
-	for _, f := range []string{".system-volume", "private/var/.data-volume"} {
+	for _, f := range volumeMarkers {
 		if err := os.WriteFile(filepath.Join(*root, f), nil, 0o644); err != nil {
 			return err
 		}

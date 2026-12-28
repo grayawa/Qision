@@ -450,6 +450,9 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	if tv {
 		deviceFills, deviceAdded = tvFills, doubleScaleAdded()
 	}
+	if f, a, ok := visionDeviceTables(cstr(m)); ok {
+		deviceFills, deviceAdded = f, a
+	}
 	if devID != nil {
 		deviceFills = applyIdentityFills(deviceFills, devID)
 	}
@@ -550,9 +553,10 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 		services = append(services, hidService(id, "keyboard", "Keyboard", 0x01, 0x06,
 			vDict{{"Built-In", vBool(true)}, {"Transport", vStr("USB")}}))
 	} else {
-		services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
+		services = append(services, touchServices(id, cstr(m))...) // vision_input.go
 	}
 	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
+	services = append(services, crownServices(id, cstr(m))...) // vision_input.go
 	// The motion sensors: the phone's (a watch's are not fed by anything yet).
 	if !watch && !tv && !homeView {
 		services = append(services, stylusService(id))
@@ -601,6 +605,14 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	// job and the telephony stack answers as on a Wi-Fi-only device, instead of waiting
 	// for a baseband that never boots.
 	drop(tree, "baseband")
+	// A device's own hardware that is not here either (vision.go).
+	for _, name := range visionDroppedNodes(cstr(m)) {
+		drop(tree, name)
+	}
+	// And what it has in their place (vision.go).
+	visionAddedNodes(tree, cstr(m), id)
+	visionNarrowAcousticID(tree, cstr(m))
+	visionSpeakerEQ(tree, cstr(m))
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
 	if tv {
@@ -1072,6 +1084,8 @@ func stampFor(dt *dtNode) string {
 		return macRegistryVersion
 	} else if strings.HasPrefix(cstr(m), "iPad") {
 		return padRegistryVersion
+	} else if isVisionModel(cstr(m)) {
+		return visionRegistryVersion
 	} else if cstr(m) == "HomeAccessory17,1" {
 		return "homeview-3\n"
 	} else if cstr(m) == "AppleTV14,1" {

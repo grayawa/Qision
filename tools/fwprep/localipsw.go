@@ -4,6 +4,7 @@ package main
 
 import (
 	"archive/zip"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,20 +23,45 @@ type localIPSW struct {
 	tree_   string // the device tree's member
 }
 
+// errWrongIPSW: a whole other file than the device's firmware, or a cut one. The app looks for these words
+// (FirmwareInstall.WRONG_FILE) and says it in the user's.
+var errWrongIPSW = errors.New("not this device's IPSW")
+
+// errLostIPSW: the file was there and cannot be read any more: a USB drive that was pulled, a network folder that is
+// gone, a file cut while it was read. The app looks for these words, too (FirmwareInstall.LOST_FILE).
+var errLostIPSW = errors.New("the IPSW cannot be read any more")
+
+// ipswSource says so of each read that fails, or ends, within the size the file had as it was opened.
+type ipswSource struct {
+	file io.ReaderAt
+	size int64
+}
+
+func (s ipswSource) ReadAt(p []byte, off int64) (int, error) {
+	n, err := s.file.ReadAt(p, off)
+	if err == nil || err == io.EOF && off+int64(n) >= s.size {
+		return n, err
+	}
+	return n, fmt.Errorf("%w: %v", errLostIPSW, err)
+}
+
 func openLocalIPSW(f *os.File, fw firmwareSet) (*localIPSW, error) {
 	size, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
-		return nil, fmt.Errorf("local IPSW must be seekable: %w", err)
+		return nil, fmt.Errorf("%w: %v", errLostIPSW, err)
 	}
 	if size != fw.ipswSize {
-		return nil, fmt.Errorf("wrong IPSW size: %d (expected %d)", size, fw.ipswSize)
+		return nil, fmt.Errorf("%w: size %d, expected %d", errWrongIPSW, size, fw.ipswSize)
 	}
-	return parseLocalIPSW(f, size, fw.members())
+	return parseLocalIPSW(ipswSource{f, size}, size, fw.members())
 }
 func parseLocalIPSW(source io.ReaderAt, size int64, members []ipswMember) (*localIPSW, error) {
 	z, err := zip.NewReader(source, size)
-	if err != nil {
+	if errors.Is(err, errLostIPSW) {
 		return nil, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errWrongIPSW, err)
 	}
 	a := &localIPSW{source, size, map[string]*zip.File{}, members[0].name}
 	for _, m := range members {
@@ -50,7 +76,7 @@ func parseLocalIPSW(source io.ReaderAt, size int64, members []ipswMember) (*loca
 		}
 		f := a.members[m.name]
 		if f == nil || f.UncompressedSize64 != m.size {
-			return nil, fmt.Errorf("missing or wrong-sized member %s", m.name)
+			return nil, fmt.Errorf("%w: missing or wrong-sized member %s", errWrongIPSW, m.name)
 		}
 		if m.stored && (f.Method != zip.Store || f.CompressedSize64 != m.size) {
 			return nil, fmt.Errorf("%s is compressed; direct reading requires ZIP Store", m.name)

@@ -60,7 +60,8 @@ type codePatch struct {
 	addr        uint64
 	expect      []uint32
 	words       []uint32
-	sum         string // the SHA-256, in hex, of the bytes that words replaces
+	was         [][]uint32 // complete replacements written by previous releases
+	sum         string     // the SHA-256, in hex, of the bytes that words replaces
 }
 
 func branch(from, to uint64) uint32 { return 0x14000000 | uint32(((to-from)>>2)&0x3FFFFFF) }
@@ -906,7 +907,7 @@ var restoreForGPUByCache = map[string]bool{
 }
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
-func selectCodePatches(dir string) {
+func selectCodePatches(dir string) string {
 	activePatches = nil // those for the iPhone's cache alone only once it is known to be that
 	for _, p := range codePatches {
 		if !p.phone {
@@ -918,12 +919,12 @@ func selectCodePatches(dir string) {
 	replaced.Unlock()
 	f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
 	if err != nil {
-		return
+		return ""
 	}
 	defer f.Close()
 	uuid := make([]byte, 16)
 	if _, err := f.ReadAt(uuid, 0x58); err != nil {
-		return
+		return ""
 	}
 	id := fmt.Sprintf("%x", uuid)
 	if id == phoneCacheUUID {
@@ -944,6 +945,7 @@ func selectCodePatches(dir string) {
 			replaced.Unlock()
 		}
 	}
+	return id
 }
 
 // What the patches of a cache with a list of its own replaced, by address: the words that
@@ -1174,13 +1176,19 @@ var activePatches = codePatches
 // for restoreFile - made half way, they would look made already on the next run, and
 // their words could never be kept for ikernel to put back.
 func applyCodePatches(b []byte) (int, error) {
+	return applyCodePatchesAt(b, "", nil)
+}
+
+// visionFile is set only for an in-place update of the pinned visionOS cache.
+func applyCodePatchesAt(b []byte, visionFile string, covered []bool) (int, error) {
 	maps, err := plainMappings(b)
 	if err != nil {
 		return 0, err
 	}
 	type located struct {
-		p   *codePatch
-		off uint64
+		p       *codePatch
+		off     uint64
+		pending pendingPatch
 	}
 	var todo []located
 	done := 0
@@ -1194,14 +1202,38 @@ func applyCodePatches(b []byte) (int, error) {
 				continue
 			}
 			off := m.foff + p.addr - m.addr
-			if uint64(len(b))-off < uint64(max(len(p.words), len(p.expect)))*4 {
+			need := uint64(max(len(p.words), len(p.expect))) * 4
+			if uint64(len(b))-off < need || ((covered != nil || visionFile != "") && m.size-(p.addr-m.addr) < need) {
 				return 0, fmt.Errorf("patch at %#x is out of range", p.addr)
 			}
 			same := true
 			for i, w := range p.words {
 				same = same && le.Uint32(b[off+uint64(i)*4:]) == w
 			}
-			if !same {
+			var pending pendingPatch
+			former := false
+			if visionFile != "" && len(p.words) > 1 {
+				pending, former, err = checkVisionPending(visionFile, p, off, b)
+				if err != nil {
+					return 0, err
+				}
+			}
+			for _, old := range p.was {
+				match := !same && len(old) == len(p.words)
+				for i := 0; match && i < len(old); i++ {
+					match = le.Uint32(b[off+uint64(i)*4:]) == old[i]
+				}
+				former = former || match
+			}
+			if former {
+				// Finish an interrupted earlier release under its own record.
+				// Only then can its full replacement be the next starting point.
+				if previous := pending.previous; previous != nil {
+					todo = append(todo, located{previous, off, pending})
+					pending = visionPending(visionFile, p, off, previous.words)
+				}
+				todo = append(todo, located{p, off, pending})
+			} else if !same {
 				for i, w := range p.expect {
 					if have := le.Uint32(b[off+uint64(i)*4:]); have != w {
 						return 0, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
@@ -1210,22 +1242,38 @@ func applyCodePatches(b []byte) (int, error) {
 				if have := sha256.Sum256(b[off : off+uint64(len(p.words))*4]); p.sum != "" && hex.EncodeToString(have[:]) != p.sum {
 					return 0, fmt.Errorf("patch at %#x: not the code it was made for", p.addr)
 				}
-				todo = append(todo, located{p, off})
+				if pending.path != "" && p.sum != "" {
+					pending.original = slices.Clone(b[off : off+need])
+				}
+				todo = append(todo, located{p, off, pending})
+			}
+			if covered != nil {
+				covered[i] = true
 			}
 			done++
 			break
 		}
 	}
 	replaced.Lock()
+	defer replaced.Unlock()
 	for _, l := range todo {
+		if l.pending.path != "" {
+			if err := l.pending.begin(l.p); err != nil {
+				return 0, err
+			}
+		}
 		for i, w := range l.p.words {
 			if replaced.uuid != "" {
 				replaced.words[l.p.addr+uint64(i)*4] = le.Uint32(b[l.off+uint64(i)*4:])
 			}
 			le.PutUint32(b[l.off+uint64(i)*4:], w)
 		}
+		if l.pending.path != "" {
+			if err := l.pending.finish(b, l.off, l.off+uint64(len(l.p.words))*4); err != nil {
+				return 0, err
+			}
+		}
 	}
-	replaced.Unlock()
 	return done, nil
 }
 
@@ -1294,7 +1342,9 @@ func discardCacheFile(name string) bool {
 // prepareCache prepares the cache files in dir in place and deletes what the device has no
 // use for (the symbols, the atlas).
 func prepareCache(dir string, o Options, progress func(done, total int)) error {
-	selectCodePatches(dir)
+	// As during install, patch visionOS once all files have been prepared.
+	// This keeps the same recovery records on both paths.
+	vision := selectCodePatches(dir) == visionCacheUUID
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -1321,7 +1371,7 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 		go func() {
 			defer wg.Done()
 			for p := range next {
-				err := prepareCacheFile(p, o, true)
+				err := prepareCacheFile(p, o, !vision)
 				mu.Lock()
 				if err != nil && failure == nil {
 					failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
@@ -1341,6 +1391,9 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	wg.Wait()
 	if failure != nil {
 		return failure
+	}
+	if vision {
+		return patchCache(dir)
 	}
 	return saveRestoreFiles(dir)
 }
@@ -1441,7 +1494,20 @@ func mapFile(path string, fn func(b []byte) error) error {
 
 // patchCache makes the code patches alone, in a prepared cache: for a patch added since.
 func patchCache(dir string) error {
-	selectCodePatches(dir)
+	return patchCacheForStamp(dir, false)
+}
+
+func patchCacheForStamp(dir string, vision bool) error {
+	uuid := selectCodePatches(dir)
+	// Only a visionOS job promises the entire pinned list. A count alone
+	// would let a repeated mapping stand in for a missing subcache.
+	var covered []bool
+	if vision {
+		if uuid != visionCacheUUID || len(activePatches) == 0 {
+			return fmt.Errorf("unexpected visionOS cache UUID %q, want %s", uuid, visionCacheUUID)
+		}
+		covered = make([]bool, len(activePatches))
+	}
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -1454,11 +1520,18 @@ func patchCache(dir string) error {
 			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 				return nil
 			}
-			_, err := applyCodePatches(b)
+			file := ""
+			if uuid == visionCacheUUID {
+				file = p
+			}
+			_, err := applyCodePatchesAt(b, file, covered)
 			return err
 		}); err != nil {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
 		}
+	}
+	if i := slices.Index(covered, false); i >= 0 {
+		return fmt.Errorf("incomplete visionOS cache: no mapping for patch at %#x", activePatches[i].addr)
 	}
 	return saveRestoreFiles(dir)
 }
@@ -1476,8 +1549,11 @@ func refreshCachePatches(root string) error {
 		return nil // refreshMacCachePatches
 	}
 	version := phoneCachePatchVersion
+	vision := isVision(root)
 	if isWatch(root) {
 		version = watchCachePatchVersion
+	} else if vision {
+		version = visionPatchVersion()
 	}
 	dir := ""
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
@@ -1495,7 +1571,7 @@ func refreshCachePatches(root string) error {
 	if b, err := os.ReadFile(stamp); err == nil && string(b) == version {
 		return nil
 	}
-	if err := patchCache(dir); err != nil {
+	if err := patchCacheForStamp(dir, vision); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
