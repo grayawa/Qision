@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.pision.memprobe">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="37" />
+    <application android:label="Pision memprobe" android:hasCode="true" android:debuggable="true"
+        android:extractNativeLibs="true" />
+    <!-- Run by "am instrument": in the package's own process, as any app's code is, with no window. -->
+    <instrumentation android:name="dev.pision.memprobe.Run" android:targetPackage="dev.pision.memprobe" />
+</manifest>
