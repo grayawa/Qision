@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package dev.idroid.panel;
+package dev.pision.app;
 
-import dev.idroid.panel.CameraSelection.Request;
+import dev.pision.app.CameraSelection.Request;
 
 public final class CameraSelectionTest {
     private static CameraSelection<String> scan(Request request, String... ids) {

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package dev.idroid.panel;
+package dev.pision.app;
 
-import static dev.idroid.panel.GamepadAudio.identifies;
-import static dev.idroid.panel.GamepadAudio.playback;
+import static dev.pision.app.GamepadAudio.identifies;
+import static dev.pision.app.GamepadAudio.playback;
 
 /** Host JVM: no USB devices, Android services or media playback needed. */
 public final class GamepadAudioTest {
