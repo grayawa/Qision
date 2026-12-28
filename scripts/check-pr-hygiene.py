@@ -71,7 +71,6 @@ SKIP_PREFIXES = (
     "kernel/gen/",
     "work/",
     "build/",
-    "site/",
     "assets/",
     "tests/abi/expected/",
 )
@@ -559,10 +558,9 @@ def check_gpu_patches_tree(patches_dir: Path) -> tuple[int, int, list[str]]:
     total_patches = 0
 
     for sub in sorted(p for p in patches_dir.iterdir() if p.is_dir()):
-        series_file = sub / "series"
         patch_files = sorted(sub.glob("*.patch"))
-        has_series = series_file.exists() or series_file.is_symlink()
-        if not patch_files and not has_series:
+        manifests = [f for f in (sub / "series", sub / "series.pision") if f.exists() or f.is_symlink()]
+        if not patch_files and not manifests:
             continue
 
         series_count += 1
@@ -571,22 +569,24 @@ def check_gpu_patches_tree(patches_dir: Path) -> tuple[int, int, list[str]]:
         legacy_reported: set[str] = set()
         symlink_reported: set[str] = set()
 
-        if not has_series:
+        if (sub / "series") not in manifests:
             errors.append(
                 f"{rel_series}/: missing series manifest "
                 "(run scripts/gpu-sources.sh save to generate unnumbered patches and series)"
             )
-        elif series_file.is_symlink() or not series_file.is_file():
-            errors.append(f"{rel_series}/series: must be a regular file")
-        else:
-            seen: set[str] = set()
-            seen_lower: dict[str, str] = {}
-            listed: list[str] = []
-            series_parse_error = False
+        seen: set[str] = set()
+        seen_lower: dict[str, str] = {}
+        series_parse_error = False
+        for series_file in manifests:
+            manifest = f"{rel_series}/{series_file.name}"
+            if series_file.is_symlink() or not series_file.is_file():
+                errors.append(f"{manifest}: must be a regular file")
+                series_parse_error = True
+                continue
             try:
                 raw_text = series_file.read_bytes().decode("utf-8")
             except UnicodeDecodeError as exc:
-                errors.append(f"{rel_series}/series: invalid UTF-8 ({exc})")
+                errors.append(f"{manifest}: invalid UTF-8 ({exc})")
                 raw_text = None
                 series_parse_error = True
 
@@ -596,7 +596,7 @@ def check_gpu_patches_tree(patches_dir: Path) -> tuple[int, int, list[str]]:
                         raw_line = raw_line[:-1]
                     if "\r" in raw_line:
                         errors.append(
-                            f"{rel_series}/series:{lineno}: invalid line {raw_line!r} "
+                            f"{manifest}:{lineno}: invalid line {raw_line!r} "
                             "(contains bare carriage return)"
                         )
                         series_parse_error = True
@@ -606,7 +606,7 @@ def check_gpu_patches_tree(patches_dir: Path) -> tuple[int, int, list[str]]:
                         continue
                     if "/" in entry or "\\" in entry:
                         errors.append(
-                            f"{rel_series}/series:{lineno}: invalid patch entry '{entry}' "
+                            f"{manifest}:{lineno}: invalid patch entry '{entry}' "
                             f"(must be a plain filename in {rel_series}/ without path separators)"
                         )
                         series_parse_error = True
@@ -619,27 +619,27 @@ def check_gpu_patches_tree(patches_dir: Path) -> tuple[int, int, list[str]]:
                         or entry == ".patch"
                     ):
                         errors.append(
-                            f"{rel_series}/series:{lineno}: invalid patch entry '{entry}' "
+                            f"{manifest}:{lineno}: invalid patch entry '{entry}' "
                             "(expected unnumbered <slug>.patch filename)"
                         )
                         series_parse_error = True
                         continue
                     if LEGACY_PATCH_PREFIX_RE.match(entry):
                         errors.append(
-                            f"{rel_series}/series:{lineno}: legacy numbered patch filename '{entry}' "
+                            f"{manifest}:{lineno}: legacy numbered patch filename '{entry}' "
                             "is not allowed (run scripts/gpu-sources.sh save for unnumbered filenames + series)"
                         )
                         legacy_reported.add(entry)
                     if entry in seen:
                         errors.append(
-                            f"{rel_series}/series:{lineno}: duplicate entry '{entry}' "
+                            f"{manifest}:{lineno}: duplicate entry '{entry}' "
                             "(run scripts/gpu-sources.sh save)"
                         )
                         continue
                     lower = entry.lower()
                     if lower in seen_lower:
                         errors.append(
-                            f"{rel_series}/series:{lineno}: case-colliding entry '{entry}' "
+                            f"{manifest}:{lineno}: case-colliding entry '{entry}' "
                             f"conflicts with '{seen_lower[lower]}' on case-insensitive filesystems "
                             "(run scripts/gpu-sources.sh save)"
                         )
@@ -647,30 +647,29 @@ def check_gpu_patches_tree(patches_dir: Path) -> tuple[int, int, list[str]]:
                         continue
                     seen.add(entry)
                     seen_lower[lower] = entry
-                    listed.append(entry)
                     target = sub / entry
                     if target.is_symlink():
                         errors.append(
-                            f"{rel_series}/series:{lineno}: patch '{entry}' must not be a symlink"
+                            f"{manifest}:{lineno}: patch '{entry}' must not be a symlink"
                         )
                         symlink_reported.add(entry)
                     elif not target.is_file():
                         errors.append(
-                            f"{rel_series}/series:{lineno}: listed patch '{entry}' does not exist on disk"
+                            f"{manifest}:{lineno}: listed patch '{entry}' does not exist on disk"
                         )
 
-                if not listed and not patch_files and not series_parse_error:
-                    errors.append(
-                        f"{rel_series}/series: empty series manifest "
-                        "(remove series or run scripts/gpu-sources.sh save)"
-                    )
+        if manifests and not seen and not patch_files and not series_parse_error:
+            errors.append(
+                f"{rel_series}/series: empty series manifest "
+                "(remove series or run scripts/gpu-sources.sh save)"
+            )
 
-                for pf in patch_files:
-                    if pf.name not in seen:
-                        errors.append(
-                            f"{rel_series}/{pf.name}: orphan .patch file not listed in "
-                            f"{rel_series}/series (add to series or run scripts/gpu-sources.sh save)"
-                        )
+        for pf in patch_files:
+            if pf.name not in seen:
+                errors.append(
+                    f"{rel_series}/{pf.name}: orphan .patch file not listed in "
+                    f"{rel_series}/series or series.pision (run scripts/gpu-sources.sh save)"
+                )
 
         for pf in patch_files:
             rel_patch = f"{rel_series}/{pf.name}"

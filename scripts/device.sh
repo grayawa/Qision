@@ -2,7 +2,8 @@
 
 # Sourced by the scripts that set a device up. Where iOS lives on the device:
 #   IDROID_TARGET=shell (default)  /data/local/tmp/idroid, run by adb's shell user
-#   IDROID_TARGET=app              the app's data directory, run by the app (dev.pision.app)
+#   IDROID_TARGET=app              the app's data directory, run by the app (dev.pision.panel,
+#                                  or the application id IDROID_APP_ID names: build-apk.sh)
 #   IDROID_TARGET=local            no device: this machine, which has to be arm64 Linux (ikernel
 #                                  needs nothing of Android's but the kernel). The directory is
 #                                  IDROID_LOCAL_DIR (work/local by default), run by this user;
@@ -22,7 +23,7 @@
 # run from there as the app's user (run-as may execute the app's files, the app itself may
 # not), beside the package's.
 export ANDROID_SERIAL="${ANDROID_SERIAL:-emulator-5554}"
-PKG=dev.pision.app
+PKG="${IDROID_APP_ID:-dev.pision.panel}"
 STAGE=/data/local/tmp/idroid
 case "${IDROID_TARGET:-shell}" in
   shell|app|local) ;;

@@ -57,7 +57,7 @@ class Installer(unittest.TestCase):
         adb.write_text("""#!/bin/sh
 case "$4" in
   "su -c true") exit 1 ;;
-  "run-as dev.pision.app true") exit 0 ;;
+  "run-as dev.idroid.panel true") exit 0 ;;
   *) cat > "$OUTPUT" ;;
 esac
 """)
@@ -67,7 +67,8 @@ esac
 
     def run_installer(self, *args):
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
-                   ANDROID_SERIAL="test", OUTPUT=str(self.output))
+                   ANDROID_SERIAL="test", OUTPUT=str(self.output),
+                   IDROID_APP_ID="dev.idroid.panel")
         return subprocess.run(["bash", INSTALL, *args, self.ipa],
                               env=env, capture_output=True, text=True)
 
@@ -410,7 +411,8 @@ class Preflight(unittest.TestCase):
                 if executable is not None:
                     for path in paths:
                         z.writestr("Payload/Demo.app/" + path, executable)
-            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], ANDROID_SERIAL="")
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], ANDROID_SERIAL="",
+                       IDROID_APP_ID="dev.idroid.panel")
             result = subprocess.run(["bash", INSTALL, ipa], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, code, result.stderr)
             self.assertNotIn("Traceback", result.stderr)

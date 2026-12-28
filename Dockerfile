@@ -25,6 +25,7 @@ COPY CMakeLists.txt ./
 COPY kernel ./kernel
 # kernel/codesign_der.h encodes entitlements with the installer's encoder.
 COPY guest/installer/adhoc_sign.h ./guest/installer/
+COPY guest/vision/hand_rig.h ./guest/vision/
 RUN cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
  && cmake --build /build \
  && strip /build/ikernel
@@ -64,6 +65,7 @@ COPY --from=fwprep-builder /build/NOTICES.txt /usr/share/doc/idroid/NOTICES.txt
 COPY LICENSE /usr/share/doc/idroid/LICENSE
 COPY tools/panel.py /opt/idroid/tools/panel.py
 COPY docker/ /opt/idroid/docker/
+COPY gpu/record/adreno840.igdv /opt/idroid/gpu/adreno840.igdv
 RUN chmod +x /opt/idroid/docker/entrypoint.sh /opt/idroid/docker/fetch-firmware.py /opt/idroid/docker/web-panel.py /opt/idroid/tools/panel.py
 
 ENV IDROID_DATA=/data \

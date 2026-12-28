@@ -4,7 +4,7 @@ build
 work
 app
 gpu
-site
+!gpu/record/adreno840.igdv
 assets
 docs
 tests

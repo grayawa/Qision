@@ -4,13 +4,16 @@ set -euo pipefail
 
 DATA="${IDROID_DATA:-/data}"
 DEVICE="${IDROID_DEVICE:-iPhone14,7}"
-FW_DIR="$DATA/firmware"
+FW_DIR="${IDROID_FIRMWARE_DIR:-$DATA/firmware}"
 ROOT_DIR="$DATA/root"
 PANEL_PORT="${IDROID_PANEL_PORT:-27042}"
 WEB_PORT="${IDROID_WEB_PORT:-8080}"
 REFRESH="${IDROID_REFRESH:-60}"
 
-mkdir -p "$FW_DIR"
+# shellcheck source=docker/vision.sh
+. /opt/idroid/docker/vision.sh
+
+mkdir -p "$FW_DIR" 2>/dev/null || true
 
 if [ ! -f "$ROOT_DIR/.system-volume" ] || [ ! -f "$ROOT_DIR/private/var/.data-volume" ]; then
   echo "[idroid] rootfs not initialized in $ROOT_DIR (device=$DEVICE)"
@@ -19,7 +22,9 @@ if [ ! -f "$ROOT_DIR/.system-volume" ] || [ ! -f "$ROOT_DIR/private/var/.data-vo
   if [ "${IDROID_KEEP_FIRMWARE:-0}" = "1" ]; then
     KEEP_FLAG=(-keep)
   fi
-  if [ -n "$LOCAL_IPSW" ]; then
+  if is_vision_device "$DEVICE" && [ -z "$LOCAL_IPSW" ]; then
+    vision_install "$FW_DIR" "$ROOT_DIR" "$DEVICE"
+  elif [ -n "$LOCAL_IPSW" ]; then
     echo "[idroid] installing from local IPSW: $LOCAL_IPSW"
     fwprep install -local-ipsw -firmware "$FW_DIR" -root "$ROOT_DIR" -ikernel /usr/local/bin/ikernel -device "$DEVICE" "${KEEP_FLAG[@]}" < "$LOCAL_IPSW"
   else
@@ -56,6 +61,11 @@ fi
 
 if [ "$REFRESH_JOBS" = "1" ]; then
   fwprep job -root "$ROOT_DIR" >/dev/null || true
+fi
+
+# visionOS: the Metal bundle and its recorded device, when the bundle is mounted (vision.sh).
+if is_vision_device "$DEVICE"; then
+  IDROID_ARGS="${IDROID_ARGS:-} $(vision_gpu "$ROOT_DIR")"
 fi
 
 if [ "$WEB_PORT" != "0" ]; then
