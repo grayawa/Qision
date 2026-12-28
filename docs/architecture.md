@@ -31,7 +31,7 @@ app and links are structured, and where everything lives in the repository.
   are rewritten to plain forms (and `LDAPR` to `LDAR` when RCpc is absent); remaining
   unsupported instructions trap and are handled in software by `ikernel` (`isa_compat.cpp`,
   experimental). A shared-cache `pacga` that traps is rewritten to a branch into a stub
-  that computes the same keyed code without a signal ([pacga.md](pacga.md)).
+  that computes the same keyed code without a signal ([pacga.md](https://github.com/tiann/iDroid/blob/f24c02b3/docs/pacga.md)).
 - **Hardware is described, not emulated.** The IOKit registry is generated from the phone's
   own device tree (`fwprep registry`). Without GPU acceleration, the display is a
   framebuffer service that Core Animation's software renderer draws into; touch, buttons,
@@ -56,7 +56,7 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    and the small App cryptex — ~11 GB) from Apple's CDN via HTTP byte ranges, resumable and verified against
    the ZIP's CRCs, into `files/firmware/` (or reads them directly from a local IPSW on the
    phone). For the Apple TV, which has no IPSW, it downloads the whole OTA update
-   ([tvOS](tvos.md)).
+   ([tvOS](https://github.com/tiann/iDroid/blob/f24c02b3/docs/tvos.md)).
 2. **Unpacking (`fwprep install`).** Reads the APFS images directly out of the AEA archives
    (using the key from the URL Apple embeds in them) and unpacks the System volume and OS
    cryptex into the root directory, and the App cryptex (Safari's settings pane and its
@@ -562,7 +562,7 @@ exercises the protocol and reader with in-memory packets.
 
 #### Wireless CarPlay display
 
-The [optional display](../guest/carplay/README.md#wireless-setup) adds a Wi-Fi
+The [optional display](https://github.com/tiann/iDroid/blob/f24c02b3/guest/carplay/README.md#wireless-setup) adds a Wi-Fi
 handoff to the same Bluetooth transport. When the guest has not opened RFCOMM,
 the serial-only sink can also query the guest's advertised iAP service and
 initiate the channel. The original packets reach the guest unchanged.
@@ -770,12 +770,12 @@ and malformed names. A standalone guest does not run the system daemons.
 | `fw/` | `isa_census.py` (which instructions the firmware's cache uses) |
 | `tools/fwprep/` | firmware preparation (Go), on device and host alike: AEA/APFS extraction, shared cache (`cache.go`), IOKit registry (`registry.go`), Data volume (`data.go`), launchd job cache (`launchd.go`); built by `scripts/build-fwprep.sh` |
 | `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py` |
-| `guest/airplay/` | VideoToolbox encoder plug-in (`H264H7.videoencoder`) for AirPlay HEVC mirroring and opt-in CarPlay `ftvc` ([guest/airplay/README.md](../guest/airplay/README.md), `scripts/build-airplay.sh`) |
+| `guest/airplay/` | VideoToolbox encoder plug-in (`H264H7.videoencoder`) for AirPlay HEVC mirroring and opt-in CarPlay `ftvc` ([guest/airplay/README.md](https://github.com/tiann/iDroid/blob/f24c02b3/guest/airplay/README.md), `scripts/build-airplay.sh`) |
 | `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
 | `guest/dns/` | IPv4 DNS bridge (`idroid-dns`) for libc and `Network.framework` (`scripts/build-dns.sh`) |
 | `guest/gamepad/` | GameController HID feedback plugin (haptics, lights, sensors) (`scripts/build-gamepad.sh`) |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
-| `guest/carplay/` | [Wireless CarPlay](../guest/carplay/README.md) `ftvc` display encoder helpers (built into `H264H7.videoencoder` by `scripts/build-airplay.sh`) |
+| `guest/carplay/` | [Wireless CarPlay](https://github.com/tiann/iDroid/blob/f24c02b3/guest/carplay/README.md) `ftvc` display encoder helpers (built into `H264H7.videoencoder` by `scripts/build-airplay.sh`) |
 | `guest/camera/` | Camera2 capture provider for the D27 guest (`scripts/build-camera.sh`) |
 | `guest/clipboard/` | on-demand plain-text clipboard helper between Android and iOS |
 | `guest/location/` | location daemon: the host's fixes to `locationd` as a simulated location (`scripts/build-location.sh`) |

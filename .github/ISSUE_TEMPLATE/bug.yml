@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Pision's form for a fault. The ids are those of iDroid's form.
+name: Bug report / 问题报告
+description: Pision fails, hangs or closes. / Pision 出错、卡住或自己关闭。
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Before you report / 请先看**
+
+        - What we know already is in the README, under ["Known issues"](https://github.com/hicane0/Pision/blob/main/README.md#known-issues). / 已知问题在 README 的[“已知问题”](https://github.com/hicane0/Pision/blob/main/README.zh.md#已知问题)一节。
+        - If the same fault is reported already, add to that report. / 同一个问题已经有人报告时，请在那里补充。
+        - Logs can name files, apps and addresses, and **this page is public**. Look through them first. No serial numbers, accounts or photos. / 日志可能含有文件名、应用名和网址，**这里的内容是公开的**，上传前请看一遍。不要贴序列号、账户或照片。
+        - Attach no firmware of Apple's, nothing taken from it, and no .ipa. / 不要附上 Apple 的固件或从中取出的文件，也不要附上 .ipa。
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks / 确认
+      options:
+        - label: I read the known issues and searched the reports. / 我看过已知问题，也搜索过已有的报告。
+          required: true
+        - label: I looked through the logs; nothing in them has to stay private. / 我看过要上传的日志，里面没有我不想公开的内容。
+          required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Pision's version / Pision 的版本
+      description: Pision Apps on visionOS's Home View → Open → Settings → About and licenses. / visionOS 主屏幕上的“Pision 应用” → 打开 → 设置 → 关于和许可证。
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: Headset and PICO OS version / 头显和 PICO OS 版本
+      placeholder: PICO Space Pro, PICO OS 6.3.3
+    validations:
+      required: true
+
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Where it goes wrong / 出在哪一步
+      options:
+        - Installing the APK, or the check before the download / 安装 APK，或下载之前的检查
+        - The step about child processes / 子进程限制那一步
+        - Downloading or installing visionOS / 下载或安装 visionOS
+        - visionOS starting, before the Home View / visionOS 启动，主屏幕出现之前
+        - Using visionOS / 使用 visionOS 时
+        - Adding or opening an .ipa / 添加或打开 .ipa
+        - Something else / 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens / 发生了什么
+      description: What you did, what you saw, what you expected; about when; whether it happens again. / 你做了什么，看到了什么，原本应该怎样；大约几点发生；能不能再次出现。
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / 日志
+      description: |
+        Soon after the fault, as only the logs of the last five starts are kept: Pision Apps on visionOS's Home View → Open → Settings → Logs → Share logs. If visionOS did not start, the page that says so has a button for the logs. Drop the ZIP file here, or say why there is none.
+        出问题之后尽快取，Pision 只保留最近五次启动的日志：visionOS 主屏幕上的“Pision 应用” → 打开 → 设置 → 日志 → 分享日志；启动失败时，那一页上有“日志”按钮。把 ZIP 文件拖到这里。拿不到日志时，请写明原因。
+    validations:
+      required: true

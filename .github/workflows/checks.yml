@@ -1,0 +1,208 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# What can be checked without a headset and without anything of Apple's, on every pull request. Each step is a command that
+# anybody can run at home (docs/dev-setup.md, "The checks"); nothing is decided here that a script does not decide.
+#
+# Which jobs run is decided by scripts/checks-plan.py from the files a change touches. `repository` always runs, and `result` is
+# green when all that had to run is.
+#
+# No job has a secret, may write anything, or downloads firmware. No package is built: that needs a Mac with Xcode, and a
+# package made here would not be one to install. Every action is pinned by its commit; the comment behind it is its version.
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main, dev]
+  workflow_dispatch:
+
+# A new push to a pull request ends the run before it. A push to a branch ends none: each run looks only at what its push changed.
+concurrency:
+  group: checks-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: 29.0.14206865
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: What the change needs
+        id: plan
+        run: python3 scripts/checks-plan.py --github
+
+  repository:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # A pull request is checked out merged into its target branch: the merge's parents are the target and the request.
+      - name: Which commits
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            echo "BASE=$(git rev-parse HEAD^1)" >> "$GITHUB_ENV"
+            echo "HEAD=$(git rev-parse HEAD^2)" >> "$GITHUB_ENV"
+          fi
+      - name: Nothing private, no firmware, no unknown binary file
+        run: python3 scripts/check-content.py ${BASE:+--base "$BASE" --head "$HEAD"}
+      - name: Links and named documents
+        if: always()
+        run: python3 scripts/check-links.py
+      - name: Sign-off, licence lines, the GPU patches' lists
+        if: always()
+        run: |
+          if [ -n "${BASE:-}" ]; then
+            python3 scripts/check-pr-hygiene.py --base "$BASE" --head "$HEAD"
+          else
+            python3 scripts/check-pr-hygiene.py --patches-only
+          fi
+      - name: Translations
+        if: always()
+        run: |
+          python3 tests/android/test_translations.py
+          python3 scripts/check-translations.py
+
+  gpu-series:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'gpu-series')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every patch applies and reads as saved
+        run: scripts/test-gpu-patches.sh series
+      - name: The test that needs the patched sources
+        run: |
+          mkdir -p work && ln -s ../build/gpu-patches work/src
+          python3 tests/host/test_gpu_create_parts.py
+
+  tests:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'tests')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Python tests of the scripts
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Python tests of the host's parts
+        if: always()
+        run: |
+          rm tests/host/test_gpu_create_parts.py   # in the job gpu-series, beside the sources it needs
+          python3 -m unittest discover -s tests/host -p 'test_*.py'
+      - name: Python tests of the frame tools
+        if: always()
+        run: python3 -m unittest discover -s gpu/perf
+      - name: Java tests
+        if: always()
+        run: scripts/test-java.sh
+
+  fwprep:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'fwprep')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The runner's Go fetches the version that go.mod names.
+      - name: vet and tests
+        working-directory: tools/fwprep
+        run: |
+          ./with-apfs.sh vet ./...
+          ./with-apfs.sh test ./...
+
+  # The NDK has no build for arm64 Linux, so ikernel's tests are built here and run on an arm64 machine.
+  ikernel:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'ikernel')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: NDK
+        run: |
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+      - name: Build ikernel
+        run: scripts/build.sh
+      - name: Build its tests
+        run: scripts/test-host.sh build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: host-tests
+          path: build/host/
+          retention-days: 1
+          if-no-files-found: error
+
+  ikernel-tests:
+    needs: [plan, ikernel]
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'ikernel-tests')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      IDROID_TARGET: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: host-tests
+          path: build/host
+      - name: Run ikernel's tests
+        run: |
+          set -o pipefail
+          scripts/test-host.sh 2>&1 | tee tests.log
+          grep -q '^done$' tests.log
+
+  installer:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'installer')
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tests of visionOS's installer of apps
+        run: scripts/build-vision-installer.sh test
+
+  # Green only when every job that had to run is. Jobs left out are no fault.
+  result:
+    needs: [plan, repository, gpu-series, tests, fwprep, ikernel, ikernel-tests, installer]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: All that had to run
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/checks-plan.py --result

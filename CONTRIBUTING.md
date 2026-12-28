@@ -1,14 +1,38 @@
 # Contributing
 
-## Issues, discussions and pull requests
+## Taking part in Pision
 
-Every issue, discussion and pull request is read; an automated review reads each pull
-request first. A mention of the maintainer does not move anything ahead, and replies come
-in batches, not as notifications arrive; asking again, in the same thread or another, does
-not either. Mention the maintainer when it is needed: a disagreement, a decision that is
-theirs to make, or work in several issues or pull requests to coordinate. Say what is
-needed in that comment. Otherwise, what helps is what the forms ask for: the logs for a
-bug, and for a pull request what you ran and what you saw.
+One person looks after Pision, with the help of AI agents. Reports and questions are welcome. Small pull requests are too, but there is
+no promise of when they are read, or that they are taken.
+
+**What is taken**
+
+- Repairs, tests, texts and translations for visionOS 27.3 on the PICO Space Pro.
+- For anything larger, open an issue first and wait for an answer. That goes for a point of the [roadmap](README.md#roadmap) as well.
+- Not taken: anything that decrypts App Store apps or gets around Apple's checks, firmware or files out of it, and other systems than
+  visionOS. A fault that iDroid has too is better repaired there.
+- iDroid's own changes come with its releases, about once a month, not one by one; only a repair of a severe fault may come before
+  ([docs/upstream.md](docs/upstream.md)). Until Pision has moved to iDroid's next release, the GPU patches take repairs and no new features.
+
+**How**
+
+1. Branch from `dev`, and make the pull request to `dev`. `main` is what is released.
+2. One subject for each pull request. Commits in English: `area: what changes`, then why.
+3. Say in the pull request what you tested and what you could not test. A change that a wearer meets needs somebody who wore the
+   headset; if you have none, say so.
+4. If an AI helped, name it. You answer for what you send.
+5. Sign off every commit and put the licence line into new files (both below). `python3 scripts/check-pr-hygiene.py --base origin/dev`
+   checks that.
+
+[AGENTS.md](AGENTS.md) has the code boundaries and the commands, [docs/dev-setup.md](docs/dev-setup.md) the build. No personal data in
+issues, logs or code: no serial numbers, addresses, accounts or pictures of people. Security faults go [here](SECURITY.md).
+
+**Be decent to each other.** Talk about the matter, not the person. Insults, harassment and publishing somebody's private data are not
+accepted; such posts are removed, and whoever goes on is blocked. Report it to the maintainer in private, in the way that
+[SECURITY.md](SECURITY.md) describes.
+
+The rest of this page is iDroid's text. It holds here too: where it says iDroid, it means Pision as well. To sign off afterwards, use
+`git rebase --signoff origin/dev`.
 
 ## Android settings and translations
 
@@ -34,8 +58,10 @@ projects' work, under those projects' licenses:
 | Path | License |
 | --- | --- |
 | `gpu/patches/`, `gpu/bundle/compat/` | changes to reims-vgpu and metal2vulkan, and what their build uses: `GPL-2.0-or-later OR LGPL-3.0-or-later`, as theirs |
+| `gpu/patches/mesa/` | changes to Mesa: MIT, as its own |
 | `tools/fwprep/aea/` | MIT, its authors' ([its LICENSE](tools/fwprep/aea/LICENSE)) |
 | `tools/fwprep/lzraven/` | a Go port of [liblzraven-rs](https://github.com/GravityLinux/liblzraven-rs)'s decoder, under its license: `GPL-2.0-or-later` |
+| `app/libs/` | libraries of others, as they are: Apache-2.0 ([LICENSES.txt](app/libs/LICENSES.txt)) |
 
 ## Sign-off (Developer Certificate of Origin)
 

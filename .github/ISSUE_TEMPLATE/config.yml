@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Reports come from the forms beside this file, so that they have what is needed.
+blank_issues_enabled: false
+contact_links:
+  - name: Known issues / 已知问题
+    url: https://github.com/hicane0/Pision/blob/main/README.md#known-issues
+    about: Please look here before you report. / 报告之前请先看一遍。
+  - name: A security fault / 安全漏洞
+    url: https://github.com/hicane0/Pision/security/advisories/new
+    about: Please report it in private, not as an issue. / 请私下报告，不要公开提交。

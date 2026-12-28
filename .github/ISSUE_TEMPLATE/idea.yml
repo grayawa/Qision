@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Idea or question / 建议或疑问
+description: Something you would like, or a question the README does not answer. / 想要的功能，或者 README 没有回答的问题。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Only the PICO Space Pro and visionOS 27.3 are supported for now. Requests to decrypt App Store apps or to get around Apple's checks are not taken up.
+        现在只支持 PICO Space Pro 和 visionOS 27.3。解密 App Store 应用、绕过 Apple 的认证之类的请求不会处理。
+  - type: textarea
+    id: what
+    attributes:
+      label: What it is about / 内容
+    validations:
+      required: true
