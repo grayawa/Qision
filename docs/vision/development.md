@@ -54,8 +54,12 @@ Our own tests in `tests/host` have their names and the lines that build them in 
 `scripts/test-host.sh`, which is iDroid's, reads that file after its own lists. Each group follows the test named by
 `vision_after`, so the order stays the same.
 
-In an arm64 Linux container, `socktest` fails at "scoped ephemeral bind", in iDroid 0.12.0 too. `scripts/test-host.sh` stops at the
-first failure. Run the remaining tests by name with `build/host/NAME`.
+Newer Linux kernels let only a process with `CAP_NET_ADMIN` filter a TCP socket (`SO_ATTACH_FILTER`, else `EPERM`). There
+`socktest` skips the checks of CarPlay's TCP port, which `ikernel` does not open without the filter. visionOS does not use that
+port. iDroid 0.13.0 opens it without the filter: the skip goes with the merge of that release.
+
+`scripts/test-host.sh` stops at the first failure. Run the remaining tests by name with `build/host/NAME`. Some need a
+limit of more than 2000 open files (`ulimit -n`).
 
 ## Options and switches
 
