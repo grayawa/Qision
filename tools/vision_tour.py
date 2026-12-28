@@ -843,7 +843,8 @@ def main():
     p.add_argument("--open-wait", type=float, default=25)
     p.add_argument("--boot-wait", type=float, default=300)
     p.add_argument("--guard-every", type=float, default=3)
-    o = p.parse_args()
+    # Apps and steps may stand after the options. parse_args() of older Pythons (3.9, Ubuntu's 3.12.3) refuses them there.
+    o = p.parse_intermixed_args()
     t = None
     try:
         if o.command == "off":
