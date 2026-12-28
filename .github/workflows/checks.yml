@@ -4,7 +4,7 @@
 # anybody can run at home (docs/dev-setup.md, "The checks"); nothing is decided here that a script does not decide.
 #
 # Which jobs run is decided by scripts/checks-plan.py from the files a change touches. `repository` always runs, and `result` is
-# green when all that had to run is.
+# green when all that had to run is, or when only a Mac was missing for `installer`: then it says that those tests did not run.
 #
 # No job has a secret, may write anything, or downloads firmware. No package is built: that needs a Mac with Xcode, and a
 # package made here would not be one to install. Every action is pinned by its commit; the comment behind it is its version.
@@ -180,11 +180,13 @@ jobs:
           scripts/test-host.sh 2>&1 | tee tests.log
           grep -q '^done$' tests.log
 
+  # These tests need Apple's Foundation. An Intel Mac, because GitHub has too few of the others: a job that gets no runner within
+  # 15 minutes is cancelled (actions/runner-images#15291), and neither timeout-minutes nor continue-on-error changes that.
   installer:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'installer')
-    runs-on: macos-15
-    timeout-minutes: 15
+    runs-on: macos-15-intel
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -192,12 +194,16 @@ jobs:
       - name: Tests of visionOS's installer of apps
         run: scripts/build-vision-installer.sh test
 
-  # Green only when every job that had to run is. Jobs left out are no fault.
+  # Green only when every job that had to run is. Jobs left out are no fault, and neither is a Mac that GitHub does not have:
+  # `actions: read` is to see whether `installer` ever had a runner. A pull request from a fork may have it, too.
   result:
     needs: [plan, repository, gpu-series, tests, fwprep, ikernel, ikernel-tests, installer]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -205,4 +211,5 @@ jobs:
       - name: All that had to run
         env:
           NEEDS: ${{ toJSON(needs) }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/checks-plan.py --result

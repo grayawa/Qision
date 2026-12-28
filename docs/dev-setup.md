@@ -170,10 +170,15 @@ Docker image 0.3 GB. Two scripts help on a small disk:
 What [checks.yml](../.github/workflows/checks.yml) runs, by hand. None needs a headset or firmware.
 
 On a pull request, and on a push to `dev`, only the jobs run that the changed files need: a change to documents alone gets the job
-`repository`, which always runs. `scripts/checks-plan.py` decides that and says it here, too: `scripts/checks-plan.py --base origin/dev`. A
-file that none of its rules knows runs everything, and so do `main` and a run started by hand. The last job, `result`, is green
-when all that had to run is. **A test that reads a file of another part** needs a rule there; `scripts/test_checks_plan.py` finds most
-of those that are missing.
+`repository`, which always runs. `scripts/checks-plan.py` decides that and says it here, too: `scripts/checks-plan.py --base
+origin/dev`. A file that none of its rules knows runs everything, and so does a run started by hand. `main` runs all but
+`installer`, which needs a Mac and runs only where the files it reads, or the workflow, change. The last job, `result`, is green
+when all that had to run is. **A test that reads a file of another part** needs a rule there; `scripts/test_checks_plan.py` finds
+most of those that are missing.
+
+GitHub cancels a job that gets no runner within 15 minutes, and that happens with Macs. If it happens to `installer`, `result` stays
+green and says that these tests did **not** run. GitHub still shows the run as failed, which no workflow can change. Start the job
+again, or run the tests on a Mac.
 
 | Command | Needs | Time on a Mac with 12 cores |
 | --- | --- | --- |

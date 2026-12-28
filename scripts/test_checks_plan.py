@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """scripts/checks-plan.py: what a change runs, that the rules cover what the tests read, and that the workflow has the same jobs."""
+import contextlib
+import http.server
 import importlib.util
+import io
 import json
+import os
 import re
 import subprocess
+import tempfile
+import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 from posixpath import dirname, normpath
 
@@ -69,8 +76,10 @@ class ChecksPlanTest(unittest.TestCase):
             self.assertEqual(runs(*files), jobs, files)
 
     def test_everything_for_what_no_rule_knows_and_what_all_jobs_use(self):
-        for path in ('new/thing.c', 'Makefile', 'guest/new/a.m', '.github/workflows/checks.yml', 'scripts/checks-plan.py', '.gitattributes'):
+        for path in ('new/thing.c', 'Makefile', 'guest/new/a.m', '.github/workflows/checks.yml'):
             self.assertEqual(runs('README.md', path), set(checks.JOBS), path)
+        for path in ('scripts/checks-plan.py', 'scripts/test_checks_plan.py', '.gitattributes', '.github/workflows/other.yml'):
+            self.assertEqual(runs('README.md', path), set(checks.JOBS) - {'installer'}, path)
 
     def test_a_rule_knows_each_file(self):
         self.assertEqual([f for f in FILES if not checks.jobs_of(f)[1]], [])
@@ -123,31 +132,118 @@ class ChecksPlanTest(unittest.TestCase):
             dev = 'refs/heads/dev'
             self.assertEqual(checks.of_event('pull_request', 'refs/pull/1/merge', {})[0], ['kernel/a.cpp'])
             self.assertEqual(checks.of_event('push', dev, {'before': 'abc'})[0], ['kernel/a.cpp'])
-            self.assertEqual(asked, [('HEAD^1', 'HEAD'), ('abc', 'HEAD')])
+            self.assertEqual(checks.of_event('push', checks.MAIN, {'before': 'def'})[0], ['kernel/a.cpp'])
+            self.assertEqual(asked, [('HEAD^1', 'HEAD'), ('abc', 'HEAD'), ('def', 'HEAD')])
             for name, ref, event in (('push', dev, {'before': '0' * 40}), ('push', dev, {}), ('push', dev, {'before': 'abc', 'forced': True}),
-                                     ('push', 'refs/heads/main', {'before': 'abc'}), ('workflow_dispatch', dev, {})):
+                                     ('push', checks.MAIN, {'before': '0' * 40}), ('workflow_dispatch', dev, {})):
                 self.assertIsNone(checks.of_event(name, ref, event)[0], (name, ref, event))
         finally:
             checks.changed = real
 
-    def test_the_result(self):
-        def needs(jobs, **results):
-            of = {'plan': 'success', 'repository': 'success', **{job: 'success' if job in jobs else 'skipped' for job in checks.JOBS}}
-            of.update({name.replace('_', '-'): value for name, value in results.items()})
-            return {job: {'result': value, 'outputs': {'jobs': json.dumps(jobs)} if job == 'plan' else {}} for job, value in of.items()}
+    def test_a_push_to_main_asks_for_the_mac_only_for_its_own_files(self):
+        def jobs(ref, *files):
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(checks, 'changed', lambda *r: list(files)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                event, out = Path(d, 'event'), Path(d, 'out')
+                event.write_text('{"before": "abc"}')
+                with mock.patch.dict(os.environ, GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(out), GITHUB_EVENT_NAME='push', GITHUB_REF=ref):
+                    self.assertEqual(checks.github(), 0)
+                return set(json.loads(out.read_text().split('=', 1)[1]))
 
-        self.assertEqual(checks.result(needs([])), [])
-        self.assertEqual(checks.result(needs(['tests'])), [])
-        self.assertEqual(checks.result(needs(list(checks.JOBS))), [])
-        self.assertEqual(checks.result(needs(['tests'], tests='failure')), ['tests: failure'])
-        self.assertEqual(checks.result(needs(['tests'], tests='cancelled')), ['tests: cancelled'])
-        self.assertEqual(checks.result(needs([], repository='failure')), ['repository: failure'])
-        self.assertEqual(checks.result(needs(['ikernel', 'ikernel-tests'], ikernel='failure', ikernel_tests='skipped')),
+        self.assertEqual(jobs(checks.MAIN, 'README.md'), set(checks.JOBS) - {'installer'})
+        self.assertEqual(jobs(checks.MAIN, 'guest/vision/installer/install_check.h'), set(checks.JOBS))
+        self.assertEqual(jobs('refs/heads/dev', 'README.md'), set())
+
+    def needs(self, jobs, **results):
+        of = {'plan': 'success', 'repository': 'success', **{job: 'success' if job in jobs else 'skipped' for job in checks.JOBS}}
+        of.update({name.replace('_', '-'): value for name, value in results.items()})
+        return {job: {'result': value, 'outputs': {'jobs': json.dumps(jobs)} if job == 'plan' else {}} for job, value in of.items()}
+
+    def test_the_result(self):
+        def result(needs):
+            bad, no_mac = checks.result(needs, lambda: self.fail('GitHub is asked only about a Mac that was cancelled'))
+            self.assertFalse(no_mac)
+            return bad
+
+        needs = self.needs
+        self.assertEqual(result(needs([])), [])
+        self.assertEqual(result(needs(['tests'])), [])
+        self.assertEqual(result(needs(list(checks.JOBS))), [])
+        self.assertEqual(result(needs(['tests'], tests='failure')), ['tests: failure'])
+        self.assertEqual(result(needs(['tests'], tests='cancelled')), ['tests: cancelled'])
+        self.assertEqual(result(needs(['installer'], installer='failure')), ['installer: failure'])
+        self.assertEqual(result(needs(['installer'], installer='skipped')), ['installer: skipped, and it had to run'])
+        self.assertEqual(result(needs([], repository='failure')), ['repository: failure'])
+        self.assertEqual(result(needs(['ikernel', 'ikernel-tests'], ikernel='failure', ikernel_tests='skipped')),
                          ['ikernel: failure', 'ikernel-tests: skipped, and it had to run'])
-        self.assertEqual(checks.result({'plan': {'result': 'failure', 'outputs': {}}}), ['the plan gave no answer'])
+        self.assertEqual(result({'plan': {'result': 'failure', 'outputs': {}}}), ['the plan gave no answer'])
         without = needs(['tests'])
         del without['fwprep']
-        self.assertEqual(checks.result(without), ['fwprep has no result'])
+        self.assertEqual(result(without), ['fwprep has no result'])
+
+    # As GitHub's API gave them on 2026-12-28: `installer` of run 52314068638, and a job that was cancelled while a step ran.
+    NO_RUNNER = {'name': 'installer', 'status': 'completed', 'conclusion': 'cancelled', 'runner_id': 0, 'runner_name': '', 'steps': []}
+    HUNG = {'name': 'installer', 'status': 'completed', 'conclusion': 'cancelled', 'runner_id': 1000292165,
+            'runner_name': 'GitHub Actions 1000292165', 'steps': [{'name': 'Set up job', 'conclusion': 'success'},
+                                                                  {'name': 'Tests', 'conclusion': 'cancelled'}]}
+
+    def test_no_mac(self):
+        cancelled = self.needs(['installer'], installer='cancelled')
+        others = [{**self.HUNG, 'name': 'tests', 'conclusion': 'success'}]
+        self.assertEqual(checks.result(cancelled, lambda: others + [self.NO_RUNNER]), ([], True))
+        red = (['installer: cancelled'], False)
+        self.assertEqual(checks.result(cancelled, lambda: others + [self.HUNG]), red)
+        # Whatever is missing or does not fit is no proof.
+        for jobs in ([], others, [self.NO_RUNNER] * 2, [{'name': 'installer'}], *(
+                [{**self.NO_RUNNER, key: self.HUNG[key]}] for key in ('runner_id', 'runner_name', 'steps')), *(
+                [{k: v for k, v in self.NO_RUNNER.items() if k != key}] for key in self.NO_RUNNER),
+                [{**self.NO_RUNNER, 'status': 'queued', 'conclusion': None}]):
+            self.assertEqual(checks.result(cancelled, lambda: jobs), red, jobs)
+        # It excuses the Mac alone.
+        both = self.needs(['installer', 'tests'], installer='cancelled', tests='failure')
+        self.assertEqual(checks.result(both, lambda: [self.NO_RUNNER]), (['tests: failure'], True))
+        tests = self.needs(['tests'], tests='cancelled')
+        self.assertEqual(checks.result(tests, lambda: [{**self.NO_RUNNER, 'name': 'tests'}]), (['tests: cancelled'], False))
+
+    def last_job(self, needs, status, answer):
+        """`--result` as the workflow starts it, with an API that answers this: exit code, output, summary, what the API was asked."""
+        asked = []
+
+        class Api(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked.append((self.path, self.headers['Authorization']))
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(json.dumps(answer).encode())
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.HTTPServer(('127.0.0.1', 0), Api) as server, tempfile.TemporaryDirectory() as d:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            summary, out = Path(d, 'summary'), io.StringIO()
+            env = {'NEEDS': json.dumps(needs), 'GITHUB_API_URL': f'http://127.0.0.1:{server.server_port}', 'GITHUB_REPOSITORY': 'o/r',
+                   'GITHUB_RUN_ID': '7', 'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_TOKEN': 'read-only', 'GITHUB_STEP_SUMMARY': str(summary)}
+            with mock.patch.dict(os.environ, env), mock.patch('sys.argv', ['checks-plan.py', '--result']), \
+                    mock.patch.object(checks.time, 'sleep'), contextlib.redirect_stdout(out):
+                code = checks.main()
+            server.shutdown()
+            return code, out.getvalue(), summary.read_text() if summary.exists() else '', asked
+
+    def test_the_last_job(self):
+        cancelled = self.needs(['installer'], installer='cancelled')
+        code, out, summary, asked = self.last_job(cancelled, 200, {'jobs': [self.NO_RUNNER]})
+        self.assertEqual((code, asked), (0, [('/repos/o/r/actions/runs/7/attempts/2/jobs?per_page=100', 'Bearer read-only')]))
+        self.assertIn("::warning title=The installer's tests did NOT run::", out)
+        self.assertNotIn('all that had to run succeeded', out)
+        self.assertIn('did NOT run', summary)
+        for status, answer, times in ((200, {'jobs': [self.HUNG]}, 1), (403, {'message': 'no'}, 3)):
+            code, out, summary, asked = self.last_job(cancelled, status, answer)
+            self.assertEqual((code, summary, len(asked)), (1, '', times))
+            self.assertIn('installer: cancelled', out)
+        for needs, want in ((self.needs(['installer']), 0), (self.needs([]), 0), (self.needs(['installer'], installer='failure'), 1)):
+            code, out, summary, asked = self.last_job(needs, 500, {})
+            self.assertEqual((code, summary, asked), (want, '', []))
 
     def test_the_workflow_has_these_jobs(self):
         parts = re.split(r'^  ([\w-]+):\n', WORKFLOW[WORKFLOW.index('\njobs:\n') + 7:], flags=re.M)
@@ -158,6 +254,8 @@ class ChecksPlanTest(unittest.TestCase):
             self.assertRegex(jobs[job], r'    needs: (plan|\[plan, ikernel\])\n', job)
         self.assertNotIn('needs:', jobs['repository'])
         self.assertIn('    if: always()\n', jobs['result'])
+        self.assertIn('    permissions:\n      contents: read\n      actions: read\n', jobs['result'])
+        self.assertNotRegex(WORKFLOW, r':\s*write\b|write-all|secrets\.')
         self.assertEqual(set(re.search(r'    needs: \[(.*)\]\n', jobs['result'])[1].split(', ')), set(jobs) - {'result'})
 
 
