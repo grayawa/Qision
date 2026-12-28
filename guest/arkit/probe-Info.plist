@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>PisionProbe</string>
+	<key>CFBundleIdentifier</key>
+	<string>dev.pision.arkit.probe</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>PisionProbe</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>PisionProbeRecordsOnly</key>
+	<false/>
+	<key>PisionProbeSeconds</key>
+	<integer>10</integer>
+	<key>ARAlgorithms</key>
+	<array>
+		<string>PisionProbeTimerAlgorithm</string>
+		<string>PisionProbeWriterAlgorithm</string>
+		<string>PisionProbeRecordAlgorithm</string>
+	</array>
+</dict>
+</plist>

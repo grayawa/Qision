@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- What every app has that came from Xcode, and nothing more: the test app must be refused what an app is refused. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>application-identifier</key><string>PISION.dev.pision.trackingtest</string>
+  <key>com.apple.developer.team-identifier</key><string>PISION</string>
+  <key>keychain-access-groups</key><array><string>PISION.dev.pision.trackingtest</string></array>
+</dict>
+</plist>

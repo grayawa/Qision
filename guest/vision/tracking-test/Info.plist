@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>dev.pision.trackingtest</string>
+  <key>CFBundleExecutable</key><string>TrackingTest</string>
+  <key>CFBundleName</key><string>TrackingTest</string>
+  <key>CFBundleDisplayName</key><string>Tracking Test</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>XROS</string></array>
+  <key>MinimumOSVersion</key><string>27.0</string>
+  <key>DTPlatformName</key><string>xros</string>
+  <key>DTPlatformVersion</key><string>27.3</string>
+  <key>DTSDKName</key><string>xros27.3</string>
+  <key>UIDeviceFamily</key><array><integer>7</integer></array>
+  <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
+  <key>NSHandsTrackingUsageDescription</key><string>Draws a dot on each joint of your hands, and measures how often and how late they come. No position is kept.</string>
+  <key>NSWorldSensingUsageDescription</key><string>Puts one marker into the room and measures whether it stays. No position is kept.</string>
+  <key>UIApplicationSceneManifest</key>
+  <dict>
+    <key>UIApplicationSupportsMultipleScenes</key><true/>
+    <key>UIApplicationPreferredDefaultSceneSessionRole</key><string>UIWindowSceneSessionRoleApplication</string>
+    <key>UISceneConfigurations</key><dict/>
+  </dict>
+</dict>
+</plist>
