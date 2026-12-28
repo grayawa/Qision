@@ -61,6 +61,9 @@ port. iDroid 0.13.0 opens it without the filter: the skip goes with the merge of
 `scripts/test-host.sh` stops at the first failure. Run the remaining tests by name with `build/host/NAME`. Some need a
 limit of more than 2000 open files (`ulimit -n`).
 
+GitHub's runners read the memory of new processes from outside, and each hole in shared memory that is read gets a page. So a
+test must not take the number of resident pages (`mincore`) for what `ikernel` did.
+
 ## Options and switches
 
 All that Pision added. A package for others takes no switch from an intent (`AppId.RELEASE`). Prefer a fixed value to a new switch,

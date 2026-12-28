@@ -5,13 +5,12 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <vector>
+#include <initializer_list>
 
 #include "../../kernel/shm.h"
 
@@ -48,42 +47,43 @@ static bool all_zero(const uint8_t* p, size_t n) {
   return true;
 }
 
-// Residency is checked after zero/free returns. A later shmem collapse can
-// repopulate a correctly punched hole without any access by this process.
-// Exclude that independent operation on these test pages, not on the arena
-// in production. Kernels without THP may reject the advice; still run every
-// residency assertion there rather than skipping the check.
-static void exclude_collapse(void* p, size_t n) {
-  const size_t page = sysconf(_SC_PAGESIZE), mask = page - 1;
-  const uintptr_t lo = reinterpret_cast<uintptr_t>(p) & ~mask;
-  const uintptr_t hi = (reinterpret_cast<uintptr_t>(p) + n + mask) & ~mask;
-  const int rc = madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_NOHUGEPAGE);
-  check(rc == 0 || errno == EINVAL, "set the residency fixture's local collapse policy");
-}
-
-static size_t count_resident_pages(void* addr, size_t len, size_t page) {
-  std::vector<unsigned char> vec(len / page, 0);
-  if (mincore(addr, len, vec.data()) != 0) {
-    fprintf(stderr, "mincore failed: %s\n", strerror(errno));
-    return static_cast<size_t>(-1);
+// What shm gave back last. From the moment the kernel has taken the pages they allow no access until reopen():
+// if shm touches one of them again, SIGSEGV ends the test. Which pages are resident says nothing about shm:
+// whoever reads this process from outside (/proc/PID/mem, as the agent on GitHub's runners does with each new
+// process) fills the holes with new pages, and a hole in a huge page may keep its pages.
+static uintptr_t removed_lo, removed_hi;
+extern "C" int __real_madvise(void*, size_t, int);
+extern "C" int __wrap_madvise(void* p, size_t n, int advice) {
+  const int r = __real_madvise(p, n, advice);
+  if (advice == MADV_REMOVE && r == 0 && mprotect(p, n, PROT_NONE) == 0) {
+    removed_lo = reinterpret_cast<uintptr_t>(p);
+    removed_hi = removed_lo + n;
   }
-  size_t resident = 0;
-  for (size_t i = 0; i < vec.size(); ++i)
-    if (vec[i] & 1) {
-      if (!resident) fprintf(stderr, "first resident page: %zu of %zu\n", i, vec.size());
-      ++resident;
-    }
-  return resident;
+  return r;
 }
 
-static void check_tail_non_resident(const void* p, size_t n, const char* what) {
-  const size_t page = sysconf(_SC_PAGESIZE);
-  const uintptr_t mask = page - 1;
-  uintptr_t page1 = (reinterpret_cast<uintptr_t>(p) + mask) & ~mask;
-  uintptr_t end_aligned = (reinterpret_cast<uintptr_t>(p) + n + mask) & ~mask;
-  size_t tail_len = static_cast<size_t>(end_aligned - page1);
-  check(tail_len == n, "punched tail length covers final partial page");
-  check(count_resident_pages(reinterpret_cast<void*>(page1), tail_len, page) == 0, what);
+static void reopen() {
+  if (removed_hi) mprotect(reinterpret_cast<void*>(removed_lo), removed_hi - removed_lo, PROT_READ | PROT_WRITE);
+  removed_lo = removed_hi = 0;
+}
+
+static uintptr_t page_up(const void* p) {
+  const uintptr_t mask = sysconf(_SC_PAGESIZE) - 1;
+  return (reinterpret_cast<uintptr_t>(p) + mask) & ~mask;
+}
+
+// Fills a block, frees it and allocates it again. All its pages past the first are to be given back, and zero
+// afterwards without a touch of shm's.
+static uint8_t* free_and_alloc(uint8_t* p, size_t n, const char* back, const char* same) {
+  reopen();
+  memset(p, 0xA5, n);
+  shm::free(p);
+  check(removed_lo == page_up(p) && removed_hi >= page_up(p + n), back);
+  fflush(stdout);
+  auto* again = static_cast<uint8_t*>(shm::alloc(n));
+  reopen();
+  check(again == p, same);
+  return again;
 }
 
 int main() {
@@ -95,38 +95,32 @@ int main() {
     check(p1 != nullptr && all_zero(p1, n), "small fresh alloc is zero");
     memset(p1, 0xA5, n);
     shm::free(p1);
+    reopen();
 
     uint8_t* p2 = static_cast<uint8_t*>(shm::alloc(n));
     check(p2 == p1 && all_zero(p2, n), "small reused alloc is zeroed");
     shm::free(p2);
+    reopen();
 
     uint8_t* p3 = static_cast<uint8_t*>(shm::alloc_raw(n));
     check(p3 == p1, "small alloc_raw reuses free list slot");
     memset(p3, 0x5A, n);
     shm::free(p3);
+    reopen();
 
     uint8_t* p4 = static_cast<uint8_t*>(shm::alloc(n));
     check(p4 == p1 && all_zero(p4, n), "small alloc after alloc_raw+free is zeroed");
     shm::free(p4);
+    reopen();
   }
 
-  // 1b. >=64 KiB size-class blocks punch tail pages on free and keep them non-resident on reuse.
+  // 1b. >=64 KiB size-class blocks give their tail pages back on free, and reuse does not touch them.
   constexpr size_t kMed = 200 * 1024;  // fits in the 256 KiB size class
   const size_t page = sysconf(_SC_PAGESIZE);
   uint8_t* m1 = static_cast<uint8_t*>(shm::alloc(kMed));
   check(m1 != nullptr, "medium size-class fresh alloc succeeds");
-  exclude_collapse(m1, kMed);
-  memset(m1, 0xA5, kMed);
-  shm::free(m1);
-
-  uint8_t* m2 = static_cast<uint8_t*>(shm::alloc(kMed));
-  check(m2 == m1, "medium size-class reused alloc pops same block");
-  const uintptr_t med_tail_lo = (reinterpret_cast<uintptr_t>(m2) + page - 1) & ~(page - 1);
-  const uintptr_t med_tail_hi = (reinterpret_cast<uintptr_t>(m2) + kMed) & ~(page - 1);
-  check(med_tail_hi > med_tail_lo &&
-            count_resident_pages(reinterpret_cast<void*>(med_tail_lo),
-                                 static_cast<size_t>(med_tail_hi - med_tail_lo), page) == 0,
-        "medium size-class reused alloc leaves punched tail pages non-resident");
+  uint8_t* m2 = free_and_alloc(m1, kMed, "medium size-class free gives the tail pages back",
+                               "medium size-class reused alloc pops same block");
   check(all_zero(m2, kMed), "medium size-class reused alloc reads zero across head and tail");
   shm::free(m2);
 
@@ -134,19 +128,10 @@ int main() {
   constexpr size_t kBig = 2 * 1024 * 1024;
   uint8_t* b1 = static_cast<uint8_t*>(shm::alloc(kBig));
   check(b1 != nullptr, "large fresh alloc succeeds");
-  exclude_collapse(b1, kBig);
-  memset(b1, 0xA5, page);
-  b1[kBig / 2] = 0xA5;
-  b1[kBig - 1] = 0xA5;
-  shm::free(b1);
-
-  uint8_t* b2 = static_cast<uint8_t*>(shm::alloc(kBig));
-  check(b2 == b1, "large reused alloc pops same block");
-  check_tail_non_resident(b2, kBig, "large reused alloc leaves punched pages non-resident");
-  check(b2[0] == 0 && b2[4079] == 0 && b2[4080] == 0 && b2[kBig / 2] == 0 && b2[kBig - 1] == 0,
-        "large reused alloc reads zero across head page and punched holes");
-  check(all_zero(b2, page), "both sides of the host page boundary are zero");
+  uint8_t* b2 = free_and_alloc(b1, kBig, "large free gives the pages past the first back", "large reused alloc pops same block");
+  check(all_zero(b2, kBig), "large reused alloc reads zero across head page and punched holes");
   shm::free(b2);
+  reopen();
 
   // 3. alloc_raw on large block followed by alloc still yields clean zeroed memory.
   uint8_t* b3 = static_cast<uint8_t*>(shm::alloc_raw(kBig));
@@ -157,23 +142,20 @@ int main() {
   b3[kBig - 1] = 0x3C;
   check(b3[0] == 0x3C && b3[kBig / 2] == 0x3C && b3[kBig - 1] == 0x3C,
         "large alloc_raw accepts writes");
-  shm::free(b3);
-
-  uint8_t* b4 = static_cast<uint8_t*>(shm::alloc(kBig));
-  check(b4 == b1, "large alloc after alloc_raw reuses block");
-  check_tail_non_resident(b4, kBig, "large alloc after alloc_raw preserves zero-hole residency");
+  uint8_t* b4 = free_and_alloc(b3, kBig, "large free after alloc_raw gives the pages back", "large alloc after alloc_raw reuses block");
   check(all_zero(b4, kBig), "large alloc after alloc_raw+free is zero across full 2 MiB");
   shm::free(b4);
 
   // A page-aligned start and a partial last page must keep the following bytes.
   auto* bytes = static_cast<uint8_t*>(shm::alloc(4 * page));
-  exclude_collapse(bytes, 4 * page);
   const uintptr_t mask = page - 1;
   auto* start = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(bytes) + page) & ~mask);
   const size_t len = page + page / 2;
+  reopen();
   memset(start - 1, 0x5A, len + 2);
   shm::zero(start, len);
-  check(count_resident_pages(start, page, page) == 0, "zero releases the complete host page");
+  check(removed_lo == reinterpret_cast<uintptr_t>(start) && removed_hi == removed_lo + page, "zero releases the complete host page");
+  reopen();
   check(all_zero(start, len) && start[-1] == 0x5A && start[len] == 0x5A,
         "zero retains the bytes on either side of the range");
   shm::free(bytes);
