@@ -4,8 +4,9 @@
 """Fast PR hygiene and gpu/patches/ guardrails for iDroid.
 
 Checks:
-  1. DCO sign-off (`Signed-off-by: Name <email>`) on every commit in BASE..HEAD,
-     including merge commits.
+  1. DCO sign-off (`Signed-off-by: Name <email>`) on every commit in BASE..HEAD
+     but merge commits: GitHub's site makes those without the line. What a merge
+     brings in is checked commit by commit.
   2. SPDX-License-Identifier header (and license zone) on newly added source,
      script, and app/res XML files in BASE...HEAD, on a modified or renamed file
      that no longer carries the header it had at the merge base, plus newly added
@@ -384,6 +385,7 @@ def check_dco(repo: Path, base: str, head: str) -> tuple[int, list[str]]:
         [
             "log",
             "--no-show-signature",
+            "--no-merges",
             "--format=%H%x1f%s%x1f%(trailers:key=Signed-off-by,only=true)%x1e",
             f"{base}..{head}",
             "--",

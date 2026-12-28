@@ -173,22 +173,41 @@ class PrHygieneTest(unittest.TestCase):
                 self.commit(msg, signoff=False)
                 self.assert_fails("--base", self.base, contains="missing valid Signed-off-by")
 
-    def test_dco_checks_merge_commits_in_range(self):
+    def merge(self, *, side_signed: bool) -> str:
+        """main and side with a commit each, and side merged into main without a sign-off; the commit on side."""
         self.git("checkout", "-q", "-b", "side", self.base)
         self.write("kernel/side.cpp", "// SPDX-License-Identifier: GPL-3.0-or-later\nint s;\n")
-        self.commit("side commit", signoff=True)
+        side = self.commit("side commit", signoff=side_signed)
 
         self.git("checkout", "-q", "main")
         self.write("kernel/main_new.cpp", "// SPDX-License-Identifier: GPL-3.0-or-later\nint m;\n")
         self.commit("main commit", signoff=True)
-
-        # Unsigned merge commit inside range MUST fail.
         self.git("merge", "--no-ff", "-m", "Merge branch 'side'", "side")
-        self.assert_fails("--base", self.base, contains="Merge branch 'side'")
+        self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
+        return side
 
-        # Signed merge commit passes.
-        self.git("commit", "--amend", "-s", "--no-edit")
-        self.assert_ok("--base", self.base, "--head", "HEAD")
+    def test_dco_leaves_out_merge_commits(self):
+        self.merge(side_signed=True)
+        self.assertIn("DCO: ok (2 commit(s)", self.assert_ok("--base", self.base, "--head", "HEAD"))
+
+    def test_dco_checks_commits_behind_a_merge(self):
+        side = self.merge(side_signed=False)
+        out = self.assert_fails("--base", self.base, contains=f"commit {side[:12]} (side commit)")
+        self.assertNotIn("Merge branch 'side'", out)
+
+    def test_dco_checks_commits_after_a_merge(self):
+        self.merge(side_signed=True)
+        self.commit("unsigned after the merge", signoff=False)
+        self.assert_fails("--base", self.base, contains="unsigned after the merge")
+
+    def test_spdx_sees_what_a_merge_commit_adds_by_hand(self):
+        self.merge(side_signed=True)
+        self.write("kernel/by_hand.cpp", "int h;\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "--amend", "--no-edit")
+        self.assertEqual(len(self.git("log", "-1", "--format=%P").split()), 2)
+        out = self.assert_fails("--base", self.base, contains="kernel/by_hand.cpp")
+        self.assertIn("DCO: ok", out)
 
     def test_github_pr_synthetic_merge_head_pattern(self):
         # Simulate main advancing after PR branched, and GitHub creating an unsigned merge commit.
