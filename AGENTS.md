@@ -16,8 +16,8 @@ the guest's code runs on the headset's own CPU, and Metal runs on Vulkan. vision
   layouts of interfaces are allowed where the file says where they are from ([CONTRIBUTING.md](CONTRIBUTING.md)).
 - **Nothing private:** no home paths, network addresses, serial numbers, mail addresses, lists of installed apps, pictures or
   measurements of a person. Notes for one machine go into a file named `*.local.md`, which git ignores.
-- **Branches:** `main` is what is released, `dev` is the work, `upstream` is iDroid with our names. Branch from `dev` as `feat/…`,
-  `fix/…` or `merge/…`; pull requests go to `dev`. Agents do not merge them.
+- **Branches:** `main` is what is released, `dev` is the work. Branch from `dev` as `feat/…`, `fix/…` or `merge/…`; pull requests go
+  to `dev`. Agents do not merge them. `upstream`, iDroid with our names, is made in one's own clone for a merge and never pushed.
 - **iDroid's releases only,** never its `main` between two of them; code and GPU sources in one go, about once a month. Until the move to
   its next release our GPU patches get repairs only, no new features ([docs/upstream.md](docs/upstream.md)).
 - **A pull request says** what it changes, how it was tested, what was not tested, and which AI was used (`unknown` where you

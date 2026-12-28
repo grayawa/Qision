@@ -6,7 +6,8 @@
 #   - the Java package is dev.pision.app, and the app's texts say Pision;
 #   - its front pages, its website, its workflows and the documents we do without are left out.
 # The commit has two parents, the last one of `upstream` and iDroid's own, so iDroid's authors stay in the history.
-# It changes that branch of this clone and nothing else: no file, no other branch, and nothing is sent anywhere.
+# It changes that branch of this clone and nothing else: no file, no other branch, and nothing is sent anywhere. Our repository
+# has no such branch: this goes on from the last commit it made that is in the history of what is checked out.
 #   scripts/upstream.sh v0.12.0         a tag of iDroid's (refs/idroid/tags, or this clone's own), or a commit
 #   scripts/upstream.sh --tree REV      only the tree's id, no commit
 set -eu
@@ -94,9 +95,28 @@ PY
 )
 if [ -n "$only_tree" ]; then echo "$tree"; exit 0; fi
 
-if last=$(git rev-parse --verify --quiet refs/heads/upstream); then :
-elif last=$(git rev-parse --verify --quiet refs/remotes/origin/upstream); then :
-else echo "upstream.sh: no branch upstream here or at origin" >&2; exit 1
+# The last commit of this script's that is merged here. It names iDroid's commit, which is its last parent: a commit that only has
+# such a title does not count.
+merged=
+for c in $(git log --format=%H --grep='^upstream: iDroid ' HEAD); do
+  named=$(git log -1 --format=%B "$c" | sed -n "s/.*ade by scripts\/upstream\.sh from iDroid's commit \([0-9a-f]\{8,40\}\).*/\1/p")
+  case "$(git rev-parse "$c^@" | tail -1)" in "${named:-none}"*) merged="$merged $c" ;; esac
+done
+# shellcheck disable=SC2086  # one word for each commit
+[ -z "$merged" ] || merged=$(git merge-base --independent $merged)
+by_hand="Make the branch from the last \"upstream: iDroid ...\" commit that dev holds: git branch -f upstream COMMIT"
+case "$merged" in *"
+"*) echo "upstream.sh: more than one commit here may be the last of iDroid's:" $merged >&2; echo "$by_hand" >&2; exit 1 ;; esac
+if ! last=$(git rev-parse --verify --quiet refs/heads/upstream); then
+  last=$merged
+  [ -n "$last" ] || { echo "upstream.sh: no commit of this script's in the history of $(git rev-parse --short HEAD)." \
+    "Is this a branch from dev, and the clone a whole one (git fetch --unshallow)?" >&2; echo "$by_hand" >&2; exit 1; }
+elif [ -n "$merged" ] && ! git merge-base --is-ancestor "$merged" "$last"; then
+  # An older branch from the last time goes on; one that went another way is for a person to look at.
+  git merge-base --is-ancestor "$last" "$merged" ||
+    { echo "upstream.sh: the branch upstream here does not hold $(git rev-parse --short "$merged"), which is merged." >&2
+      echo "$by_hand" >&2; exit 1; }
+  last=$merged
 fi
 # iDroid's commit that `upstream` holds now may be done once more: the first time, when the last merge did not go through this
 # script, and after a change of the rules above. It is the last parent of a commit of this script's, or the branch itself. An older
@@ -108,6 +128,7 @@ again=
 if git merge-base --is-ancestor "$rev" "$last" && { [ -z "$again" ] || [ "$tree" = "$(git rev-parse "$last^{tree}")" ]; }; then
   # Whoever merges `upstream` now would take more than was asked for.
   [ -n "$again" ] || { echo "upstream.sh: upstream has gone beyond $1 already: $(git log -1 --format='%h %s' "$last")" >&2; exit 1; }
+  git update-ref -m "upstream.sh" refs/heads/upstream "$last"  # it may not have been here
   echo "upstream.sh: $1 is on upstream already"
   exit 0
 fi

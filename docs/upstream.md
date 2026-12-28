@@ -8,6 +8,9 @@ The branch `upstream` holds iDroid's tree as Pision wants it: renamed, without i
 without nine more documents about phones and its other systems. Each commit on it has two parents, the last one of `upstream` and iDroid's own
 commit, so iDroid's authors stay in the history.
 
+Our repository has no such branch. The script makes it in your clone when a release is merged, and goes on from the last
+"upstream: iDroid …" commit in the history of `dev`.
+
 ## When
 
 - **Releases only.** Pision follows iDroid's releases and never its `main` between two of them.
@@ -51,18 +54,22 @@ iDroid's: it is from before this rule.
    git config rerere.enabled true                 # git remembers how a conflict was solved
    ```
 
-2. Fetch, and let the script make the commit from the release's tag. It changes the branch `upstream` in your clone and nothing else:
+2. Fetch, start a branch for the merge, and let the script make the commit from the release's tag. It changes the branch `upstream` in
+   your clone and nothing else:
 
    ```sh
+   git fetch origin
    git fetch idroid
    git for-each-ref refs/idroid/tags              # the releases there are
-   scripts/upstream.sh v0.13.0                    # the one to take, here as an example
+   git switch --no-track -c merge/idroid-0.13.0 origin/dev   # the one to take, here as an example
+   scripts/upstream.sh v0.13.0
    ```
 
-3. Merge on a branch of its own:
+   If the script cannot tell where to go on, it says how to make the branch by hand.
+
+3. Merge:
 
    ```sh
-   git switch -c merge/idroid-0.13.0 origin/dev
    git merge upstream
    ```
 
@@ -84,4 +91,4 @@ iDroid's: it is from before this rule.
 7. One pull request to `dev` that lists what was solved by hand. It is merged as a merge commit, never squashed: only so does git
    know the next time what is already in.
 
-Push `upstream` to our repository together with the pull request. Never push anything to iDroid.
+Do not push `upstream`: the merge brings its commits. Never push anything to iDroid.
