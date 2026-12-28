@@ -8,6 +8,10 @@ set -e
 cd "$(dirname "$0")/.."
 . scripts/device.sh
 B=build/guest-dns/idroid-dns
+# A visionOS root (Pision) takes the daemon built for visionOS, as in scripts/install-audio.sh.
+case $(dsh "cat '$D/root/System/Library/Caches/idroid/identity' 2>/dev/null" | sed -n 's/^machine=//p' | tr -d '\r') in
+  RealityDevice*) B=build/guest-dns/idroid-dns-xros ;;
+esac
 if [ ! -f "$B" ]; then
   echo "no DNS bridge: scripts/build-dns.sh has not run" >&2
   exit 0

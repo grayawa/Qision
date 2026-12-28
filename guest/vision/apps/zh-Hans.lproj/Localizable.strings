@@ -1,0 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+"title" = "Pision 应用";
+"what" = "用 .ipa 文件添加应用、移除应用，以及打开 Pision 的设置：日志、许可证、删除 visionOS。";
+"open" = "打开";
+"failed" = "页面没能打开。请从 PICO 的资源库重新打开 Pision，再试一次。";

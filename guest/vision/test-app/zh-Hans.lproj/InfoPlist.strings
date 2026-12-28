@@ -1,0 +1,3 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+"CFBundleDisplayName" = "Pision 测试";
+"NSHandsTrackingUsageDescription" = "在“手部追踪”页面画出你的双手，数捏合次数，并让指尖推动小球。不保存也不发送任何手部数据。";

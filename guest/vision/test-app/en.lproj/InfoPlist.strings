@@ -1,0 +1,3 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+"CFBundleDisplayName" = "Pision Test";
+"NSHandsTrackingUsageDescription" = "Draws your hands on the page Hand tracking, counts pinches and lets your fingertips push balls. Nothing of your hands is kept or sent.";

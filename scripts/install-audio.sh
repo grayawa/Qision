@@ -9,6 +9,11 @@ set -e
 cd "$(dirname "$0")/.."
 . scripts/device.sh
 B=build/guest-audio/iDroidAudio.driver
+# A visionOS root (Pision) takes the driver built for visionOS: the root's device is in the
+# identity fwprep writes beside the registry, as scripts/boot-gpu.sh reads it.
+case $(dsh "cat '$D/root/System/Library/Caches/idroid/identity' 2>/dev/null" | sed -n 's/^machine=//p' | tr -d '\r') in
+  RealityDevice*) B=build/guest-audio-xros/iDroidAudio.driver ;;
+esac
 if [ ! -f "$B/iDroidAudio" ]; then
   echo "no sound: scripts/build-audio.sh has not run" >&2
   exit 0

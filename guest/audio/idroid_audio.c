@@ -44,6 +44,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "downmix.h"
+#include "limiter.h"
+
 #if IDROID_AUDIO_MAC
 enum { kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kObjVolume = 4, kObjMute = 5 };
 enum { kSpeaker, kDeviceCount };
@@ -61,6 +64,25 @@ enum { kSpeaker, kActuator, kInput, kDeviceCount };  // the devices, as the arra
 #define kMicUID CFSTR("DigitalMic")
 #endif
 #define kSampleRate 48000.0
+// Pision: visionOS's Virtual Audio builds the default device's aggregate on its own null device,
+// which runs at 44.1 kHz, and keeps for the device only the rates its streams share with the
+// aggregate. A speaker that has 48 kHz alone leaves no rate, and every session's activation
+// fails (docs/vision/sound.md). On visionOS the speaker also takes 44.1 kHz; the
+// link to the host then carries that rate (the format record names it).
+// The speaker also starts at 44.1 kHz there: Virtual Audio builds the speaker's DSP graph
+// (speaker_general) for the rate the speaker has when the route first comes up, with a fixed
+// slice, and does not build it again when the rate changes. A graph built at 48 kHz then
+// refuses every 441-frame, 44.1 kHz cycle of the aggregate ("cannot preflight because slice
+// duration is not equal to graph's fixed slice duration") and the speaker gets silence
+// (docs/vision/sound.md).
+#if defined(TARGET_OS_VISION) && TARGET_OS_VISION
+static const Float64 kSpeakerRates[] = {44100.0, 48000.0};
+#define kSpeakerStartRate 44100.0
+#else
+static const Float64 kSpeakerRates[] = {kSampleRate};
+#define kSpeakerStartRate kSampleRate
+#endif
+#define kSpeakerRateCount (sizeof kSpeakerRates / sizeof kSpeakerRates[0])
 #define kChannels 2
 #define kMaxSpeakerChannels 4
 #define kBytesPerFrame (kChannels * 2)
@@ -81,7 +103,8 @@ static UInt32 gRefCount;
 static UInt32 gIOClients[kDeviceCount];       // guarded by gLock
 static UInt64 gAnchorHostTime[kDeviceCount];  // guarded by gLock: host time of sample 0
 static UInt64 gPeriods[kDeviceCount];         // guarded by gLock: time stamps given so far
-static Float64 gHostTicksPerFrame;
+static Float64 gHostTicksPerSecond;     // mach_absolute_time ticks in a second
+static Float64 gSpeakerRate = kSpeakerStartRate;  // changed only by PerformDeviceConfigurationChange
 static int gSpeaker = -1;          // /dev/idroid-audio
 #if !IDROID_AUDIO_MAC
 static int gMic = -1, gDemand = -1;  // opened once at initialization
@@ -113,6 +136,10 @@ static const AudioStreamBasicDescription kFormat = {
 // The host audio link always carries 2-channel stereo PCM, so 4-channel output is downmixed
 // to stereo in DoIOOperation.
 static UInt32 gSpeakerChannels = kChannels;
+// How the four outputs fold into the link's two (downmix.h): iPad's interleaved pairs, or
+// visionOS's speaker_general, which joins its stereo input as [L, L, R, R].
+static enum downmix4_layout gSpeakerLayout = DOWNMIX4_PAIRS_INTERLEAVED;
+static struct limiter gLimiter;  // visionOS's; the IO thread's, reset before its first cycle
 // Only the speaker copy expands to four channels on iPad. The input stays stereo PCM16.
 static const AudioStreamBasicDescription kStereoFormat = {
     .mSampleRate = kSampleRate,
@@ -132,19 +159,32 @@ static void init_speaker_format(void) {
   gSpeakerFormat = kFormat;
   char machine[64] = {0};
   size_t len = sizeof machine - 1;
-  if (sysctlbyname("hw.machine", machine, &len, NULL, 0) == 0 && strncmp(machine, "iPad", 4) == 0) {
+  // Pision: the headset's speaker_general outputs 4 channels too (two stereo pairs).
+  if (sysctlbyname("hw.machine", machine, &len, NULL, 0) == 0 &&
+      (strncmp(machine, "iPad", 4) == 0 || strncmp(machine, "RealityDevice", 13) == 0)) {
     gSpeakerChannels = 4;
-    gSpeakerFormat = kStereoFormat;
+    if (strncmp(machine, "RealityDevice", 13) == 0) gSpeakerLayout = DOWNMIX4_SIDES_ADJACENT;
+    // Pision: visionOS's mix passes full scale (limiter.h), so it stays Float32 up to the limiter.
+    gSpeakerFormat = gSpeakerLayout == DOWNMIX4_SIDES_ADJACENT ? kFormat : kStereoFormat;
     gSpeakerFormat.mChannelsPerFrame = 4;
-    gSpeakerFormat.mBytesPerFrame = 4 * 2;
-    gSpeakerFormat.mBytesPerPacket = 4 * 2;
+    gSpeakerFormat.mBytesPerFrame = 4 * gSpeakerFormat.mBitsPerChannel / 8;
+    gSpeakerFormat.mBytesPerPacket = gSpeakerFormat.mBytesPerFrame;
   }
+  gSpeakerFormat.mSampleRate = gSpeakerRate;
 }
 
 static const AudioStreamBasicDescription* speaker_format(void) {
   pthread_once(&gSpeakerFormatOnce, init_speaker_format);
   return &gSpeakerFormat;
 }
+#endif
+
+static bool speaker_rate_supported(Float64 rate) {
+  for (size_t k = 0; k < kSpeakerRateCount; ++k)
+    if (rate == kSpeakerRates[k]) return true;
+  return false;
+}
+#if !IDROID_AUDIO_MAC
 
 // Publish the input only if the host prepared both endpoints for this boot.
 static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }
@@ -423,7 +463,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioPlugInClassID);
         case kAudioObjectPropertyOwner: PUT(AudioObjectID, kAudioObjectUnknown);
-        case kAudioObjectPropertyManufacturer: PUT(CFStringRef, CFSTR("iDroid"));
+        case kAudioObjectPropertyManufacturer: PUT(CFStringRef, CFSTR("Pision"));
         case kAudioObjectPropertyOwnedObjects:
         case kAudioPlugInPropertyDeviceList:
           return put_array(kDevices, count, sizeof(AudioObjectID), inSize, outSize, out);
@@ -466,11 +506,11 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioDeviceClassID);
         case kAudioObjectPropertyOwner: PUT(AudioObjectID, kObjPlugIn);
 #if IDROID_AUDIO_MAC
-        case kAudioObjectPropertyName: PUT(CFStringRef, CFSTR("iDroid Speakers"));
+        case kAudioObjectPropertyName: PUT(CFStringRef, CFSTR("Pision Speakers"));
 #else
         case kAudioObjectPropertyName: PUT(CFStringRef, uid);
 #endif
-        case kAudioObjectPropertyManufacturer: PUT(CFStringRef, CFSTR("iDroid"));
+        case kAudioObjectPropertyManufacturer: PUT(CFStringRef, CFSTR("Pision"));
         case kAudioDevicePropertyDeviceUID: PUT(CFStringRef, uid);
         case kAudioDevicePropertyModelUID: PUT(CFStringRef, CFSTR("iDroidAudio"));
         case kAudioDevicePropertyTransportType: PUT(UInt32, kAudioDeviceTransportTypeBuiltIn);
@@ -487,6 +527,11 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
           PUT(UInt32, present && (input || index == kSpeaker));  // no sound on the motor
         case kAudioDevicePropertyLatency:
+#if !IDROID_AUDIO_MAC
+          // Pision: what visionOS's limiter holds back, for the system to count in.
+          if (object == kObjDevice && output_side && gSpeakerLayout == DOWNMIX4_SIDES_ADJACENT) PUT(UInt32, kLimiterFrames - 1);
+#endif
+          PUT(UInt32, 0);
         case kAudioDevicePropertySafetyOffset: PUT(UInt32, 0);
 #if IDROID_AUDIO_MAC
         case kAudioObjectPropertyOwnedObjects:
@@ -519,8 +564,13 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
           return put_array(&source, input && present, sizeof(AudioObjectID), inSize, outSize, out);
         }
 #endif
-        case kAudioDevicePropertyNominalSampleRate: PUT(Float64, kSampleRate);
+        case kAudioDevicePropertyNominalSampleRate: PUT(Float64, object == kObjDevice ? gSpeakerRate : kSampleRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: {
+          if (object == kObjDevice) {
+            AudioValueRange rates[kSpeakerRateCount];
+            for (size_t k = 0; k < kSpeakerRateCount; ++k) rates[k] = (AudioValueRange){kSpeakerRates[k], kSpeakerRates[k]};
+            return put_array(rates, kSpeakerRateCount, sizeof(AudioValueRange), inSize, outSize, out);
+          }
           static const AudioValueRange kRates[1] = {{kSampleRate, kSampleRate}};
           return put_array(kRates, 1, sizeof(AudioValueRange), inSize, outSize, out);
         }
@@ -586,6 +636,15 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioStreamPropertyPhysicalFormat: PUT(AudioStreamBasicDescription, *format);
         case kAudioStreamPropertyAvailableVirtualFormats:
         case kAudioStreamPropertyAvailablePhysicalFormats: {
+          if (object == kObjStream) {  // the speaker's: one for each rate it takes
+            AudioStreamRangedDescription formats[kSpeakerRateCount];
+            for (size_t k = 0; k < kSpeakerRateCount; ++k) {
+              formats[k].mFormat = *format;
+              formats[k].mFormat.mSampleRate = kSpeakerRates[k];
+              formats[k].mSampleRateRange = (AudioValueRange){kSpeakerRates[k], kSpeakerRates[k]};
+            }
+            return put_array(formats, kSpeakerRateCount, sizeof(AudioStreamRangedDescription), inSize, outSize, out);
+          }
           const AudioStreamRangedDescription kFormats[1] = {{*format, {kSampleRate, kSampleRate}}};
           return put_array(kFormats, 1, sizeof(AudioStreamRangedDescription), inSize, outSize, out);
         }
@@ -650,6 +709,41 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
       return kAudioHardwareBadObjectError;
   }
   return kAudioHardwareUnknownPropertyError;
+}
+
+// The format record that opens the speaker's link: the rate the host is to play at.
+static UInt32 gSpeakerBits = 32;
+static void speaker_link_format(int fd) {
+  const UInt32 format[4] = {0x55414449 /* 'IDAU' */, (UInt32)gSpeakerRate, kChannels, gSpeakerBits};
+  write(fd, format, sizeof format);
+}
+
+// A new rate for the speaker is a configuration change: the HAL stops its IO first and then
+// calls PerformDeviceConfigurationChange, with the rate's bits as the action.
+static OSStatus speaker_rate_request(Float64 rate) {
+  if (rate == gSpeakerRate) return kAudioHardwareNoError;
+  if (!speaker_rate_supported(rate) || !gHost) return kAudioHardwareIllegalOperationError;
+  UInt64 action;
+  memcpy(&action, &rate, sizeof action);
+  return gHost->RequestDeviceConfigurationChange(gHost, kObjDevice, action, NULL);
+}
+
+// With IO stopped: the speaker's rate, its format, and its link, opened anew so that the
+// first record names the new rate (ikernel's link takes a replacement speaker, and the host
+// plays at what that record says).
+static void speaker_rate_apply(Float64 rate) {
+  if (rate == gSpeakerRate) return;
+  gSpeakerRate = rate;
+#if !IDROID_AUDIO_MAC
+  speaker_format();
+  gSpeakerFormat.mSampleRate = rate;
+#endif
+  if (gSpeaker >= 0) {
+    close(gSpeaker);
+    gSpeaker = open("/dev/idroid-audio", O_WRONLY | O_CLOEXEC);
+    if (gSpeaker >= 0) speaker_link_format(gSpeaker);
+  }
+  os_log(gLog, "device 'Speaker': now %.0f Hz", rate);
 }
 
 static bool settable(AudioObjectID object, AudioObjectPropertySelector selector) {
@@ -728,9 +822,12 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
   os_log_debug(gLog, "set '%{public}s' of object %u (%u bytes)", fourcc(address->mSelector, sel), object, inDataSize);
   if (!settable(object, address->mSelector)) return kAudioHardwareUnsupportedOperationError;
   switch (address->mSelector) {
-    case kAudioDevicePropertyNominalSampleRate:
+    case kAudioDevicePropertyNominalSampleRate: {
       if (inDataSize != sizeof(Float64)) return kAudioHardwareBadPropertySizeError;
-      return *(const Float64*)inData == kSampleRate ? kAudioHardwareNoError : kAudioHardwareIllegalOperationError;
+      const Float64 rate = *(const Float64*)inData;
+      if (object == kObjDevice) return speaker_rate_request(rate);
+      return rate == kSampleRate ? kAudioHardwareNoError : kAudioHardwareIllegalOperationError;
+    }
     case kAudioStreamPropertyIsActive:
       return kAudioHardwareNoError;
 #if IDROID_AUDIO_MAC
@@ -782,12 +879,15 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
       const AudioStreamBasicDescription* own =
           object == kObjMic ? &kStereoFormat : object == kObjActuatorStream ? &kActuatorFormat : speaker_format();
 #endif
-      bool same = f->mSampleRate == own->mSampleRate && f->mFormatID == own->mFormatID &&
+      const bool rate_ok = f->mSampleRate == own->mSampleRate ||
+                           (object == kObjStream && speaker_rate_supported(f->mSampleRate));
+      bool same = rate_ok && f->mFormatID == own->mFormatID &&
                   f->mFormatFlags == own->mFormatFlags && f->mChannelsPerFrame == own->mChannelsPerFrame &&
                   f->mBitsPerChannel == own->mBitsPerChannel;
       if (!same)
         os_log(gLog, "format refused: %.0f Hz, flags %#x, %u channels, %u bits", f->mSampleRate, f->mFormatFlags,
                f->mChannelsPerFrame, f->mBitsPerChannel);
+      if (same && object == kObjStream) return speaker_rate_request(f->mSampleRate);
       return same ? kAudioHardwareNoError : kAudioDeviceUnsupportedFormatError;
     }
   }
@@ -824,7 +924,7 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
 #endif
   mach_timebase_info_data_t tb;
   mach_timebase_info(&tb);
-  gHostTicksPerFrame = (1e9 / kSampleRate) * tb.denom / tb.numer;
+  gHostTicksPerSecond = 1e9 * tb.denom / tb.numer;
   signal(SIGPIPE, SIG_IGN);
   gSpeaker = open("/dev/idroid-audio", O_WRONLY | O_CLOEXEC);
   // IDAU sample width identifies the wire encoding: 16 = signed PCM, 32 = IEEE float.
@@ -833,8 +933,8 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
 #else
   const UInt32 bits = gSpeakerFormat.mBitsPerChannel;
 #endif
-  const UInt32 format[4] = {0x55414449 /* 'IDAU' */, (UInt32)kSampleRate, kChannels, bits};
-  if (gSpeaker >= 0) write(gSpeaker, format, sizeof format);
+  gSpeakerBits = bits;
+  if (gSpeaker >= 0) speaker_link_format(gSpeaker);
   gVolumeDev = open("/dev/idroid-volume", O_RDWR | O_CLOEXEC);
   if (gVolumeDev >= 0) {
     int one = 1;
@@ -852,7 +952,7 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
   os_log(gLog, "device '%{public}@', %.0f Hz, %d channels, 16-bit: %{public}s", kDeviceUID, kSampleRate, kChannels,
          gSpeaker >= 0 ? "ready" : "no /dev/idroid-audio, the sound goes nowhere");
 #else
-  os_log(gLog, "device '%{public}@', %.0f Hz, %u channels (-> %d ch out), %u-bit: %{public}s", kDeviceUID, kSampleRate,
+  os_log(gLog, "device '%{public}@', %.0f Hz, %u channels (-> %d ch out), %u-bit: %{public}s", kDeviceUID, gSpeakerRate,
          gSpeakerChannels, kChannels, bits, gSpeaker >= 0 ? "ready" : "no /dev/idroid-audio, the sound goes nowhere");
 #endif
   return kAudioHardwareNoError;
@@ -875,6 +975,12 @@ static OSStatus RemoveDeviceClient(AudioServerPlugInDriverRef driver, AudioObjec
 }
 static OSStatus PerformDeviceConfigurationChange(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt64 action,
                                                  void* info) {
+  if (device == kObjDevice && action != 0) {
+    Float64 rate;
+    memcpy(&rate, &action, sizeof rate);
+    if (!speaker_rate_supported(rate)) return kAudioHardwareIllegalOperationError;
+    speaker_rate_apply(rate);
+  }
   return kAudioHardwareNoError;
 }
 static OSStatus AbortDeviceConfigurationChange(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt64 action,
@@ -904,6 +1010,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device,
       char stale[4096];
       for (int j = 0; j < 16 && read(gMic, stale, sizeof stale) > 0; ++j) {}
     }
+    if (i == kSpeaker && gSpeakerLayout == DOWNMIX4_SIDES_ADJACENT) limiter_reset(&gLimiter, gSpeakerRate);
     if (i == kActuator) haptic_open();  // anew: the app that was there may be gone, or back
 #endif
   }
@@ -929,7 +1036,8 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef driver, AudioObjectI
                                  Float64* outSampleTime, UInt64* outHostTime, UInt64* outSeed) {
   const int i = device_index(device);
   if (i < 0) return kAudioHardwareBadObjectError;
-  const Float64 ticks_per_period = gHostTicksPerFrame * kPeriodFrames;
+  const Float64 rate = device == kObjDevice ? gSpeakerRate : kSampleRate;
+  const Float64 ticks_per_period = gHostTicksPerSecond / rate * kPeriodFrames;
   pthread_mutex_lock(&gLock);
   UInt64 now = mach_absolute_time();
   // The most recent period is the one now falls in: after a stall (a descheduled
@@ -960,14 +1068,6 @@ static OSStatus BeginIOOperation(AudioServerPlugInDriverRef driver, AudioObjectI
                                  UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo* cycle) {
   return kAudioHardwareNoError;
 }
-
-#if !IDROID_AUDIO_MAC
-static int16_t clamp_s16(int32_t v) {
-  if (v > 32767) return 32767;
-  if (v < -32768) return -32768;
-  return (int16_t)v;
-}
-#endif
 
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, AudioObjectID stream,
                               UInt32 client, UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo* cycle,
@@ -1022,11 +1122,18 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
     // The mix, in the stream's format. A write that is not taken (nobody reads fast enough)
     // is a cycle lost: this thread does not wait.
     write(gSpeaker, mainBuffer, (size_t)frames * gSpeakerFormat.mBytesPerFrame);
+  } else if (gSpeakerLayout == DOWNMIX4_SIDES_ADJACENT) {
+    const Float32* src = (const Float32*)mainBuffer;
+    Float32 stereo[512 * kChannels];
+    for (UInt32 done = 0, chunk; done < frames; done += chunk) {
+      chunk = frames - done < 512 ? frames - done : 512;
+      downmix4_sides_f32(src + (size_t)done * 4, stereo, chunk);
+      limiter_run(&gLimiter, stereo, chunk);
+      if (write(gSpeaker, stereo, (size_t)chunk * kChannels * sizeof(Float32)) < 0) break;
+    }
   } else {
-    // Downmix 4-channel speaker DSP output to 2-channel stereo for /dev/idroid-audio.
-    // On 2-speaker iPads (e.g. iPad mini 6) the DSP graph writes stereo to channels 0/1
-    // and zeros to 2/3; summing pairs with saturation preserves full amplitude there and
-    // combines woofer/tweeter pairs on 4-speaker iPads without attenuation.
+    // Downmix 4-channel speaker DSP output to 2-channel stereo for /dev/idroid-audio, by the
+    // graph's layout (downmix.h).
     const int16_t* src = (const int16_t*)mainBuffer;
     int16_t stereo[512 * kChannels];
     UInt32 done = 0;
@@ -1034,10 +1141,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
       UInt32 chunk = frames - done;
       if (chunk > 512) chunk = 512;
       const int16_t* in = src + (size_t)done * gSpeakerChannels;
-      for (UInt32 i = 0; i < chunk; ++i) {
-        stereo[i * 2 + 0] = clamp_s16((int32_t)in[i * 4 + 0] + (int32_t)in[i * 4 + 2]);
-        stereo[i * 2 + 1] = clamp_s16((int32_t)in[i * 4 + 1] + (int32_t)in[i * 4 + 3]);
-      }
+      downmix4_to_stereo(gSpeakerLayout, in, stereo, chunk);
       if (write(gSpeaker, stereo, (size_t)chunk * kBytesPerFrame) < 0) break;
       done += chunk;
     }

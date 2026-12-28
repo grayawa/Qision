@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 O=build/guest-dns
 mkdir -p "$O"
-# Keep the packageable outputs intact until both daemons have their entitlements.
+# Keep the packageable outputs intact until all daemons have their entitlements.
 T=$(mktemp -d "$O/.build.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -Wall -fblocks \
@@ -19,5 +19,12 @@ xcrun -sdk macosx clang -arch arm64e -mmacosx-version-min=27.0 -O1 -Wall -fblock
   guest/dns/idroid-dns.c -o "$T/idroid-dns-mac"
 codesign -f -s - --entitlements guest/dns/idroid-dns.entitlements "$T/idroid-dns-mac"
 
+# visionOS's (Pision): the same source, built for the headset's platform.
+xcrun -sdk xros clang -target arm64e-apple-xros27.0 -O1 -Wall -fblocks \
+  -framework CoreFoundation -framework SystemConfiguration \
+  guest/dns/idroid-dns.c -o "$T/idroid-dns-xros"
+codesign -f -s - --entitlements guest/dns/idroid-dns.entitlements "$T/idroid-dns-xros"
+
 mv -f "$T/idroid-dns" "$O/idroid-dns"
 mv -f "$T/idroid-dns-mac" "$O/idroid-dns-mac"
+mv -f "$T/idroid-dns-xros" "$O/idroid-dns-xros"

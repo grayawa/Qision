@@ -26,8 +26,9 @@ for src in tests/guest/*.c tests/guest/*.m; do
     metalrecord) extra="-framework Metal -framework IOSurface -framework CoreVideo" ;;
     tone) extra="-framework AVFAudio" ;;
     surfacetiles) extra="-framework IOSurface" ;;
+    surfacepurge) extra="-framework CoreFoundation -framework IOSurface" ;;
     atxwrite) extra="-framework CoreGraphics -framework ImageIO -framework IOSurface" ;;
-    metaltri|metalsurf|metalblur|metalfetch|metalroute|metalphoto)
+    metaltri|metalsurf|metalblur|metalfetch|metalroute|metaladdress|metalphoto)
       # Their shaders (metaltri's), compiled here and carried in the binary.
       extra="$metal_flags" ;;
   esac
@@ -39,13 +40,24 @@ done
 # location's reader: the same program, entitled to the host's fix (tests/guest/location.c).
 cp build/guest/location build/guest/location-reader
 codesign -f -s - --entitlements tests/guest/location-reader.entitlements build/guest/location-reader
+cp build/guest/taskrights build/guest/taskrights-entitled
+codesign -f -s - --entitlements tests/guest/taskrights.entitlements build/guest/taskrights-entitled
+cp build/guest/servicerights build/guest/servicerights-entitled
+codesign -f -s - --entitlements tests/guest/servicerights.entitlements build/guest/servicerights-entitled
+codesign -f -s - --entitlements tests/guest/appclaims.entitlements build/guest/appclaims
 # The ABI tests (tests/abi), each built twice from the one source: for iOS, as abi-NAME beside
 # the others, to run under ikernel; and for this Mac itself (build/abi/xnu), whose XNU says
 # what they have to record (scripts/test-abi.sh).
 mkdir -p build/abi/xnu
 for src in tests/abi/*.c; do
   name=$(basename "${src%.c}")
-  xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -g "$src" -o "build/guest/abi-$name"
-  xcrun -sdk macosx clang -arch arm64 -O1 -g "$src" -o "build/abi/xnu/$name"
+  extra=
+  case "$name" in
+    iosurfacepurge) extra="-framework CoreFoundation -framework IOSurface" ;;
+  esac
+  # shellcheck disable=SC2086
+  xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -g $extra "$src" -o "build/guest/abi-$name"
+  # shellcheck disable=SC2086
+  xcrun -sdk macosx clang -arch arm64 -O1 -g $extra "$src" -o "build/abi/xnu/$name"
 done
 ls build/guest

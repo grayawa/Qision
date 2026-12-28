@@ -1,0 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+"title" = "Pision Apps";
+"what" = "Add apps from .ipa files, remove them, and open Pision’s settings: logs, licenses, delete visionOS.";
+"open" = "Open";
+"failed" = "The page did not open. Open Pision again from PICO’s library, then try once more.";

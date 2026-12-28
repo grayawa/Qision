@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Install an unencrypted .ipa from the host PC into iDroid's inbox on a connected Android device.
+# iOS only. Install an unencrypted .ipa from the host PC into iDroid's inbox on a connected Android device.
 # Usage: scripts/install-ipa.sh [--serial SERIAL] [--app-group ID] <path/to/app.ipa>
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
 Usage: scripts/install-ipa.sh [--serial SERIAL] [--app-group ID] <path/to/app.ipa>
+
+iOS only. For visionOS use Add app on the Pision Apps page.
+Set IDROID_APP_ID to the package of an iOS build.
 
 Unpacks Payload/ from an unencrypted .ipa on the PC and installs it into
 iDroid's inbox on the connected Android device (requires root `su` or debuggable `run-as`).
@@ -24,6 +27,7 @@ EOF
 SERIAL="${ANDROID_SERIAL:-}"
 IPA=""
 APP_GROUP=""
+APP_ID="${IDROID_APP_ID:-dev.pision.panel}"   # the app's application id (scripts/build-apk.sh)
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -56,6 +60,11 @@ done
 
 [ -n "$IPA" ] || { usage >&2; exit 2; }
 [ -f "$IPA" ] || { echo "error: file not found: $IPA" >&2; exit 1; }
+
+if [ "$APP_ID" = dev.pision.panel ]; then
+  echo "error: iOS only. For visionOS use Add app on the Pision Apps page." >&2
+  exit 1
+fi
 
 command -v adb >/dev/null 2>&1 || {
   echo "error: adb is not on PATH: install Android platform-tools" >&2
@@ -149,16 +158,16 @@ run_remote() {
   if [ "$mode" = su ]; then
     COPYFILE_DISABLE=1 tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "su -c \"eval \\\"\\\$(echo $b64 | base64 -d)\\\"\""
   else
-    COPYFILE_DISABLE=1 tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "run-as dev.pision.app sh -c 'eval \"\$(echo $b64 | base64 -d)\"'"
+    COPYFILE_DISABLE=1 tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "run-as $APP_ID sh -c 'eval \"\$(echo $b64 | base64 -d)\"'"
   fi
 }
 
 if adb -s "$SERIAL" shell "su -c true" >/dev/null 2>&1; then
-  run_remote su /data/data/dev.pision.app/files
-elif adb -s "$SERIAL" shell "run-as dev.pision.app true" >/dev/null 2>&1; then
+  run_remote su /data/data/$APP_ID/files
+elif adb -s "$SERIAL" shell "run-as $APP_ID true" >/dev/null 2>&1; then
   run_remote run-as files
 else
-  echo "error: neither root (su) nor debuggable app (run-as dev.pision.app) is available on $SERIAL" >&2
+  echo "error: neither root (su) nor debuggable app (run-as $APP_ID) is available on $SERIAL" >&2
   exit 1
 fi
 
