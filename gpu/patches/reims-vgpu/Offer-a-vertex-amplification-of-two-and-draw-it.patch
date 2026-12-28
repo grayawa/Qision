@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:20:38 +0800
+Subject: [PATCH] Offer a vertex amplification of two and draw it
+
+The device answered maxVertexAmplificationCount 1, and a count above one
+encoded nothing. metal2vulkan draws each amplification as a draw of its own
+now, so the device answers two, as Apple's GPUs do, and the encoder passes
+the count and the view mappings on. The bundle sends a zero mapping for each
+amplification where the app gives nil, which it dropped before with the
+count.
+
+A host test draws one triangle into both layers of a pass, into the second
+alone and into the first twice; a bundle test reads the posted mappings.
+
+Upstream-Status: Pending
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../src/rt_platform/answers.rs                | 21 +++--
+ .../src/rt_platform/render.rs                 | 81 +++++++++++++++++--
+ .../src/rt_platform/render_pipeline.rs        |  2 +-
+ docs/accuracy-ledger.md                       | 11 +--
+ guest/bundle/src/RgfxCommandObjects.mm        |  6 +-
+ guest/bundle/tests/protocol_tests.mm          | 24 ++++++
+ 6 files changed, 120 insertions(+), 25 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
+index 839df853c99d8ddea3647eb36e833bc8de1465d3..12ae90eb848c6d9396ccedf3e239429a8cee6b87 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
+@@ -49,7 +49,7 @@
+ //!   `newRasterizationRateMapWithDescriptor:` refuses, `Unbuilt::RateMap`), so the guest's
+ //!   `supportsRasterizationRateMapWithLayerCount:` answers no for every count, as a device that
+ //!   supports none does, and never yes to a map that then comes back nil;
+-//! - a vertex amplification count of one ([`VERTEX_AMPLIFICATION_COUNT`]).
++//! - a vertex amplification count of two ([`VERTEX_AMPLIFICATION_COUNT`]).
+ //! - `supportsPrimitiveType:` yes for the public types, the raw values 0 to 4, and no for the raw
+ //!   5 to 9, as the AMD Radeon Pro 5300M answers (macOS 26.7.1, `oracle_caps`): rt draws the
+ //!   public types alone, and refuses a draw of another as Metal's refusal of a primitive type it
+@@ -245,12 +245,9 @@ fn sampler_count() -> u64 {
+ }
+ 
+ /// `maxVertexAmplificationCount`, and so the identity's `largest_vertex_amplification_count`:
+-/// one. rt draws one view (a pipeline of a larger maximum count is its refusal,
+-/// `rt-refused-gap`, and an encoder's `setVertexAmplificationCount:viewMappings:` of more than
+-/// one mapping `Unbuilt`), so the guest's `supportsVertexAmplificationCount:` answers no above
+-/// one, as a device that amplifies nothing does, and never yes to a count whose pipeline then
+-/// comes back nil. Metal answers 2 on the M3 Max.
+-pub const VERTEX_AMPLIFICATION_COUNT: u64 = 1;
++/// two, both eyes, as every Apple GPU that amplifies answers. rt draws up to eight, each a draw of
++/// its own.
++pub const VERTEX_AMPLIFICATION_COUNT: u64 = 2;
+ 
+ /// `x` at most `bound`, a Vulkan limit.
+ fn held(x: u64, bound: u32) -> u64 {
+@@ -831,15 +828,15 @@ pub(crate) mod tests {
+         );
+     }
+ 
+-    /// The device amplifies one view, as rt draws: `maxVertexAmplificationCount` and the identity's
+-    /// largest count `supportsVertexAmplificationCount:` takes are one, below Metal's 2.
++    /// The device amplifies both eyes: `maxVertexAmplificationCount` and the identity's largest
++    /// count `supportsVertexAmplificationCount:` takes are two.
+     #[test]
+-    fn vertex_amplification_answers_one_view() {
++    fn vertex_amplification_answers_two_views() {
+         let facts = roomy();
+         let caps = caps(&facts);
+-        assert_eq!(caps.max_vertex_amplification_count, 1);
++        assert_eq!(caps.max_vertex_amplification_count, 2);
+         let id = identity(&facts, &caps, |_| None, |_| None);
+-        assert_eq!(id.sizes.largest_vertex_amplification_count, Some(1));
++        assert_eq!(id.sizes.largest_vertex_amplification_count, Some(2));
+     }
+ 
+     /// A texture-buffer format answers rt's texture-buffer alignment of it; one rt makes textures
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index 6a89aa782fbe891eb7fa67b1a2f0cbc070b3e4a1..d208b2d3304092c2b9dc466db7163a33574503ac 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -85,8 +85,12 @@
+ //!   which rt's pass keeps none of: `super::descriptor`); the object, mesh and tile functions'
+ //!   buffers, textures, samplers and threadgroup memory, and the tile threadgroup memory length
+ //!   (rt makes no state with such functions); and, each at Metal's default, a resolve texture of
+-//!   nil, a line width of 1, primitive restart enabled, the viewport transform enabled, one vertex
+-//!   amplification view and a tessellation factor scale of 1.
++//!   nil, a line width of 1, primitive restart enabled, the viewport transform enabled and a
++//!   tessellation factor scale of 1.
++//! - **Vertex amplification** is rt's: each amplification of a draw is a draw of its own, at its
++//!   view mapping's viewport and layer. rt refuses an amplified mesh, patch or indirect command
++//!   buffer's draw (`Gap::Draw` of `VertexAmplification`). The private amplification mode is
++//!   unbuilt.
+ //! - **The visibility result mode** is rt's: `Boolean` and `Counting` count the encoder's later
+ //!   draws, to the next mode set, and rt's pass writes the count at the mode's offset of its
+ //!   visibility result buffer as it ends; `Disabled`, at any offset, ends the count. Metal's
+@@ -110,7 +114,7 @@
+ //! - **Unbuilt** ([`Unbuilt::RenderCommand`]), each encoding nothing, counted: mesh draws, a
+ //!   resolve texture, and the private settings of other than Metal's default rt has
+ //!   none of (a point size, the provoking vertex, primitive restart disabled, the viewport
+-//!   transform disabled, vertex amplification, and an attachment marked cleared). So is a line
++//!   transform disabled, a vertex amplification mode, and an attachment marked cleared). So is a line
+ //!   width other than 1, which is set nowhere, so the encoder's later lines draw 1 pixel wide: rt
+ //!   keeps such a width but refuses each draw of lines under it (`Gap::Draw` of `LineWidth`),
+ //!   which would draw them not at all. A tessellation factor scale other than 1
+@@ -727,7 +731,19 @@ impl RtRenderEncoder {
+             RenderCmd::SetPrimitiveRestartEnabled { enabled, .. } => unbuilt_unless(enabled)?,
+             RenderCmd::SetViewportTransformEnabled { enabled } => unbuilt_unless(enabled)?,
+             RenderCmd::SetVertexAmplificationCount { view_mappings } => {
+-                unbuilt_unless(view_mappings.len() <= 1)?;
++                let count = u32::try_from(view_mappings.len()).unwrap_or(u32::MAX);
++                let mappings: Vec<_> = view_mappings
++                    .iter()
++                    .map(|m| rt::VertexAmplificationViewMapping {
++                        viewport_array_index_offset: m.viewport_array_index_offset,
++                        render_target_array_index_offset: m.render_target_array_index_offset,
++                    })
++                    .collect();
++                // None, from a bundle that sent no mapping for `nil`, is one amplification.
++                match count {
++                    0 => e.set_vertex_amplification_count(1, None)?,
++                    _ => e.set_vertex_amplification_count(count, Some(&mappings))?,
++                }
+             }
+             RenderCmd::UseResources { resources, usage }
+             | RenderCmd::UseResourcesStages {
+@@ -1791,7 +1807,9 @@ mod tests {
+     use crate::core::platform::resource::{
+         Buffer as _, Library as _, RenderPipeline as _, Texture as _,
+     };
+-    use crate::core::platform::types::{ClearColor, CommandBufferStatus, MtlSize, NsRange};
++    use crate::core::platform::types::{
++        ClearColor, CommandBufferStatus, MtlSize, NsRange, VertexAmplificationViewMapping,
++    };
+     use crate::core::platform::values::IcbDesc;
+     use crate::core::platform::values::{
+         AttributeDesc, BufferLayoutDesc, ColorAttachmentDesc, ColorAttachmentSet, DepthStencilDesc,
+@@ -2208,9 +2226,22 @@ mod tests {
+         device: &RtObj<RtDevice>,
+         fragment: &RtObj<RtFunction>,
+         stride: u64,
++    ) -> RtObj<RtRenderPipeline> {
++        vdesc_state_amplified(device, fragment, stride, 1)
++    }
++
++    /// [`vdesc_state_strided`] of triangles alone, for draws of up to `most` amplifications.
++    fn vdesc_state_amplified(
++        device: &RtObj<RtDevice>,
++        fragment: &RtObj<RtFunction>,
++        stride: u64,
++        most: u64,
+     ) -> RtObj<RtRenderPipeline> {
+         let vdesc = function(device, VDESC, "render_vdesc");
+         let mut desc = FullRenderPipelineDesc::new(&vdesc, Some(fragment));
++        desc.max_vertex_amplification_count = most;
++        // `MTLPrimitiveTopologyClassTriangle`, which Metal wants of a layered pass's state.
++        desc.input_primitive_topology = if most > 1 { 3 } else { 0 };
+         desc.vertex_descriptor = Some(VertexDesc {
+             layouts: vec![BufferLayoutDesc {
+                 buffer_index: 0,
+@@ -4301,6 +4332,46 @@ mod tests {
+         assert_eq!(texels(1), every(red));
+         assert_eq!(counted(unbuilt), before.1);
+ 
++        // The same triangle amplified: into both slices at once by a view mapping a slice, into
++        // slice 1 alone by one, and into slice 0 twice by a bundle's mappings for `nil`.
++        let state = vdesc_state_amplified(&device, &function(&device, COLOR, "render_color"), 12, 2);
++        let unbuilt_command = Unbuilt::RenderCommand.code();
++        let commands = counted(unbuilt_command);
++        let at = |layer| VertexAmplificationViewMapping {
++            viewport_array_index_offset: 0,
++            render_target_array_index_offset: layer,
++        };
++        let cases = [
++            (vec![at(0), at(1)], [green, green]),
++            (vec![at(1)], [red, green]),
++            (vec![at(0), at(0)], [green, red]),
++        ];
++        for (mappings, [first, second]) in &cases {
++            let draw = vec![
++                RenderCmd::SetRenderPipelineState {
++                    pipeline_state: Some(&state),
++                },
++                RenderCmd::SetVertexAmplificationCount {
++                    view_mappings: mappings,
++                },
++                RenderCmd::SetVertexBuffer {
++                    buffer: Some(&buffer),
++                    offset: 0,
++                    index: 0,
++                },
++                RenderCmd::DrawPrimitives {
++                    primitive_type: TRIANGLE,
++                    vertex_start: 0,
++                    vertex_count: 3,
++                },
++            ];
++            let pass = layered(0, opaque(1.0, 0.0, 0.0), 2);
++            assert_eq!(run(&made(), &pass, draw), done);
++            let slices = (texels(0), texels(1));
++            assert_eq!(slices, (every(*first), every(*second)), "{mappings:?}");
++        }
++        assert_eq!(counted(unbuilt_command), commands);
++
+         // Two slices from slice 1, the last.
+         assert_eq!(counted(metal), before.2);
+         let refused = made().render_encoder(on, &layered(1, opaque(1.0, 0.0, 0.0), 2));
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index 1a99f40008404e394a59cf5d162be9d93dd331f3..9556ea9b73e8ba7d94139b64cf99764487200d6c 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -19,7 +19,7 @@
+ //!   Metal's assertion ("references a buffer ... that has no stride"), which the translator
+ //!   refuses (`rt-refused-translation`).
+ //! - **What rt refuses** is the creator's `NSError`, counted under its kind: a sample count Vulkan
+-//!   has no bit of, vertex amplification, and what of the functions rt does not draw yet
++//!   has no bit of, and what of the functions rt does not draw yet
+ //!   (`rt-refused-gap`); the translator's refusals (`rt-refused-translation`). A state for
+ //!   indirect command buffers is rt's on every device: it pulls every vertex attribute its vertex
+ //!   function reads, and its vertex function skips the commands outside an execution's range.
+diff --git a/docs/accuracy-ledger.md b/docs/accuracy-ledger.md
+index 188e5640306eb94bb65527b3e8a7706b2c8cb2ee..23e7357e28a274a38c0f441f48eccd7180355e98 100644
+--- a/docs/accuracy-ledger.md
++++ b/docs/accuracy-ledger.md
+@@ -152,11 +152,12 @@ fetched at the stride its buffer's bind gives; a bind without a stride binds rt'
+ as an M3 Max read it (measured: metal2vulkan's probe `dynamic_stride_plain_binds`), where Metal
+ documents no answer. An indexed step is fetched
+ at any step rate as an M3 Max reads it (measured: metal2vulkan's case `stage-in-region-clamps`).
+-A render pipeline of a maximum vertex amplification count above one
+-is a gap too: nil and an `NSError`. The device answers `maxVertexAmplificationCount` 1
+-(`rt_platform::answers::VERTEX_AMPLIFICATION_COUNT`; Metal answers 2 on the M3 Max), so
+-`supportsVertexAmplificationCount:` answers no above one, and a guest that asks first reaches no
+-create. A compute encoder's `setImageblockWidth:height:` of a width or a height that is not a
++An amplified draw is a draw for each amplification, at its view mapping's viewport and layer
++(measured: metal2vulkan's `tests::amplification`, on an M6). An amplified mesh, patch or
++indirect command buffer's draw is a gap and draws nothing, as is a count above 8. The device
++answers `maxVertexAmplificationCount` 2 (`rt_platform::answers::VERTEX_AMPLIFICATION_COUNT`), as
++Metal does on the M3 Max. A compute encoder's `setImageblockWidth:height:` of a width or a
++height that is not a
+ power of two, 0 included, or of more than 1024 cells, is rt's refusal (`Refusal::ImageblockSize`),
+ counted as Metal's (`rt-refused-metal`), and the encoder's later dispatches run a kernel's
+ explicit imageblock at the size set before it: Metal's validation layer stops each such size at
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 81802361afed8910e78ab4637a40cc85afdc05f7..efbb0c3b9ee430b16a6a4cd0cca268c69faab7a0 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -4879,9 +4879,11 @@ RGFX_LOG_UNRECOGNIZED
+ - (void)setVertexAmplificationCount:(NSUInteger)count
+                        viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings
+ {
+-	uint32_t n = viewMappings != nullptr ? static_cast<uint32_t>(count) : 0;
++	// Metal's nil maps every amplification to no offset, which zeroes say too: the host reads the
++	// count from the mappings.
++	uint32_t n = static_cast<uint32_t>(count);
+ 	std::vector<RgfxViewMapping> elems(n);
+-	for (uint32_t i = 0; i < n; i++) {
++	for (uint32_t i = 0; i < n && viewMappings != nullptr; i++) {
+ 		elems[i].viewport_array_index_offset = viewMappings[i].viewportArrayIndexOffset;
+ 		elems[i].render_target_array_index_offset = viewMappings[i].renderTargetArrayIndexOffset;
+ 	}
+diff --git a/guest/bundle/tests/protocol_tests.mm b/guest/bundle/tests/protocol_tests.mm
+index b3bddcdd5e9fd95b56521bd92b8d38ec4eda143a..3b2322d46b9e89b6d0c9c59af234c5941a975e9f 100644
+--- a/guest/bundle/tests/protocol_tests.mm
++++ b/guest/bundle/tests/protocol_tests.mm
+@@ -2244,6 +2244,30 @@ void test_framework_members()
+ 	}
+ 	CHECK(findOp(together, RGFX_OP_RENDER_SET_LINE_WIDTH, 2) == nullptr);
+ 
++	// An amplification count posts one view mapping an amplification: the app's, or for nil, which
++	// maps each to no offset, zeroes, so the host knows the count.
++	{
++		id<MTLCommandBuffer> cb = [fx.queue commandBuffer];
++		id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:onePass(target)];
++		const MTLVertexAmplificationViewMapping eyes[] = {{0, 0}, {1, 2}};
++		[renc setVertexAmplificationCount:2 viewMappings:eyes];
++		[renc setVertexAmplificationCount:2 viewMappings:nullptr];
++		[renc setVertexAmplificationCount:1 viewMappings:nullptr];
++		[renc endEncoding];
++		[cb commit];
++		uint64_t seqno = 0;
++		std::vector<Op> ops = fx.nextOps(&seqno);
++		fx.complete(cb, seqno);
++		const std::vector<RgfxViewMapping> want[] = {{{0, 0}, {1, 2}}, {{0, 0}, {0, 0}}, {{0, 0}}};
++		for (size_t n = 0; n < 3; n++) {
++			const Op *op = findOp(ops, RGFX_OP_RENDER_SET_VERTEX_AMPLIFICATION_COUNT, n);
++			CHECK(op != nullptr);
++			size_t bytes = want[n].size() * sizeof(RgfxViewMapping);
++			CHECK(op->body.size() == sizeof(RgfxOpSetVertexAmplificationCount) + bytes);
++			CHECK(std::memcmp(op->body.data() + op->body.size() - bytes, want[n].data(), bytes) == 0);
++		}
++	}
++
+ 	// The GL renderer's two encoder SPIs, as the Intel 630 answers them. A restart that is not
+ 	// enabled posts nothing until an enabled one came before it, then the all-ones index once; an
+ 	// enabled one posts its index, once while it stays. Every provoking vertex mode is posted.

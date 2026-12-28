@@ -1,0 +1,3332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:28:34 +0800
+Subject: [PATCH] graphics: make a render pipeline's function handles and
+ tables
+
+A render pipeline whose vertex or fragment function calls through a
+visible function table was refused, and the bundle answered nil for its
+handles and tables. rt now draws through one, so the lane carries them:
+RENDER_FUNCTION_HANDLE_CREATE asks a render pipeline state's handle of a
+function one of its stages links, FUNCTION_TABLE_CREATE takes a render
+pipeline state too, and SET_VISIBLE_FUNCTION_TABLES binds a range of
+tables to a stage. rt binds those of the vertex and fragment functions.
+
+No feature bit is free. The gate is the device info's
+supports_function_pointers_from_render, which every host so far answers
+no: a bundle on such a host sends none of the three, logs what it was
+asked for and answers nil, and an older bundle never asks. The bundle
+answers supportsFunctionPointersFromRender with it, YES as an Apple GPU.
+
+RealityKit fetches its vertices through such a table at vertex buffer 29:
+33 of the 52 pipelines a visionOS boot was refused are its, fsRealityPbr,
+fsUnlit and fsSurfacePbr among them.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/reims-vgpu-graphics/cbindgen.toml      |   3 +
+ .../include/reims_graphics_wire.h             |  67 +++++-
+ .../include/reims_graphics_wire_sizes.h       |   3 +
+ crates/reims-vgpu-graphics/src/ops/render.rs  |  38 +++-
+ crates/reims-vgpu-graphics/src/wire.rs        |  44 +++-
+ crates/reims-vgpu-graphics/tests/header.rs    |   8 +
+ crates/reims-vgpu-vulkan/build.rs             |   3 +-
+ .../metallibs/metallibs.toml                  |   1 +
+ .../metallibs/render_tables.metallib          | Bin 0 -> 20392 bytes
+ crates/reims-vgpu-vulkan/src/core/platform.rs |   4 +-
+ .../src/core/platform/render.rs               |  16 ++
+ .../src/core/platform/resource.rs             |  33 ++-
+ .../src/core/testkit/impls/encoders.rs        |  21 ++
+ .../src/core/testkit/impls/render.rs          |   6 +
+ .../src/core/testkit/impls/resource.rs        |  69 +++++--
+ .../src/gpu/render_tables.metal               |  36 ++++
+ .../src/rt_platform/answers.rs                |  15 +-
+ .../src/rt_platform/function_table.rs         |  24 ++-
+ .../src/rt_platform/pipeline.rs               |  21 +-
+ .../src/rt_platform/render.rs                 | 193 +++++++++++++++++-
+ .../src/rt_platform/render_pipeline.rs        |  50 ++++-
+ .../src/rt_platform/unbuilt.rs                |   4 +-
+ crates/reims-vgpu/src/graphics.rs             |  34 +--
+ .../src/graphics/decode/function_table.rs     | 180 +++++++++++++---
+ crates/reims-vgpu/src/graphics/decode/fuzz.rs |  92 +++++++--
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |   7 +-
+ .../reims-vgpu/src/graphics/decode/render.rs  | 132 +++++++++++-
+ crates/reims-vgpu/src/graphics/device_info.rs |  17 +-
+ docs/accuracy-ledger.md                       |   5 +-
+ docs/graphics-kext/design.md                  |  19 +-
+ guest/bundle/src/RgfxCommandObjects.mm        |  82 +++++---
+ guest/bundle/src/RgfxEncoder.cpp              |  12 ++
+ guest/bundle/src/RgfxEncoder.hpp              |   4 +
+ guest/bundle/src/RgfxFunctionTable.h          |  20 +-
+ guest/bundle/src/RgfxFunctionTable.mm         |  25 ++-
+ guest/bundle/src/RgfxMetalDevice.mm           |  11 +-
+ guest/bundle/src/RgfxRenderPipelineState.mm   | 116 ++++++++---
+ guest/bundle/src/RgfxSerializer.cpp           |  68 ++++--
+ guest/bundle/src/RgfxSerializer.hpp           |  17 +-
+ guest/bundle/tests/protocol_members.txt       |  36 ++--
+ guest/bundle/tests/protocol_tests.mm          |  66 ++++++
+ guest/bundle/tests/serializer_tests.cpp       |  17 ++
+ guest/bundle/tests/shell_tests.mm             |  48 +++++
+ .../src/RgfxAcceleratorUserClientContexts.cpp |   4 +-
+ guest/kext/src/RgfxFeatures.hpp               |   7 +-
+ guest/kext/src/RgfxSubmitGate.hpp             |   1 +
+ guest/kext/tests/submit_gate_test.cpp         |   1 +
+ 47 files changed, 1438 insertions(+), 242 deletions(-)
+ create mode 100644 crates/reims-vgpu-vulkan/metallibs/render_tables.metallib
+ create mode 100644 crates/reims-vgpu-vulkan/src/gpu/render_tables.metal
+
+diff --git a/crates/reims-vgpu-graphics/cbindgen.toml b/crates/reims-vgpu-graphics/cbindgen.toml
+index 9cb0d10e95cc258a6d01d28e2d4436c1798ba843..c00405041e8b39e7ce6d43ff8153a6ec03c8f20e 100644
+--- a/crates/reims-vgpu-graphics/cbindgen.toml
++++ b/crates/reims-vgpu-graphics/cbindgen.toml
+@@ -274,6 +274,7 @@ include = [
+     "RgfxOpSetViewportTransformEnabled",
+     "RgfxOpSetViewports",
+     "RgfxOpSetVisibilityResultMode",
++    "RgfxOpSetVisibleFunctionTables",
+     "RgfxOpSurfaceUse",
+     "RgfxOpUpdateFence",
+     "RgfxOpUseHeaps",
+@@ -308,6 +309,7 @@ include = [
+     "RgfxRateMapLayer",
+     "RgfxRateMapQuery",
+     "RgfxRateMapState",
++    "RgfxRenderFunctionHandleCreate",
+     "RgfxRenderPassColorAttachment",
+     "RgfxRenderPassDepthAttachment",
+     "RgfxRenderPassDesc",
+@@ -384,6 +386,7 @@ include = [
+     "RgfxVideoSessionCreate",
+     "RgfxViewMapping",
+     "RgfxViewportElem",
++    "RgfxVisibleFunctionTableBinding",
+     "RgfxVtHostMessage",
+     "RgfxVtMessage",
+     "RgfxVtRing",
+diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+index 014ef20a6d88695409f9a53c08571dd9dead6b10..faef10cc062c78316c58434b401f51baa1050e8f 100644
+--- a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
++++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+@@ -920,6 +920,13 @@
+ // `drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:`.
+ #define RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT 4190
+ 
++// Op `SET_VISIBLE_FUNCTION_TABLES` ([`RgfxOpSetVisibleFunctionTables`] then
++// [`RgfxVisibleFunctionTableBinding`] records):
++// `set{Vertex,Fragment,Tile,Object,Mesh}VisibleFunctionTables:withBufferRange:`, and
++// `set{Vertex,Fragment,Tile,Object,Mesh}VisibleFunctionTable:atBufferIndex:` as a range of one,
++// where the device info answers `supports_function_pointers_from_render`.
++#define RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES 4191
++
+ // Op `DECODE_H264` ([`RgfxVideoOpDecodeH264`], then its parameter sets): decode one H.264
+ // access unit into an IOSurface of two planes, NV12's (`'420v'` or `'420f'`).
+ //
+@@ -1507,7 +1514,10 @@
+ // and
+ // [`RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLES`](crate::ops::compute::RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLES)).
+ // Every host offers it; whether the device's kernels call through tables is the device info's
+-// (`supports_function_pointers`).
++// (`supports_function_pointers`), and whether its render stages do, for which ring 0 carries
++// [`RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE`] and a render encoder binds a table
++// ([`RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES`](crate::ops::render::RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES)),
++// is `supports_function_pointers_from_render`.
+ #define RGFX_FEATURE_FUNCTION_POINTERS 549755813888
+ 
+ // `FEATURES_HI` bit 8, feature bit 40, `DYNAMIC_LIBRARIES`, which the guest takes through
+@@ -2706,7 +2716,9 @@
+ 
+ // Command `FUNCTION_TABLE_CREATE` ([`RgfxFunctionTableCreate`]), where the guest took
+ // [`RGFX_FEATURE_FUNCTION_POINTERS`]: a visible function table of `function_count` null entries
+-// of compute pipeline state `pipeline_obj_id` (`newVisibleFunctionTableWithDescriptor:`), made
++// of compute pipeline state `pipeline_obj_id` (`newVisibleFunctionTableWithDescriptor:`), or,
++// where the device info answers `supports_function_pointers_from_render`, of a render pipeline
++// state (`newVisibleFunctionTableWithDescriptor:stage:`), made
+ // under `obj_id`, answered by [`RGFX_EVT_FUNCTION_POINTER_STATE`] with the table's
+ // `gpuResourceID`, which the guest's argument buffers hold, its `allocatedSize` and its
+ // `resourceOptions`. A pipeline still being compiled is waited for. `OBJECT_DESTROY` drops it.
+@@ -2825,6 +2837,16 @@
+ // storage goes once no texture lies over it. Context 0's, which no process is. Not answered.
+ #define RGFX_CMD_SHARED_TEXTURE_UNNAME 577
+ 
++// Command `RENDER_FUNCTION_HANDLE_CREATE` ([`RgfxRenderFunctionHandleCreate`]), where the guest
++// took [`RGFX_FEATURE_FUNCTION_POINTERS`] and the device info answers
++// `supports_function_pointers_from_render`: as [`RGFX_CMD_FUNCTION_HANDLE_CREATE`], render
++// pipeline state `pipeline_obj_id`'s handle of the function the message names among those the
++// state's function of one stage links (`functionHandleWithFunction:stage:`). A table of a render
++// pipeline state is [`RGFX_CMD_FUNCTION_TABLE_CREATE`]'s, which names no stage. A host whose
++// device info answers no refuses each: this message as one it does not know, and a table of a
++// render pipeline state as not found.
++#define RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE 578
++
+ // Command `TILE_RENDER_PIPELINE_CREATE` ([`RgfxTileRenderPipelineCreate`]), where the device info's
+ // [`RgfxDeviceInfo::integrated`] sets [`RGFX_DEVICE_INFO_TILE_PIPELINES`]: a tile render pipeline
+ // from a descriptor (`newRenderPipelineStateWithTileDescriptor:options:reflection:error:`),
+@@ -5812,13 +5834,13 @@ typedef struct {
+ } RgfxFunctionPointerState;
+ 
+ // `FUNCTION_TABLE_CREATE`: a visible function table of `function_count` null entries of compute
+-// pipeline state `pipeline_obj_id`, made under `obj_id`.
++// or render pipeline state `pipeline_obj_id`, made under `obj_id`.
+ typedef struct {
+   // [`RGFX_CMD_FUNCTION_TABLE_CREATE`].
+   RgfxMsgHeader header;
+   // The table's id.
+   uint64_t obj_id;
+-  // The compute pipeline state: one of the sender's.
++  // The compute or render pipeline state: one of the sender's.
+   uint64_t pipeline_obj_id;
+   // `MTLVisibleFunctionTableDescriptor.functionCount`.
+   uint64_t function_count;
+@@ -7586,6 +7608,19 @@ typedef struct {
+   uint64_t offset;
+ } RgfxOpSetVisibilityResultMode;
+ 
++// `set{Vertex,Fragment,Tile,Object,Mesh}VisibleFunctionTables:withBufferRange:` head.
++// `range_length` [`RgfxVisibleFunctionTableBinding`] records follow.
++typedef struct {
++  // The stage: one bit of raw `MTLRenderStages`.
++  uint32_t stage;
++  // Pads to a multiple of 8; 0.
++  uint32_t reserved_04;
++  // The first buffer binding index (the range's `location`).
++  uint64_t range_location;
++  // How many bindings follow (the range's `length`).
++  uint64_t range_length;
++} RgfxOpSetVisibleFunctionTables;
++
+ // The body of [`RGFX_OP_SURFACE_USE`].
+ typedef struct {
+   // The surface's shared block's region offset.
+@@ -8101,6 +8136,24 @@ typedef struct {
+   uint64_t parameter_align;
+ } RgfxRateMapState;
+ 
++// `RENDER_FUNCTION_HANDLE_CREATE`: render pipeline state `pipeline_obj_id`'s handle of `function`,
++// named as a [`RgfxFunctionHandleCreate`]'s is, among those the state's function of `stage`
++// links, made under `obj_id`.
++typedef struct {
++  // [`RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE`].
++  RgfxMsgHeader header;
++  // The handle's id.
++  uint64_t obj_id;
++  // The render pipeline state: one of the sender's.
++  uint64_t pipeline_obj_id;
++  // The stage: one bit of raw `MTLRenderStages`.
++  uint32_t stage;
++  // Pads to a multiple of 8; 0.
++  uint32_t reserved_24;
++  // The function.
++  RgfxLinkedFunction function;
++} RgfxRenderFunctionHandleCreate;
++
+ // One colour attachment of a render pass (`colorAttachments[i]`). Absent (sets
+ // nothing) when `texture_obj_id` is 0.
+ typedef struct {
+@@ -9577,6 +9630,12 @@ typedef struct {
+   uint64_t zfar_bits;
+ } RgfxViewportElem;
+ 
++// One binding of [`RgfxOpSetVisibleFunctionTables`].
++typedef struct {
++  // The table, or 0 for nil, which unbinds the index.
++  uint64_t table_obj_id;
++} RgfxVisibleFunctionTableBinding;
++
+ // The `VT_MESSAGE` event: one message of VideoToolbox's host side, its `length` bytes after
+ // this struct.
+ typedef struct {
+diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h
+index 2dac4472faa847d8db36ce2a8840131d82026a47..f532b5ed829186f09d82d54fa039b9cc98d53b3f 100644
+--- a/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h
++++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h
+@@ -265,6 +265,7 @@ RGFX_WIRE_SIZE(RgfxOpSetViewport, 48)
+ RGFX_WIRE_SIZE(RgfxOpSetViewportTransformEnabled, 8)
+ RGFX_WIRE_SIZE(RgfxOpSetViewports, 8)
+ RGFX_WIRE_SIZE(RgfxOpSetVisibilityResultMode, 16)
++RGFX_WIRE_SIZE(RgfxOpSetVisibleFunctionTables, 24)
+ RGFX_WIRE_SIZE(RgfxOpSurfaceUse, 24)
+ RGFX_WIRE_SIZE(RgfxOpUpdateFence, 16)
+ RGFX_WIRE_SIZE(RgfxOpUseHeaps, 8)
+@@ -298,6 +299,7 @@ RGFX_WIRE_SIZE(RgfxRateMapCreate, 64)
+ RGFX_WIRE_SIZE(RgfxRateMapLayer, 16)
+ RGFX_WIRE_SIZE(RgfxRateMapQuery, 56)
+ RGFX_WIRE_SIZE(RgfxRateMapState, 104)
++RGFX_WIRE_SIZE(RgfxRenderFunctionHandleCreate, 88)
+ RGFX_WIRE_SIZE(RgfxRenderPassColorAttachment, 88)
+ RGFX_WIRE_SIZE(RgfxRenderPassDepthAttachment, 64)
+ RGFX_WIRE_SIZE(RgfxRenderPassDesc, 152)
+@@ -377,6 +379,7 @@ RGFX_WIRE_SIZE(RgfxVideoOutputLayout, 16)
+ RGFX_WIRE_SIZE(RgfxVideoSessionCreate, 32)
+ RGFX_WIRE_SIZE(RgfxViewMapping, 8)
+ RGFX_WIRE_SIZE(RgfxViewportElem, 48)
++RGFX_WIRE_SIZE(RgfxVisibleFunctionTableBinding, 8)
+ RGFX_WIRE_SIZE(RgfxVtHostMessage, 24)
+ RGFX_WIRE_SIZE(RgfxVtMessage, 72)
+ RGFX_WIRE_SIZE(RgfxVtRing, 24)
+diff --git a/crates/reims-vgpu-graphics/src/ops/render.rs b/crates/reims-vgpu-graphics/src/ops/render.rs
+index e94e9d5ccad870c4d31cf63afdf4f4caffc00b63..8ce6258aa6ced26ffabf8512f068baf488db561a 100644
+--- a/crates/reims-vgpu-graphics/src/ops/render.rs
++++ b/crates/reims-vgpu-graphics/src/ops/render.rs
+@@ -293,6 +293,12 @@ pub const RGFX_OP_RENDER_DRAW_MESH_THREADS: u16 = 0x105d;
+ /// Op `DRAW_MESH_THREADGROUPS_INDIRECT` ([`RgfxOpDrawMeshThreadgroupsIndirect`]):
+ /// `drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:`.
+ pub const RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT: u16 = 0x105e;
++/// Op `SET_VISIBLE_FUNCTION_TABLES` ([`RgfxOpSetVisibleFunctionTables`] then
++/// [`RgfxVisibleFunctionTableBinding`] records):
++/// `set{Vertex,Fragment,Tile,Object,Mesh}VisibleFunctionTables:withBufferRange:`, and
++/// `set{Vertex,Fragment,Tile,Object,Mesh}VisibleFunctionTable:atBufferIndex:` as a range of one,
++/// where the device info answers `supports_function_pointers_from_render`.
++pub const RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES: u16 = 0x105f;
+ 
+ // The resource-kind tags are shared across the encoder groups (defined once in the parent
+ // module) so the guest-facing ABI has a single numbering.
+@@ -1792,6 +1798,33 @@ pub struct RgfxOpDrawMeshThreadgroupsIndirect {
+     pub threads_per_mesh_threadgroup: [u64; 3],
+ }
+ 
++/// `set{Vertex,Fragment,Tile,Object,Mesh}VisibleFunctionTables:withBufferRange:` head.
++/// `range_length` [`RgfxVisibleFunctionTableBinding`] records follow.
++#[repr(C)]
++#[derive(
++    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
++)]
++pub struct RgfxOpSetVisibleFunctionTables {
++    /// The stage: one bit of raw `MTLRenderStages`.
++    pub stage: u32,
++    /// Pads to a multiple of 8; 0.
++    pub reserved_04: u32,
++    /// The first buffer binding index (the range's `location`).
++    pub range_location: u64,
++    /// How many bindings follow (the range's `length`).
++    pub range_length: u64,
++}
++
++/// One binding of [`RgfxOpSetVisibleFunctionTables`].
++#[repr(C)]
++#[derive(
++    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
++)]
++pub struct RgfxVisibleFunctionTableBinding {
++    /// The table, or 0 for nil, which unbinds the index.
++    pub table_obj_id: u64,
++}
++
+ // The render ops' layout.
+ const _: () = {
+     use core::mem::size_of;
+@@ -1917,12 +1950,13 @@ const _: () = {
+     assert!(size_of::<RgfxOpDrawMeshThreadgroups>() == 72);
+     assert!(size_of::<RgfxOpDrawMeshThreads>() == 72);
+     assert!(size_of::<RgfxOpDrawMeshThreadgroupsIndirect>() == 64);
++    assert!(size_of::<RgfxOpSetVisibleFunctionTables>() == 24);
++    assert!(size_of::<RgfxVisibleFunctionTableBinding>() == 8);
+     // The mesh stages' tags follow RESET_STATE in a run of their own.
+     assert!(RGFX_OP_RENDER_SET_OBJECT_BUFFERS == RGFX_OP_RENDER_RESET_STATE + 1);
+     assert!(RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT == 0x105e);
+     assert!(
+-        super::op_group(RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT)
+-            == super::RGFX_OP_GROUP_RENDER
++        super::op_group(RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES) == super::RGFX_OP_GROUP_RENDER
+     );
+ };
+ 
+diff --git a/crates/reims-vgpu-graphics/src/wire.rs b/crates/reims-vgpu-graphics/src/wire.rs
+index e345da7ea1fc8079620e4824bceaa85e46a9c289..365c3ffcce5dc6399add7b7bceb9b2548dca3a67 100644
+--- a/crates/reims-vgpu-graphics/src/wire.rs
++++ b/crates/reims-vgpu-graphics/src/wire.rs
+@@ -405,7 +405,10 @@ pub const RGFX_FEATURE_RATE_MAPS: u64 = 0x40_0000_0000;
+ /// and
+ /// [`RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLES`](crate::ops::compute::RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLES)).
+ /// Every host offers it; whether the device's kernels call through tables is the device info's
+-/// (`supports_function_pointers`).
++/// (`supports_function_pointers`), and whether its render stages do, for which ring 0 carries
++/// [`RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE`] and a render encoder binds a table
++/// ([`RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES`](crate::ops::render::RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES)),
++/// is `supports_function_pointers_from_render`.
+ pub const RGFX_FEATURE_FUNCTION_POINTERS: u64 = 0x80_0000_0000;
+ /// `FEATURES_HI` bit 8, feature bit 40, `DYNAMIC_LIBRARIES`, which the guest takes through
+ /// [`RGFX_REG_DRIVER_FEATURES_HI`]: ring 0 carries [`RGFX_CMD_DYNAMIC_LIBRARY_CREATE`], a
+@@ -1494,7 +1497,9 @@ pub const RGFX_CMD_RATE_MAP_QUERY: u32 = 0x235;
+ pub const RGFX_CMD_FUNCTION_HANDLE_CREATE: u32 = 0x236;
+ /// Command `FUNCTION_TABLE_CREATE` ([`RgfxFunctionTableCreate`]), where the guest took
+ /// [`RGFX_FEATURE_FUNCTION_POINTERS`]: a visible function table of `function_count` null entries
+-/// of compute pipeline state `pipeline_obj_id` (`newVisibleFunctionTableWithDescriptor:`), made
++/// of compute pipeline state `pipeline_obj_id` (`newVisibleFunctionTableWithDescriptor:`), or,
++/// where the device info answers `supports_function_pointers_from_render`, of a render pipeline
++/// state (`newVisibleFunctionTableWithDescriptor:stage:`), made
+ /// under `obj_id`, answered by [`RGFX_EVT_FUNCTION_POINTER_STATE`] with the table's
+ /// `gpuResourceID`, which the guest's argument buffers hold, its `allocatedSize` and its
+ /// `resourceOptions`. A pipeline still being compiled is waited for. `OBJECT_DESTROY` drops it.
+@@ -1602,6 +1607,15 @@ pub const RGFX_CMD_SHARED_TEXTURE_IMPORT: u32 = 0x240;
+ /// [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`]: no process can open the name from then on, and the
+ /// storage goes once no texture lies over it. Context 0's, which no process is. Not answered.
+ pub const RGFX_CMD_SHARED_TEXTURE_UNNAME: u32 = 0x241;
++/// Command `RENDER_FUNCTION_HANDLE_CREATE` ([`RgfxRenderFunctionHandleCreate`]), where the guest
++/// took [`RGFX_FEATURE_FUNCTION_POINTERS`] and the device info answers
++/// `supports_function_pointers_from_render`: as [`RGFX_CMD_FUNCTION_HANDLE_CREATE`], render
++/// pipeline state `pipeline_obj_id`'s handle of the function the message names among those the
++/// state's function of one stage links (`functionHandleWithFunction:stage:`). A table of a render
++/// pipeline state is [`RGFX_CMD_FUNCTION_TABLE_CREATE`]'s, which names no stage. A host whose
++/// device info answers no refuses each: this message as one it does not know, and a table of a
++/// render pipeline state as not found.
++pub const RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE: u32 = 0x242;
+ /// Command `TILE_RENDER_PIPELINE_CREATE` ([`RgfxTileRenderPipelineCreate`]), where the device info's
+ /// [`RgfxDeviceInfo::integrated`] sets [`RGFX_DEVICE_INFO_TILE_PIPELINES`]: a tile render pipeline
+ /// from a descriptor (`newRenderPipelineStateWithTileDescriptor:options:reflection:error:`),
+@@ -4609,8 +4623,30 @@ pub struct RgfxFunctionHandleCreate {
+     pub function: RgfxLinkedFunction,
+ }
+ 
++/// `RENDER_FUNCTION_HANDLE_CREATE`: render pipeline state `pipeline_obj_id`'s handle of `function`,
++/// named as a [`RgfxFunctionHandleCreate`]'s is, among those the state's function of `stage`
++/// links, made under `obj_id`.
++#[repr(C)]
++#[derive(
++    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
++)]
++pub struct RgfxRenderFunctionHandleCreate {
++    /// [`RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE`].
++    pub header: RgfxMsgHeader,
++    /// The handle's id.
++    pub obj_id: u64,
++    /// The render pipeline state: one of the sender's.
++    pub pipeline_obj_id: u64,
++    /// The stage: one bit of raw `MTLRenderStages`.
++    pub stage: u32,
++    /// Pads to a multiple of 8; 0.
++    pub reserved_24: u32,
++    /// The function.
++    pub function: RgfxLinkedFunction,
++}
++
+ /// `FUNCTION_TABLE_CREATE`: a visible function table of `function_count` null entries of compute
+-/// pipeline state `pipeline_obj_id`, made under `obj_id`.
++/// or render pipeline state `pipeline_obj_id`, made under `obj_id`.
+ #[repr(C)]
+ #[derive(
+     Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+@@ -4620,7 +4656,7 @@ pub struct RgfxFunctionTableCreate {
+     pub header: RgfxMsgHeader,
+     /// The table's id.
+     pub obj_id: u64,
+-    /// The compute pipeline state: one of the sender's.
++    /// The compute or render pipeline state: one of the sender's.
+     pub pipeline_obj_id: u64,
+     /// `MTLVisibleFunctionTableDescriptor.functionCount`.
+     pub function_count: u64,
+diff --git a/crates/reims-vgpu-graphics/tests/header.rs b/crates/reims-vgpu-graphics/tests/header.rs
+index 1af903fa36ea8002a765174b400422099001a842..4d9b0c38cad48e0d844d70beed281d2075fdcf86 100644
+--- a/crates/reims-vgpu-graphics/tests/header.rs
++++ b/crates/reims-vgpu-graphics/tests/header.rs
+@@ -309,6 +309,10 @@ CHECK(RGFX_OP_RENDER_SET_OBJECT_BUFFERS == 0x1051);
+ CHECK(RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT == 0x105e);
+ CHECK(sizeof(RgfxOpDrawMeshThreadgroups) == 72);
+ CHECK(sizeof(RgfxOpDrawMeshThreadgroupsIndirect) == 64);
++CHECK(RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES == 0x105f);
++CHECK(sizeof(RgfxOpSetVisibleFunctionTables) == 24);
++CHECK(offsetof(RgfxOpSetVisibleFunctionTables, range_location) == 8);
++CHECK(sizeof(RgfxVisibleFunctionTableBinding) == 8);
+ CHECK(RGFX_CMD_DISPLAY_COLOR == 7);
+ CHECK(sizeof(RgfxDisplayColor) == 40);
+ CHECK(sizeof(RgfxColorEntry) == 16);
+@@ -397,6 +401,10 @@ CHECK(sizeof(RgfxFunctionHandleCreate) == 80);
+ CHECK(offsetof(RgfxFunctionHandleCreate, obj_id) == 16);
+ CHECK(offsetof(RgfxFunctionHandleCreate, pipeline_obj_id) == 24);
+ CHECK(offsetof(RgfxFunctionHandleCreate, function) == 32);
++CHECK(RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE == 0x242);
++CHECK(sizeof(RgfxRenderFunctionHandleCreate) == 88);
++CHECK(offsetof(RgfxRenderFunctionHandleCreate, stage) == 32);
++CHECK(offsetof(RgfxRenderFunctionHandleCreate, function) == 40);
+ CHECK(sizeof(RgfxFunctionTableCreate) == 40);
+ CHECK(offsetof(RgfxFunctionTableCreate, function_count) == 32);
+ CHECK(sizeof(RgfxFunctionTableSet) == 40);
+diff --git a/crates/reims-vgpu-vulkan/build.rs b/crates/reims-vgpu-vulkan/build.rs
+index 0fd777f6ecd1ca5746d8cc03d9b8f1a34f593a2f..df666c4b3e905620e256f82197301d16f9656a2b 100644
+--- a/crates/reims-vgpu-vulkan/build.rs
++++ b/crates/reims-vgpu-vulkan/build.rs
+@@ -102,7 +102,7 @@ const STITCH_TOOL: [&str; 6] = [
+ ];
+ 
+ /// The tests' metallibs of one source each, `src/gpu/<name>.metal`.
+-const TEST_LIBRARIES: [&str; 23] = [
++const TEST_LIBRARIES: [&str; 24] = [
+     "no_draw",
+     "icb_encode",
+     "barycentric",
+@@ -126,6 +126,7 @@ const TEST_LIBRARIES: [&str; 23] = [
+     "mesh",
+     "optional_constant",
+     "visible_tables",
++    "render_tables",
+ ];
+ 
+ /// The files [`imports`] makes.
+diff --git a/crates/reims-vgpu-vulkan/metallibs/metallibs.toml b/crates/reims-vgpu-vulkan/metallibs/metallibs.toml
+index b3a29c135cfc423a062f0bdef1c878d0f874784c..6e67f175dec41415bf6ddeabf1de3c89f5be440a 100644
+--- a/crates/reims-vgpu-vulkan/metallibs/metallibs.toml
++++ b/crates/reims-vgpu-vulkan/metallibs/metallibs.toml
+@@ -24,6 +24,7 @@
+ "mesh.metallib" = "a4f408406cf4201e2eb244bb0d2e90ce6bf543a454866ec31aee2ad888e059d6"
+ "optional_constant.metallib" = "7d4cb5e3a6fd887205add821821245423e460038a0c870994fab9bec715c2e39"
+ "visible_tables.metallib" = "d731c94b34f9d54c7ee3096f16c30db05c5e002d9579e96522020c286846e062"
++"render_tables.metallib" = "281e7fc7c76abd76540b7aa2b274966d48628f4634375f892d8baaae9a5b04d7"
+ "rounding_safe.metallib" = "9db345bcb23dd229ae921609298eea66485d927a531bd4cadd44784d03cba9eb"
+ "ci_kernel.metallib" = "d50192b91cff2f1163026c3dfcaf3e2d0a06216da5261480815baf39e60a819e"
+ "stitchable.metallib" = "9fcb57e471dc781b5aa51d59ee0d67d910242524eeb63cd114b50cfe50e5736c"
+diff --git a/crates/reims-vgpu-vulkan/metallibs/render_tables.metallib b/crates/reims-vgpu-vulkan/metallibs/render_tables.metallib
+new file mode 100644
+index 0000000000000000000000000000000000000000..8202c543d5a0494f4dbe2f0e331031cf07934b54
+GIT binary patch
+literal 20392
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform.rs b/crates/reims-vgpu-vulkan/src/core/platform.rs
+index 49d499f32e979079bacc76dafe2478de9a077624..17fa456d50462319a890f3872ad643a5acb72f5c 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform.rs
+@@ -98,7 +98,7 @@ pub trait Platform: Sized + Send + Sync + 'static {
+     type Function: Handle;
+     /// `id<MTLComputePipelineState>`.
+     type ComputePipeline: resource::ComputePipeline<Self>;
+-    /// `id<MTLFunctionHandle>`: what a compute pipeline state gives of a function it links.
++    /// `id<MTLFunctionHandle>`: what a compute or render pipeline state gives of a function it links.
+     type FunctionHandle: Handle;
+     /// `id<MTLVisibleFunctionTable>`.
+     type VisibleFunctionTable: function_table::VisibleFunctionTable<Self>;
+@@ -106,7 +106,7 @@ pub trait Platform: Sized + Send + Sync + 'static {
+     /// ([`values::DynamicLibrariesDesc`]).
+     type DynamicLibrary: Handle;
+     /// `id<MTLRenderPipelineState>`.
+-    type RenderPipeline: resource::RenderPipeline;
++    type RenderPipeline: resource::RenderPipeline<Self>;
+     /// `id<MTLRasterizationRateMap>`.
+     type RateMap: rate_map::RateMap<Self>;
+     /// `id<MTLIndirectCommandBuffer>`.
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/render.rs b/crates/reims-vgpu-vulkan/src/core/platform/render.rs
+index 845d9d85b86bf759ba52a8c18b820335c596ba59..50be11d3921ced3c2a1e306b124e48796b1c42d2 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/render.rs
+@@ -15,6 +15,7 @@
+ #![allow(clippy::too_many_arguments)]
+ 
+ use super::blit::ResourceRef;
++use super::resource::RenderFunction;
+ use super::types::{
+     MtlRegion, MtlScissorRect, MtlSize, MtlViewport, NsRange, VertexAmplificationViewMapping,
+ };
+@@ -537,6 +538,14 @@ pub enum RenderCmd<'a, P: Platform> {
+     SetViewportTransformEnabled { enabled: bool },
+     /// `setViewports:count:`
+     SetViewports { viewports: &'a [MtlViewport] },
++    /// `setVertexVisibleFunctionTables:withBufferRange:`, or the form of another `function` of the
++    /// pipeline ([`RenderFunction`]).
++    /// `function_tables`: its length is `range.length`.
++    SetVisibleFunctionTables {
++        function: RenderFunction,
++        function_tables: &'a [Option<&'a P::VisibleFunctionTable>],
++        range: NsRange,
++    },
+     /// `setVisibilityResultMode:offset:`
+     SetVisibilityResultMode { mode: u64, offset: u64 },
+     /// `updateFence:afterStages:`
+@@ -730,6 +739,13 @@ impl<P: Platform> RenderCmd<'_, P> {
+             Self::SetViewportTransformEnabled { .. } => "setViewportTransformEnabled:",
+             Self::SetViewports { .. } => "setViewports:count:",
+             Self::SetVisibilityResultMode { .. } => "setVisibilityResultMode:offset:",
++            Self::SetVisibleFunctionTables { function, .. } => match function {
++                RenderFunction::Vertex => "setVertexVisibleFunctionTables:withBufferRange:",
++                RenderFunction::Fragment => "setFragmentVisibleFunctionTables:withBufferRange:",
++                RenderFunction::Tile => "setTileVisibleFunctionTables:withBufferRange:",
++                RenderFunction::Object => "setObjectVisibleFunctionTables:withBufferRange:",
++                RenderFunction::Mesh => "setMeshVisibleFunctionTables:withBufferRange:",
++            },
+             Self::UpdateFence { .. } => "updateFence:afterStages:",
+             Self::UseHeaps { .. } => "useHeaps:count:",
+             Self::UseHeapsStages { .. } => "useHeaps:count:stages:",
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index cbd7fd2194fba9e6df5415090c2b2f9f0636e38b..8fa0985c1226faeae1afcdfe570ffefb24a1917c 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -631,11 +631,42 @@ pub enum RenderFunction {
+     Mesh,
+ }
+ 
++impl RenderFunction {
++    /// The function of `stage`, one bit of raw `MTLRenderStages`; `None` for another value.
++    pub fn of_stage(stage: u32) -> Option<RenderFunction> {
++        Some(match stage {
++            1 => RenderFunction::Vertex,
++            2 => RenderFunction::Fragment,
++            4 => RenderFunction::Tile,
++            8 => RenderFunction::Object,
++            16 => RenderFunction::Mesh,
++            _ => return None,
++        })
++    }
++}
++
+ /// `MTLRenderPipelineState` (with `MTLRenderPipelineStateSPI`).
+-pub trait RenderPipeline: Handle {
++pub trait RenderPipeline<P: Platform>: Handle {
+     /// sel: gpuResourceID
+     /// `MTLResourceID._impl` (runtime `{MTLResourceID=Q}`).
+     fn gpu_resource_id(&self) -> u64;
++    /// sel: functionHandleWithFunction:stage:
++    /// The handle of `function` among the functions the state's function of `stage` links, as
++    /// [`ComputePipeline::function_handle`] answers a kernel's; `None` too for a stage the state
++    /// has no function of.
++    fn function_handle(
++        &self,
++        function: &P::Function,
++        stage: RenderFunction,
++    ) -> RaiseResult<Option<P::FunctionHandle>>;
++    /// sel: newVisibleFunctionTableWithDescriptor:stage:
++    /// A table of `function_count` null entries, which takes the state's handles of a stage;
++    /// `None` where the platform makes none. It names no stage: Metal makes one of any single
++    /// stage.
++    fn new_visible_function_table(
++        &self,
++        function_count: u64,
++    ) -> RaiseResult<Option<P::VisibleFunctionTable>>;
+     /// sel: imageblockMemoryLengthForDimensions:
+     fn imageblock_memory_length(&self, imageblock_dimensions: MtlSize) -> RaiseResult<u64>;
+     /// sel: imageblockSampleLength
+diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/impls/encoders.rs b/crates/reims-vgpu-vulkan/src/core/testkit/impls/encoders.rs
+index f15f8e739edfee99ef449dc1e2ab5a260e2b2b0e..d44b1bc85b215a795b533cdabf4c7e5b11050389 100644
+--- a/crates/reims-vgpu-vulkan/src/core/testkit/impls/encoders.rs
++++ b/crates/reims-vgpu-vulkan/src/core/testkit/impls/encoders.rs
+@@ -54,6 +54,7 @@ use super::descriptor::PassModel;
+ use super::icb::IcbModel;
+ use crate::core::platform::compute::ComputeCmd;
+ use crate::core::platform::render::RenderCmd;
++use crate::core::platform::resource::RenderFunction;
+ use crate::core::platform::types::{MtlSize, MtlViewport, NsRange};
+ use crate::core::platform::values::ComputePassDesc;
+ use crate::core::platform::{Encoded, ObjId};
+@@ -880,6 +881,11 @@ pub(super) fn render_refusal(
+             &[buffers.len(), offsets.len(), strides.len()],
+             BUFFER_SLOTS,
+         ),
++        RenderCmd::SetVisibleFunctionTables {
++            function: RenderFunction::Vertex | RenderFunction::Fragment,
++            function_tables,
++            range,
++        } => list(range, &[function_tables.len()], BUFFER_SLOTS),
+         RenderCmd::SetFragmentTexture { index, .. } => slot(index, TEXTURE_SLOTS),
+         RenderCmd::SetVertexTextures { textures, range }
+         | RenderCmd::SetFragmentTextures { textures, range } => {
+@@ -936,6 +942,21 @@ pub(super) fn render_kept(cmd: &RenderCmd<'_, FakePlatform>) -> Kept {
+         RenderCmd::SetFragmentBuffers { buffers, range, .. } => {
+             Kept::binds(FRAGMENT, *range, buffers.iter().map(Option::is_some))
+         }
++        RenderCmd::SetVisibleFunctionTables {
++            function,
++            function_tables,
++            range,
++        } => match function {
++            RenderFunction::Vertex => {
++                Kept::binds(VERTEX, *range, function_tables.iter().map(Option::is_some))
++            }
++            RenderFunction::Fragment => Kept::binds(
++                FRAGMENT,
++                *range,
++                function_tables.iter().map(Option::is_some),
++            ),
++            _ => Kept::default(),
++        },
+         _ => Kept::default(),
+     }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/impls/render.rs b/crates/reims-vgpu-vulkan/src/core/testkit/impls/render.rs
+index bc570acd361abbc78ab66076ecea6822762bf8b6..2e5c5f8c858eb7f3e51dee6b06b1acdf0f7e3ead 100644
+--- a/crates/reims-vgpu-vulkan/src/core/testkit/impls/render.rs
++++ b/crates/reims-vgpu-vulkan/src/core/testkit/impls/render.rs
+@@ -450,6 +450,12 @@ impl RenderEncoder<FakePlatform> for Fk<kind::RenderEncoder> {
+                 Arg::val(&range),
+             ],
+         )
++    }
++            RenderCmd::SetVisibleFunctionTables { function_tables, range, .. } => {
++        self.render_act(Policy::Caught,
++            sel,
++            vec![Arg::objs(function_tables), Arg::val(&range)],
++        )
+     }
+             RenderCmd::SetMeshSamplerStates { samplers, range }
+             | RenderCmd::SetObjectSamplerStates { samplers, range } => {
+diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs b/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs
+index dc6cd71ae6902db49835bfc865f156a8eb1fb802..72969c6fc7c12841801767f8d2a4cb115c1cb331 100644
+--- a/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs
+@@ -841,6 +841,28 @@ pub(super) fn rt_refuses_function_table(function_count: u64) -> bool {
+         > metal2vulkan_runtime::MAX_BUFFER_LENGTH
+ }
+ 
++/// A table of `function_count` null entries of pipeline state `state`, made by `sel`; nil where rt
++/// refuses it.
++fn new_function_table<K: Kind>(
++    state: &Fk<K>,
++    sel: &'static str,
++    function_count: u64,
++) -> RaiseResult<Option<<FakePlatform as Platform>::VisibleFunctionTable>> {
++    let refused = rt_refuses_function_table(function_count);
++    state.make(Policy::Caught, sel, vec![Arg::U64(function_count)], |w| {
++        if refused {
++            return None;
++        }
++        Some(w.new_obj(Model::FunctionTable(
++            super::function_table::FunctionTableModel {
++                common: super::common(w, None),
++                count: function_count,
++                set: Default::default(),
++            },
++        )))
++    })
++}
++
+ impl ComputePipeline<FakePlatform> for Fk<kind::ComputePipeline> {
+     fn gpu_resource_id(&self) -> u64 {
+         self.gpu_resource_id_value()
+@@ -865,23 +887,10 @@ impl ComputePipeline<FakePlatform> for Fk<kind::ComputePipeline> {
+         &self,
+         function_count: u64,
+     ) -> RaiseResult<Option<<FakePlatform as Platform>::VisibleFunctionTable>> {
+-        let refused = rt_refuses_function_table(function_count);
+-        self.make(
+-            Policy::Caught,
++        new_function_table(
++            self,
+             "newVisibleFunctionTableWithDescriptor:",
+-            vec![Arg::U64(function_count)],
+-            |w| {
+-                if refused {
+-                    return None;
+-                }
+-                Some(w.new_obj(Model::FunctionTable(
+-                    super::function_table::FunctionTableModel {
+-                        common: super::common(w, None),
+-                        count: function_count,
+-                        set: Default::default(),
+-                    },
+-                )))
+-            },
++            function_count,
+         )
+     }
+ 
+@@ -1018,11 +1027,37 @@ fn prepared(
+ /// the enum's order, then the slot.
+ pub const TEXTURE_SLOT_WRITES: &str = "textureSlotWrites";
+ 
+-impl RenderPipeline for Fk<kind::RenderPipeline> {
++impl RenderPipeline<FakePlatform> for Fk<kind::RenderPipeline> {
+     fn gpu_resource_id(&self) -> u64 {
+         self.gpu_resource_id_value()
+     }
+ 
++    /// As a compute state's, the stage noted by its `RenderFunction`.
++    fn function_handle(
++        &self,
++        function: &<FakePlatform as Platform>::Function,
++        stage: RenderFunction,
++    ) -> RaiseResult<Option<<FakePlatform as Platform>::FunctionHandle>> {
++        self.make(
++            Policy::Caught,
++            "functionHandleWithFunction:stage:",
++            vec![Arg::obj(function), Arg::U64(stage as u64)],
++            |w| Some(w.new_obj(Model::None)),
++        )
++    }
++
++    /// As a compute state's.
++    fn new_visible_function_table(
++        &self,
++        function_count: u64,
++    ) -> RaiseResult<Option<<FakePlatform as Platform>::VisibleFunctionTable>> {
++        new_function_table(
++            self,
++            "newVisibleFunctionTableWithDescriptor:stage:",
++            function_count,
++        )
++    }
++
+     fn imageblock_memory_length(&self, imageblock_dimensions: MtlSize) -> RaiseResult<u64> {
+         self.thr(
+             Policy::Caught,
+diff --git a/crates/reims-vgpu-vulkan/src/gpu/render_tables.metal b/crates/reims-vgpu-vulkan/src/gpu/render_tables.metal
+new file mode 100644
+index 0000000000000000000000000000000000000000..e88810eb747cd3d9a4720f3138263420aeae4972
+--- /dev/null
++++ b/crates/reims-vgpu-vulkan/src/gpu/render_tables.metal
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++// The render function tables' tests (`rt_platform::render`, and `reims-vgpu`'s
++// `decode/function_table.rs`): a vertex function that fetches each vertex's position through entry
++// `format` of the table at vertex buffer 29, as an engine with run-time vertex layouts does, and a
++// fragment function that shades opaque green through entry `which` of the table at fragment buffer
++// 3, each stage with visible functions of its own.
++#include <metal_stdlib>
++using namespace metal;
++
++using Fetch = float4(const device uchar *);
++using Shade = float4(float4);
++
++[[visible]] float4 tables_fetch2(const device uchar *bytes) {
++    return float4(float2(*(const device packed_float2 *)bytes), 0.0f, 1.0f);
++}
++
++// The same position, mirrored: a triangle from the other corner.
++[[visible]] float4 tables_fetch2_mirrored(const device uchar *bytes) {
++    return float4(-float2(*(const device packed_float2 *)bytes), 0.0f, 1.0f);
++}
++
++// Opaque green as blue, and as red.
++[[visible]] float4 tables_blue(float4 colour) { return colour.rbga; }
++[[visible]] float4 tables_red(float4 colour) { return colour.grba; }
++
++vertex float4 tables_vertex(const device uchar *bytes [[buffer(0)]],
++                            constant uint &format [[buffer(1)]],
++                            visible_function_table<Fetch> fetch [[buffer(29)]],
++                            uint vid [[vertex_id]]) {
++    return fetch[format](bytes + 8 * vid);
++}
++
++fragment float4 tables_fragment(constant uint &which [[buffer(0)]],
++                                visible_function_table<Shade> shades [[buffer(3)]]) {
++    return shades[which](float4(0.0f, 1.0f, 0.0f, 1.0f));
++}
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
+index 99d603cac0193a330a4b22f335d59ec74eb81dba..839df853c99d8ddea3647eb36e833bc8de1465d3 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
+@@ -30,8 +30,8 @@
+ //!   float filtering and MSAA), and no for what rt has none of (dynamic libraries, ray tracing);
+ //! - `supportsFunctionPointers` is rt's (its `Device::supports_function_pointers`), whose compute
+ //!   pipeline states make function handles and visible function tables
+-//!   (`super::function_table`), and `supportsFunctionPointersFromRender` no: rt makes no render
+-//!   stage's tables;
++//!   (`super::function_table`), and so is `supportsFunctionPointersFromRender`, whose render
++//!   pipeline states make those of their vertex and fragment functions;
+ //! - `areRasterOrderGroupsSupported` is rt's: yes where its device creation enabled the fragment
+ //!   shader interlock (`VK_EXT_fragment_shader_interlock`'s `fragmentShaderPixelInterlock`), in
+ //!   which its translator orders a fragment function's raster order groups, and no elsewhere,
+@@ -438,7 +438,7 @@ pub fn identity(
+             supports_render_dynamic_libraries: Some(false),
+             supports_raytracing: Some(false),
+             supports_function_pointers: Some(facts.function_pointers),
+-            supports_function_pointers_from_render: Some(false),
++            supports_function_pointers_from_render: Some(facts.function_pointers),
+             supports_raytracing_from_render: Some(false),
+             ..IdentityFlags::default()
+         },
+@@ -750,7 +750,7 @@ pub(crate) mod tests {
+         assert_eq!(id.flags.supports_raytracing, Some(false));
+         assert_eq!(id.flags.supports_dynamic_libraries, Some(false));
+         assert_eq!(id.flags.supports_function_pointers, Some(true));
+-        assert_eq!(id.flags.supports_function_pointers_from_render, Some(false));
++        assert_eq!(id.flags.supports_function_pointers_from_render, Some(true));
+         assert_eq!(id.flags.has_unified_memory, Some(true));
+         assert_eq!(id.sizes.max_buffer_length, Some(1 << 31));
+         assert_eq!(id.sizes.max_argument_buffer_sampler_count, Some(3999));
+@@ -762,7 +762,7 @@ pub(crate) mod tests {
+         );
+     }
+ 
+-    /// `supportsFunctionPointers` is rt's answer, on every device, and the render stages' no.
++    /// `supportsFunctionPointers` is rt's answer, on every device, and the render stages' too.
+     #[test]
+     fn function_pointers_are_rt_s_answer() {
+         for answer in [true, false] {
+@@ -772,7 +772,10 @@ pub(crate) mod tests {
+             };
+             let id = identity(&facts, &caps(&facts), |_| None, |_| None);
+             assert_eq!(id.flags.supports_function_pointers, Some(answer));
+-            assert_eq!(id.flags.supports_function_pointers_from_render, Some(false));
++            assert_eq!(
++                id.flags.supports_function_pointers_from_render,
++                Some(answer)
++            );
+         }
+     }
+ 
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/function_table.rs b/crates/reims-vgpu-vulkan/src/rt_platform/function_table.rs
+index 36a83fbfa17861d6f5a5fb823fedd55ef67d4afc..f46f2e3ae064b1bdf8c56512b08459abf7da7cd0 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/function_table.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/function_table.rs
+@@ -1,7 +1,9 @@
+ //! The rt platform's function handles ([`RtFunctionHandle`]) and visible function tables
+ //! ([`RtFunctionTable`]): rt's, of a compute pipeline state (`super::pipeline`'s
+ //! `functionHandleWithFunction:` and `newVisibleFunctionTableWithDescriptor:`), which a compute
+-//! encoder binds at a buffer index (`super::compute`).
++//! encoder binds at a buffer index (`super::compute`), or of a render pipeline state
++//! (`super::render_pipeline`'s forms of them with a stage), which a render encoder binds at one of
++//! its vertex or fragment function's (`super::render`).
+ //!
+ //! - **A handle** is rt's word of a function among those the state's kernel links in `functions`
+ //!   or `binary_functions`; a function it does not link (a private one, the kernel itself, any
+@@ -29,7 +31,7 @@ use crate::core::platform::function_table::VisibleFunctionTable;
+ use crate::core::platform::types::NsRange;
+ use crate::core::raise::RaiseResult;
+ 
+-use super::unbuilt::{RtRefusal, refused_as, rt_refused};
++use super::unbuilt::{RtRefusal, refused_as, rt_refused, rt_refused_create};
+ use super::{RtObj, RtPlatform};
+ 
+ /// `setFunctions:withRange:`.
+@@ -83,6 +85,24 @@ impl RtFunctionTable {
+     }
+ }
+ 
++/// The platform's table of rt's, `made` by `sel`, of `function_count` entries; nil where rt refused
++/// it, counted under its kind.
++pub(super) fn made(
++    sel: &'static str,
++    made: Result<rt::VisibleFunctionTable, rt::Error>,
++    function_count: u64,
++) -> Option<RtObj<RtFunctionTable>> {
++    match made {
++        // rt makes no table past `MAX_BUFFER_LENGTH`, whose entries fit 32 bits.
++        Ok(table) => (u32::try_from(function_count).ok())
++            .map(|count| RtObj::new(RtFunctionTable::new(table, count))),
++        Err(error) => {
++            rt_refused_create(sel, &error);
++            None
++        }
++    }
++}
++
+ impl VisibleFunctionTable<RtPlatform> for RtObj<RtFunctionTable> {
+     /// rt's: the device address of the table's words.
+     fn gpu_resource_id(&self) -> u64 {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+index 287c6e0c05517bea5fb944f1ef45b9d30f9b1801..b70c3c62e0dce9bb08a4f6f5d706bf0d4c630ff5 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+@@ -85,14 +85,14 @@ use crate::core::trace;
+ 
+ use super::device::RtDevice;
+ use super::diag::FunctionName;
+-use super::function_table::{RtFunctionHandle, RtFunctionTable};
++use super::function_table::RtFunctionHandle;
+ use super::library::RtFunction;
+ use super::stage::{StageKey, UNFILLED_AT_MAKE, counted, stage_of};
+ use super::state::value;
+ use super::texture::OwnIndices;
+ use super::unbuilt::{
+-    RtRefusal, naming_functions, refused_error_as, rt_refused_create, rt_refused_error,
+-    rt_refused_imageblock, stage_function, translation,
++    RtRefusal, naming_functions, refused_error_as, rt_refused_error, rt_refused_imageblock,
++    stage_function, translation,
+ };
+ use super::{RtObj, RtPlatform};
+ 
+@@ -553,16 +553,11 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
+         let recorded_answer = crate::recorder::run(
+             || -> RaiseResult<Option<<RtPlatform as Platform>::VisibleFunctionTable>> {
+                 let descriptor = rt::VisibleFunctionTableDescriptor::new(function_count);
+-                match self.rt.new_visible_function_table(&descriptor) {
+-                    // rt makes no table past `MAX_BUFFER_LENGTH`, whose entries fit 32 bits.
+-                    Ok(table) => Ok(u32::try_from(function_count)
+-                        .ok()
+-                        .map(|count| RtObj::new(RtFunctionTable::new(table, count)))),
+-                    Err(error) => {
+-                        rt_refused_create(SEL, &error);
+-                        Ok(None)
+-                    }
+-                }
++                Ok(super::function_table::made(
++                    SEL,
++                    self.rt.new_visible_function_table(&descriptor),
++                    function_count,
++                ))
+             },
+         );
+         crate::recorder::rec_done!(recorded_call, recorded_answer);
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index 638201bbdedefa6c6a758e577c8808ce910aecfa..3e0844bcb891e4395cdcccc8bc54298b00993d1d 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -143,6 +143,7 @@ use metal2vulkan::metal::{
+ use metal2vulkan_runtime as rt;
+ 
+ use crate::core::platform::render::{RenderCmd, RenderEncoder, VertexDraw, encode_each};
++use crate::core::platform::resource::RenderFunction;
+ use crate::core::platform::types::{MtlRegion, MtlScissorRect, MtlViewport};
+ use crate::core::platform::{Encoded, Handle, ObjId};
+ use crate::core::raise::{OnFault, RaiseResult};
+@@ -950,6 +951,32 @@ impl RtRenderEncoder {
+                     );
+                 }
+             }
++            // A table takes its buffer index as a buffer would (`super::function_table`). The
++            // stages rt draws none of bind nothing, as their buffers.
++            RenderCmd::SetVisibleFunctionTables {
++                function,
++                function_tables,
++                range,
++            } => {
++                let at = slots(range, &[function_tables.len()])?;
++                for (table, index) in function_tables.iter().zip(at) {
++                    let words = table.map(|t| t.rt());
++                    let bound = match function {
++                        RenderFunction::Vertex => {
++                            e.set_vertex_visible_function_table(words, index)?;
++                            &mut copied_buffers.vertex
++                        }
++                        RenderFunction::Fragment => {
++                            e.set_fragment_visible_function_table(words, index)?;
++                            &mut copied_buffers.fragment
++                        }
++                        RenderFunction::Tile | RenderFunction::Object | RenderFunction::Mesh => {
++                            continue;
++                        }
++                    };
++                    CopiedBuffers::bind(bound, index, None, self.kept.copies());
++                }
++            }
+             RenderCmd::SetFragmentTexture { texture, index } => {
+                 let index = small(index)?;
+                 e.set_fragment_texture(texture.map(|t| t.rt()), index)?;
+@@ -1633,8 +1660,11 @@ mod tests {
+     use crate::core::platform::compute::{ComputeCmd, ComputeEncoder as _};
+     use crate::core::platform::descriptor::RenderPassDescriptor as _;
+     use crate::core::platform::device::GpuDevice as _;
++    use crate::core::platform::function_table::VisibleFunctionTable as _;
+     use crate::core::platform::icb::IndirectCommandBuffer as _;
+-    use crate::core::platform::resource::{Buffer as _, Library as _, Texture as _};
++    use crate::core::platform::resource::{
++        Buffer as _, Library as _, RenderPipeline as _, Texture as _,
++    };
+     use crate::core::platform::types::{ClearColor, CommandBufferStatus, MtlSize, NsRange};
+     use crate::core::platform::values::IcbDesc;
+     use crate::core::platform::values::{
+@@ -4130,6 +4160,167 @@ mod tests {
+         assert_eq!((counted(metal), counted(ours)), (before.2 + 1, before.0));
+     }
+ 
++    /// A render pipeline state's function handles and visible function tables on rt: a handle of
++    /// each function a stage links, for that stage alone, and none for the tile stage; tables whose
++    /// entries take the handles, bound at a buffer index of the vertex and the fragment function,
++    /// alone and in a range. A draw fetches its vertices and shades through the entries its uniforms
++    /// name, each stage through its own table, and one with nil for a stage's table is recorded
++    /// too. The stages rt draws none of take a table and bind nothing.
++    #[test]
++    fn a_draw_calls_through_each_stage_s_table_on_vulkan() {
++        const TABLES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/render_tables.metallib"));
++        let platform = RtPlatform::new();
++        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
++        let on = OnFault::Return;
++        let queue = device.new_command_queue().expect("a command queue");
++        let library = device.new_library(TABLES).expect("never a raise");
++        let library = library.expect("a metallib").expect("a library");
++        let function = |name: &str| {
++            let made = library.new_function(on, name).expect("never a raise");
++            made.expect("a function of the library")
++        };
++        let (vertex, fragment) = (function("tables_vertex"), function("tables_fragment"));
++        let fetches = ["tables_fetch2", "tables_fetch2_mirrored"].map(function);
++        let shades = ["tables_blue", "tables_red"].map(function);
++        let mut desc = FullRenderPipelineDesc::new(&vertex, Some(&fragment));
++        desc.vertex_linked.functions = fetches.iter().map(|f| f.clone_ref()).collect();
++        desc.fragment_linked.functions = shades.iter().map(|f| f.clone_ref()).collect();
++        desc.colors = vec![(
++            0,
++            ColorAttachmentDesc {
++                pixel_format: 70,
++                ..ColorAttachmentDesc::default()
++            },
++        )];
++        let state = device.new_render_pipeline_state_full(&desc);
++        let state = state.expect("a render state").expect("a render state");
++
++        let handle = |f: &RtObj<RtFunction>, stage: RenderFunction| {
++            state.function_handle(f, stage).expect("never a raise")
++        };
++        for f in &fetches {
++            assert!(handle(f, RenderFunction::Fragment).is_none());
++            assert!(handle(f, RenderFunction::Tile).is_none());
++            assert!(handle(f, RenderFunction::Mesh).is_none());
++        }
++        for f in shades.iter().chain([&vertex, &fragment]) {
++            assert!(handle(f, RenderFunction::Vertex).is_none());
++        }
++        let table = |functions: &[RtObj<RtFunction>; 2], stage: RenderFunction| {
++            let made = state.new_visible_function_table(2).expect("never a raise");
++            let made = made.expect("a table");
++            let handles = functions.each_ref().map(|f| handle(f, stage));
++            let handles = handles.each_ref().map(Option::as_ref);
++            assert!(handles.iter().all(Option::is_some));
++            assert_eq!(made.set_functions(&handles, NsRange::new(0, 2)), Ok(()));
++            made
++        };
++        let fetch = table(&fetches, RenderFunction::Vertex);
++        let shade = table(&shades, RenderFunction::Fragment);
++
++        // The lower left half of the target, or mirrored its upper right.
++        let words = |values: &[u32]| {
++            let made = device.new_buffer_of_length(on, 4 * values.len().to_u64(), 0);
++            let made = made.expect("never a raise").expect("a buffer");
++            // SAFETY: a Shared buffer's contents are mapped, at least `values` long, and no GPU
++            // work names it yet.
++            unsafe {
++                let at = made.contents().as_ptr::<u32>();
++                std::ptr::copy_nonoverlapping(values.as_ptr(), at, values.len());
++            }
++            made
++        };
++        let positions = words(&[-1.0f32, -1.0, 1.0, -1.0, -1.0, 1.0].map(f32::to_bits));
++        let entries = [words(&[0]), words(&[1])];
++        let target = device.new_texture(
++            on,
++            &platform.texture_descriptor(&TextureDesc {
++                width: 8,
++                height: 8,
++                usage: 5,
++                ..TextureDesc::default()
++            }),
++        );
++        let target = target.expect("never a raise").expect("a render target");
++        let before = refusals();
++        // The colours of the lower left and the upper right corner after a draw over opaque red's
++        // absence, black, of `fetch` and `shade`'s entries.
++        let drawn = |fetches: Option<&_>, format: usize, which: usize, each: bool| {
++            let made = queue.command_buffer(on).expect("never a raise");
++            let made = made.expect("a command buffer");
++            let vertex_tables = [fetches];
++            let fragment_tables = [None, Some(&shade)];
++            let mut cmds = vec![
++                RenderCmd::SetRenderPipelineState {
++                    pipeline_state: Some(&state),
++                },
++                RenderCmd::SetVertexBuffer {
++                    buffer: Some(&positions),
++                    offset: 0,
++                    index: 0,
++                },
++                RenderCmd::SetVertexBuffer {
++                    buffer: Some(&entries[format]),
++                    offset: 0,
++                    index: 1,
++                },
++                RenderCmd::SetFragmentBuffer {
++                    buffer: Some(&entries[which]),
++                    offset: 0,
++                    index: 0,
++                },
++                RenderCmd::SetVisibleFunctionTables {
++                    function: RenderFunction::Vertex,
++                    function_tables: &vertex_tables,
++                    range: NsRange::new(29, 1),
++                },
++            ];
++            // Fragment buffers 2 and 3 as a range, or 3 alone.
++            let (first, count) = if each { (1, 1) } else { (0, 2) };
++            for function in [
++                RenderFunction::Fragment,
++                RenderFunction::Tile,
++                RenderFunction::Mesh,
++            ] {
++                cmds.push(RenderCmd::SetVisibleFunctionTables {
++                    function,
++                    function_tables: &fragment_tables[first..],
++                    range: NsRange::new(2 + first.to_u64(), count),
++                });
++            }
++            cmds.push(RenderCmd::DrawPrimitives {
++                primitive_type: TRIANGLE,
++                vertex_start: 0,
++                vertex_count: 3,
++            });
++            let black = ClearColor {
++                alpha: 1.0,
++                ..ClearColor::default()
++            };
++            let status = run(&made, &pass_cleared(&target, 2, black), cmds);
++            assert_eq!(status, CommandBufferStatus::COMPLETED);
++            let mut texels = [0u8; 256];
++            let region = rt::Region {
++                origin: [0; 3],
++                size: [8, 8, 1],
++            };
++            let read = target.rt().get_bytes(&mut texels, 32, 256, region, 0, 0);
++            read.expect("the target's texels");
++            let at = |x: usize, y: usize| -> [u8; 4] {
++                std::array::from_fn(|i| texels[4 * (8 * y + x) + i])
++            };
++            [at(0, 7), at(7, 0)]
++        };
++        let (black, red, blue) = ([0, 0, 0, 255], [255, 0, 0, 255], [0, 0, 255, 255]);
++        assert_eq!(drawn(Some(&fetch), 0, 0, true), [blue, black]);
++        assert_eq!(drawn(Some(&fetch), 0, 1, false), [red, black]);
++        assert_eq!(drawn(Some(&fetch), 1, 0, false), [black, blue]);
++        assert_eq!(drawn(Some(&fetch), 1, 1, true), [black, red]);
++        // A nil table: each fetch answers zeros on rt, and nothing is drawn.
++        assert_eq!(drawn(None, 0, 0, true), [black, black]);
++        assert_eq!(refusals(), before);
++    }
++
+     /// A pass whose colour attachment, a 4-sample texture, resolves into its resolve texture
+     /// leaves the cleared colour there, as Metal's resolve does; one that resolves with no
+     /// resolve texture is Metal's refusal, nil and counted.
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index 3a8e52839cc32abc2111afada6a9e9a5304b360e..1a99f40008404e394a59cf5d162be9d93dd331f3 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -57,6 +57,7 @@ use metal2vulkan::pipeline::{
+ };
+ use metal2vulkan_runtime as rt;
+ 
++use crate::core::platform::Platform;
+ use crate::core::platform::resource::{RenderFunction, RenderPipeline};
+ use crate::core::platform::types::{MtlSize, NsErrorText};
+ use crate::core::platform::values::{
+@@ -69,13 +70,15 @@ use crate::core::trace;
+ 
+ use super::device::RtDevice;
+ use super::diag::FunctionName;
++use super::function_table::RtFunctionHandle;
++use super::library::RtFunction;
+ use super::pipeline::{
+     IMAGEBLOCK_MEMORY_LENGTH, Lease, Taking, dimensions, linked_functions, next_identifier,
+     specialized, writes, written_slots,
+ };
+ use super::state::value;
+ use super::unbuilt::{
+-    Named, RtRefusal, Unbuilt, naming_functions, refused_error, refused_error_as,
++    Named, RtRefusal, Unbuilt, naming_functions, refuse_create, refused_error, refused_error_as,
+     rt_refused_imageblock, stage_function,
+ };
+ use super::{RtObj, RtPlatform};
+@@ -642,13 +645,56 @@ fn make(
+     }))
+ }
+ 
+-impl RenderPipeline for RtObj<RtRenderPipeline> {
++impl RenderPipeline<RtPlatform> for RtObj<RtRenderPipeline> {
+     /// 0: rt's indirect commands set no pipeline state of their own (`super::icb`), so no shader
+     /// reaches a state through it.
+     fn gpu_resource_id(&self) -> u64 {
+         crate::recorder::plain_resource_id(self, || 0)
+     }
+ 
++    /// rt's handle of `function` among the functions the state's function of `stage` links; nil,
++    /// Metal's, for any other, and for a stage the state has no function of, as every tile stage
++    /// (`super::function_table`). A tile render pipeline's, which rt makes none of, is nil, counted
++    /// (`rt-unbuilt-render-command`).
++    fn function_handle(
++        &self,
++        function: &RtObj<RtFunction>,
++        stage: RenderFunction,
++    ) -> RaiseResult<Option<<RtPlatform as Platform>::FunctionHandle>> {
++        let Some(state) = self.rt() else {
++            refuse_create(Unbuilt::RenderCommand, "functionHandleWithFunction:stage:");
++            return Ok(None);
++        };
++        let stage = match stage {
++            RenderFunction::Vertex => rt::Stage::Vertex,
++            RenderFunction::Fragment => rt::Stage::Fragment,
++            RenderFunction::Object => rt::Stage::Object,
++            RenderFunction::Mesh => rt::Stage::Mesh,
++            RenderFunction::Tile => return Ok(None),
++        };
++        let handle = state.function_handle(function.linked(), stage);
++        Ok(handle.map(|handle| RtObj::new(RtFunctionHandle::new(handle))))
++    }
++
++    /// rt's table of `function_count` null entries (`super::function_table`); nil where rt
++    /// refuses it, counted under its kind, and for a tile render pipeline's, as a handle of it.
++    fn new_visible_function_table(
++        &self,
++        function_count: u64,
++    ) -> RaiseResult<Option<<RtPlatform as Platform>::VisibleFunctionTable>> {
++        const SEL: &str = "newVisibleFunctionTableWithDescriptor:stage:";
++        let Some(state) = self.rt() else {
++            refuse_create(Unbuilt::RenderCommand, SEL);
++            return Ok(None);
++        };
++        let descriptor = rt::VisibleFunctionTableDescriptor::new(function_count);
++        Ok(super::function_table::made(
++            SEL,
++            state.new_visible_function_table(&descriptor),
++            function_count,
++        ))
++    }
++
+     /// rt's answer; 0 where rt refuses it, counted (`rt_refused_imageblock`).
+     fn imageblock_memory_length(&self, imageblock_dimensions: MtlSize) -> RaiseResult<u64> {
+         let asked = dimensions(imageblock_dimensions);
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+index c513bc57bae087f9f14fc882bc8bdb2345ce63cc..5bd78e5b28f74a37c3720b2fceebfe92f8665d40 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+@@ -92,7 +92,7 @@ pub enum Unbuilt {
+     /// (`newRenderPipelineStateWithMeshDescriptor:options:reflection:error:`): rt has none. Each
+     /// answers nil and an `NSError`.
+     MeshPipeline,
+-    /// Render commands rt has no form of: mesh draws, tile dispatches, resolve textures, the
++    /// Render commands rt has no form of: mesh draws, a tile function's tables, resolve textures, the
+     /// private settings of other than Metal's default rt has none of, and a line width other than
+     /// 1, at which rt draws no line (`super::render`). Each encodes nothing.
+     RenderCommand,
+@@ -192,7 +192,7 @@ impl Unbuilt {
+             Unbuilt::SharedTexture => "a shared texture",
+             Unbuilt::Heap => "a sparse heap",
+             Unbuilt::MeshPipeline => "a mesh render pipeline state",
+-            Unbuilt::RenderCommand => "a mesh or tile draw, resolve or GL setting",
++            Unbuilt::RenderCommand => "a mesh draw, tile function table, resolve or GL setting",
+             Unbuilt::ComputeCommand => "an indirect dispatchThreads",
+             Unbuilt::Predication => "command predication",
+             Unbuilt::Protection => "a command buffer's protection options",
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 69cab79b733a8203e24e0cb41f04057b1bab484e..04e6371c710a09de8dcde5c3ce442df17994c8c4 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -81,10 +81,10 @@ use reims_vgpu_graphics::wire::{
+     RGFX_CMD_LIBRARY_FROM_REGION, RGFX_CMD_LIBRARY_LOOKUP, RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER,
+     RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, RGFX_CMD_OBJECT_DESTROY, RGFX_CMD_PAGES_BUFFER_ADDRESS,
+     RGFX_CMD_PIPELINE_ANSWERS, RGFX_CMD_PIPELINE_CREATE_PART, RGFX_CMD_RATE_MAP_CREATE,
+-    RGFX_CMD_RATE_MAP_QUERY, RGFX_CMD_RATE_MAP_RESET, RGFX_CMD_RENDER_PIPELINE_CREATE,
+-    RGFX_CMD_SAMPLER_CREATE, RGFX_CMD_SHARED_EVENT_IMPORT, RGFX_CMD_SHARED_EVENT_NAME,
+-    RGFX_CMD_SHARED_EVENT_UNNAME, RGFX_CMD_SHARED_TEXTURE_IMPORT, RGFX_CMD_SHARED_TEXTURE_NAME,
+-    RGFX_CMD_SHARED_TEXTURE_UNNAME, RGFX_CMD_TEXTURE_FROM_BUFFER,
++    RGFX_CMD_RATE_MAP_QUERY, RGFX_CMD_RATE_MAP_RESET, RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE,
++    RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_SAMPLER_CREATE, RGFX_CMD_SHARED_EVENT_IMPORT,
++    RGFX_CMD_SHARED_EVENT_NAME, RGFX_CMD_SHARED_EVENT_UNNAME, RGFX_CMD_SHARED_TEXTURE_IMPORT,
++    RGFX_CMD_SHARED_TEXTURE_NAME, RGFX_CMD_SHARED_TEXTURE_UNNAME, RGFX_CMD_TEXTURE_FROM_BUFFER,
+     RGFX_CMD_TILE_RENDER_PIPELINE_CREATE, RGFX_CONTEXT_OBJ_ID_SHIFT,
+     RGFX_DEVICE_INFO_LARGE_CREATES, RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH, RGFX_DEVICE_INFO_OFFSET,
+     RGFX_DEVICE_INFO_TILE_PIPELINES, RGFX_DISPLAYS_MAX, RGFX_EVT_COMPLETE,
+@@ -1160,7 +1160,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+             // host whose device takes the private render state Apple's OpenGL renderer sets makes
+             // the guest's render pipelines with it (`PRIVATE_RENDER_STATE`). Every host carries a
+             // texture's `didModifyData` to its platform (`TEXTURE_DID_MODIFY_DATA`), shows black
+-            // while the guest's display sleeps (`DISPLAY_POWER`), and makes its compute pipeline
++            // while the guest's display sleeps (`DISPLAY_POWER`), and makes its pipeline
+             // states' function handles and visible function tables (`FUNCTION_POINTERS`). A host
+             // whose platform makes rasterization rate maps makes the guest's on it (`RATE_MAPS`),
+             // of the layer counts the device info answers ([`device_info::makes_rate_maps`]): rt
+@@ -4781,7 +4781,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                     }
+                 }
+             }
+-            RGFX_CMD_FUNCTION_HANDLE_CREATE | RGFX_CMD_FUNCTION_TABLE_CREATE => {
++            RGFX_CMD_FUNCTION_HANDLE_CREATE
++            | RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE
++            | RGFX_CMD_FUNCTION_TABLE_CREATE => {
+                 match refusing(|| decoder.function_pointer_state(&rec.bytes)) {
+                     Ok(Some(st)) if st.status == RGFX_STATUS_OK => Ok(()),
+                     other => {
+@@ -4994,7 +4996,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 self.rate_map_query(poster, message);
+                 return;
+             }
+-            RGFX_CMD_FUNCTION_HANDLE_CREATE | RGFX_CMD_FUNCTION_TABLE_CREATE => {
++            RGFX_CMD_FUNCTION_HANDLE_CREATE
++            | RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE
++            | RGFX_CMD_FUNCTION_TABLE_CREATE => {
+                 self.function_pointer_state(poster, message);
+                 return;
+             }
+@@ -6018,6 +6022,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+     /// current thread ([`Self::post_reply`]) so ring 0 unblocks immediately, then submitting
+     /// [`Self::store_made`] (driver `finish` + table insert) as a lower-priority [`CompileKind::Finish`]
+     /// job so synchronous pipeline replies never wait behind unreferenced `vkCreate*Pipelines` work.
++    /// The store lets what waits for the pipeline go on: the command buffers that name it, the
++    /// `ICB_WRITE`s, `ICB_SLOTS` and `ICB_SLOTS_IN_PAGES` that set it, and the
++    /// `FUNCTION_HANDLE_CREATE`s, `RENDER_FUNCTION_HANDLE_CREATE`s and `FUNCTION_TABLE_CREATE`s
++    /// that name its state.
+     fn settle(
+         self: &Arc<Self>,
+         compiled: CompiledPipeline<P>,
+@@ -6281,11 +6289,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         poster.post(answer.as_bytes());
+     }
+ 
+-    /// A compute pipeline state's function handle or visible function table from ring 0
+-    /// (`FUNCTION_HANDLE_CREATE`, `FUNCTION_TABLE_CREATE`), made and answered at once through
+-    /// `poster` (`FUNCTION_POINTER_STATE`, `decode::function_table`), after the compile of the
+-    /// state it names where that is still under way. A create the platform raises at is answered
+-    /// refused.
++    /// A compute or render pipeline state's function handle or visible function table from ring 0
++    /// (`FUNCTION_HANDLE_CREATE`, `RENDER_FUNCTION_HANDLE_CREATE`, `FUNCTION_TABLE_CREATE`), made
++    /// and answered at once through `poster` (`FUNCTION_POINTER_STATE`, `decode::function_table`),
++    /// after the compile of the state it names where that is still under way. A create the platform
++    /// raises at is answered refused.
+     fn function_pointer_state(&self, poster: &CompletionPoster, message: &[u8]) {
+         if let Some(pipeline) = decode::function_table_pipeline(message) {
+             self.pool.prioritize(&[pipeline]);
+@@ -6319,7 +6327,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         // A handle Metal answers nil for (a function the state does not link) is not found, as
+         // asked; the rest are logged.
+         if answer.status != RGFX_STATUS_OK
+-            && !(ty == RGFX_CMD_FUNCTION_HANDLE_CREATE && answer.status == RGFX_STATUS_NOT_FOUND)
++            && !(ty != RGFX_CMD_FUNCTION_TABLE_CREATE && answer.status == RGFX_STATUS_NOT_FOUND)
+         {
+             log::warn!(
+                 target: "reims_vgpu::graphics",
+diff --git a/crates/reims-vgpu/src/graphics/decode/function_table.rs b/crates/reims-vgpu/src/graphics/decode/function_table.rs
+index dfeea118ad655da2371f237d009227abed9fa8e4..b2cbeb76bd930a38b87ca03d78a85e5b5fb15969 100644
+--- a/crates/reims-vgpu/src/graphics/decode/function_table.rs
++++ b/crates/reims-vgpu/src/graphics/decode/function_table.rs
+@@ -1,6 +1,7 @@
+ //! Function pointers: `FUNCTION_HANDLE_CREATE`, `FUNCTION_TABLE_CREATE` and `FUNCTION_TABLE_SET`,
+ //! a compute pipeline state's function handles and visible function tables, the platform's under
+-//! the guest's ids.
++//! the guest's ids; and `RENDER_FUNCTION_HANDLE_CREATE`, a render pipeline state's handle of a
++//! function one of its stages links, whose tables are `FUNCTION_TABLE_CREATE`'s too.
+ //!
+ //! A handle is the platform's answer to `functionHandleWithFunction:` of the function the message
+ //! names, made as a pipeline's linked function is (its library, name, constants, options and
+@@ -10,18 +11,21 @@
+ //! and its create's answer carries what the guest's table answers of it: its `gpuResourceID`,
+ //! which argument buffers hold, its `allocatedSize` and its `resourceOptions`. A set writes the
+ //! entries through the platform's table, which the GPU reads as a dispatch runs, so an entry set
+-//! before the commit of a dispatch encoded earlier is the one it calls, as on Metal; ring 0 carries
++//! before the commit of a dispatch or a draw encoded earlier is the one it calls, as on Metal; ring 0 carries
+ //! a set out before the process's later command buffers.
+ 
+ use reims_vgpu_graphics::wire::{
+     RGFX_CMD_FUNCTION_HANDLE_CREATE, RGFX_CMD_FUNCTION_TABLE_CREATE,
+-    RGFX_EVT_FUNCTION_POINTER_STATE, RGFX_LINKED_FUNCTIONS, RGFX_STATUS_INVALID_ARGUMENT,
+-    RGFX_STATUS_NOT_FOUND, RGFX_STATUS_OK, RGFX_STATUS_REFUSED, RgfxFunctionHandleCreate,
+-    RgfxFunctionPointerState, RgfxFunctionTableCreate, RgfxFunctionTableSet, RgfxMsgHeader,
++    RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE, RGFX_EVT_FUNCTION_POINTER_STATE, RGFX_LINKED_FUNCTIONS,
++    RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_NOT_FOUND, RGFX_STATUS_OK, RGFX_STATUS_REFUSED,
++    RgfxFunctionHandleCreate, RgfxFunctionPointerState, RgfxFunctionTableCreate,
++    RgfxFunctionTableSet, RgfxLinkedFunction, RgfxMsgHeader, RgfxRenderFunctionHandleCreate,
+ };
+ use reims_vgpu_vulkan::core::platform::Platform;
+ use reims_vgpu_vulkan::core::platform::function_table::VisibleFunctionTable;
+-use reims_vgpu_vulkan::core::platform::resource::ComputePipeline;
++use reims_vgpu_vulkan::core::platform::resource::{
++    ComputePipeline, RenderFunction, RenderPipeline,
++};
+ use reims_vgpu_vulkan::core::platform::types::NsRange;
+ use reims_vgpu_vulkan::core::raise::RaiseResult;
+ 
+@@ -30,19 +34,32 @@ use super::{DecodeError, GraphicsDecoder, ObjHandle, read};
+ /// The byte offset of a `FUNCTION_HANDLE_CREATE`'s function record.
+ const FUNCTION_AT: u32 = std::mem::offset_of!(RgfxFunctionHandleCreate, function) as u32;
+ 
++/// The byte offset of a `RENDER_FUNCTION_HANDLE_CREATE`'s function record.
++const RENDER_FUNCTION_AT: u32 =
++    std::mem::offset_of!(RgfxRenderFunctionHandleCreate, function) as u32;
++
++/// The pipeline state a create names.
++enum State<'a, P: Platform> {
++    Compute(&'a P::ComputePipeline),
++    Render(&'a P::RenderPipeline),
++}
++
+ /// The degradation code of a `FUNCTION_HANDLE_CREATE` whose function, made as a pipeline's linked
+ /// function is, the platform made none of, answered refused: counted per create, its line logged
+ /// once a boot for each kind of reason (docs/conventions.md).
+ const FUNCTION_HANDLE_UNMADE: &str = "function-handle-unmade";
+ 
+-/// The pipeline state id a `FUNCTION_HANDLE_CREATE` or `FUNCTION_TABLE_CREATE` names, which ring 0
+-/// waits for while it is being compiled; `None` for another message, or one too short.
++/// The pipeline state id a `FUNCTION_HANDLE_CREATE`, `RENDER_FUNCTION_HANDLE_CREATE` or
++/// `FUNCTION_TABLE_CREATE` names, which ring 0 waits for while it is being compiled; `None` for another message, or one too short.
+ pub(crate) fn named_pipeline(message: &[u8]) -> Option<u64> {
+     let header = read::<RgfxMsgHeader>(message)?;
+     match header.r#type {
+         RGFX_CMD_FUNCTION_HANDLE_CREATE => {
+             read::<RgfxFunctionHandleCreate>(message).map(|m| m.pipeline_obj_id)
+         }
++        RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE => {
++            read::<RgfxRenderFunctionHandleCreate>(message).map(|m| m.pipeline_obj_id)
++        }
+         RGFX_CMD_FUNCTION_TABLE_CREATE => {
+             read::<RgfxFunctionTableCreate>(message).map(|m| m.pipeline_obj_id)
+         }
+@@ -51,11 +68,13 @@ pub(crate) fn named_pipeline(message: &[u8]) -> Option<u64> {
+ }
+ 
+ impl<P: Platform> GraphicsDecoder<P> {
+-    /// `FUNCTION_HANDLE_CREATE` or `FUNCTION_TABLE_CREATE`: the handle or table made under the
++    /// `FUNCTION_HANDLE_CREATE`, `RENDER_FUNCTION_HANDLE_CREATE` or `FUNCTION_TABLE_CREATE`: the
++    /// handle or table made under the
+     /// message's id, and the answer; `None` for a message too short to carry its seqno. The id
+     /// must be the sender's and the message whole, else invalid; a pipeline state or library the
+-    /// sender does not hold is not found, and so is a function the state's kernel does not link
+-    /// (Metal's nil handle); a state, library or function the host refused, or an object the
++    /// sender does not hold, or a state of the other kind than a handle's message, is not found, and
++    /// so is a function the state's kernel, or its function of the stage, does not link (Metal's nil
++    /// handle); a state, library or function the host refused, or an object the
+     /// platform makes none of, is refused. Nothing is made but on success.
+     pub(crate) fn function_pointer_state(
+         &self,
+@@ -73,22 +92,29 @@ impl<P: Platform> GraphicsDecoder<P> {
+             status,
+             ..RgfxFunctionPointerState::default()
+         };
+-        let (obj_id, pipeline_obj_id) = match header.r#type {
+-            RGFX_CMD_FUNCTION_HANDLE_CREATE => match read::<RgfxFunctionHandleCreate>(message) {
+-                Some(m) => (m.obj_id, m.pipeline_obj_id),
+-                None => return Ok(Some(answer(RGFX_STATUS_INVALID_ARGUMENT))),
+-            },
+-            RGFX_CMD_FUNCTION_TABLE_CREATE => match read::<RgfxFunctionTableCreate>(message) {
+-                Some(m) => (m.obj_id, m.pipeline_obj_id),
+-                None => return Ok(Some(answer(RGFX_STATUS_INVALID_ARGUMENT))),
+-            },
+-            _ => return Ok(Some(answer(RGFX_STATUS_INVALID_ARGUMENT))),
++        // The ids, the byte a handle's function record is at, and a render stage's.
++        let named = match header.r#type {
++            RGFX_CMD_FUNCTION_HANDLE_CREATE => read::<RgfxFunctionHandleCreate>(message)
++                .map(|m| (m.obj_id, m.pipeline_obj_id, FUNCTION_AT, None)),
++            RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE => {
++                read::<RgfxRenderFunctionHandleCreate>(message).and_then(|m| {
++                    let stage = RenderFunction::of_stage(m.stage)?;
++                    Some((m.obj_id, m.pipeline_obj_id, RENDER_FUNCTION_AT, Some(stage)))
++                })
++            }
++            RGFX_CMD_FUNCTION_TABLE_CREATE => read::<RgfxFunctionTableCreate>(message)
++                .map(|m| (m.obj_id, m.pipeline_obj_id, 0, None)),
++            _ => None,
++        };
++        let Some((obj_id, pipeline_obj_id, function_at, stage)) = named else {
++            return Ok(Some(answer(RGFX_STATUS_INVALID_ARGUMENT)));
+         };
+         if !self.owned(obj_id) {
+             return Ok(Some(answer(RGFX_STATUS_INVALID_ARGUMENT)));
+         }
+         let pipeline = match self.named(pipeline_obj_id) {
+-            Some(ObjHandle::ComputePipeline(p)) => p,
++            Some(ObjHandle::ComputePipeline(p)) => State::<P>::Compute(p),
++            Some(ObjHandle::RenderPipeline(p)) => State::Render(p),
+             Some(ObjHandle::Refused(_)) => return Ok(Some(answer(RGFX_STATUS_REFUSED))),
+             _ => return Ok(Some(answer(RGFX_STATUS_NOT_FOUND))),
+         };
+@@ -96,7 +122,11 @@ impl<P: Platform> GraphicsDecoder<P> {
+             let Some(m) = read::<RgfxFunctionTableCreate>(message) else {
+                 return Ok(Some(answer(RGFX_STATUS_INVALID_ARGUMENT)));
+             };
+-            let Some(table) = pipeline.new_visible_function_table(m.function_count)? else {
++            let made = match &pipeline {
++                State::Compute(p) => p.new_visible_function_table(m.function_count)?,
++                State::Render(p) => p.new_visible_function_table(m.function_count)?,
++            };
++            let Some(table) = made else {
+                 return Ok(Some(answer(RGFX_STATUS_REFUSED)));
+             };
+             let made = RgfxFunctionPointerState {
+@@ -108,13 +138,18 @@ impl<P: Platform> GraphicsDecoder<P> {
+             self.store(obj_id, super::Entry::of(ObjHandle::FunctionTable(table)));
+             return Ok(Some(made));
+         }
+-        let refs = match self.linked_tail(message, FUNCTION_AT, 1) {
++        // A kernel's handle is of a compute state, and a stage's of a render state.
++        if matches!(&pipeline, State::Compute(_)) != stage.is_none() {
++            return Ok(Some(answer(RGFX_STATUS_NOT_FOUND)));
++        }
++        let refs = match self.linked_tail(message, function_at, 1) {
+             Ok(refs) => refs,
+             Err(DecodeError::BadReference) => return Ok(Some(answer(RGFX_STATUS_NOT_FOUND))),
+             Err(_) => return Ok(Some(answer(RGFX_STATUS_INVALID_ARGUMENT))),
+         };
+-        let listed = read::<RgfxFunctionHandleCreate>(message)
+-            .is_some_and(|m| m.function.list == RGFX_LINKED_FUNCTIONS);
++        let listed = (message.get(function_at as usize..))
++            .and_then(read::<RgfxLinkedFunction>)
++            .is_some_and(|f| f.list == RGFX_LINKED_FUNCTIONS);
+         if !listed {
+             return Ok(Some(answer(RGFX_STATUS_INVALID_ARGUMENT)));
+         }
+@@ -133,7 +168,12 @@ impl<P: Platform> GraphicsDecoder<P> {
+         let Some(function) = function else {
+             return Ok(Some(answer(RGFX_STATUS_REFUSED)));
+         };
+-        let Some(handle) = pipeline.function_handle(&function)? else {
++        let handle = match (&pipeline, stage) {
++            (State::Compute(p), _) => p.function_handle(&function)?,
++            (State::Render(p), Some(stage)) => p.function_handle(&function, stage)?,
++            (State::Render(..), None) => None,
++        };
++        let Some(handle) = handle else {
+             return Ok(Some(answer(RGFX_STATUS_NOT_FOUND)));
+         };
+         self.store(obj_id, super::Entry::of(ObjHandle::FunctionHandle(handle)));
+@@ -200,7 +240,9 @@ mod tests {
+     use reims_vgpu_vulkan::core::testkit::FakePlatform;
+     use zerocopy::IntoBytes;
+ 
+-    use super::super::tests::{append_linked, compute_create, edit_head, pipeline_decoder};
++    use super::super::tests::{
++        append_linked, compute_create, edit_head, pipeline_decoder, whole_render_create,
++    };
+     use super::super::{DecodeError, GraphicsDecoder, LibraryStart, ObjHandle, PipelineReply};
+     use super::*;
+ 
+@@ -236,6 +278,42 @@ mod tests {
+         bytes
+     }
+ 
++    /// A `RENDER_FUNCTION_HANDLE_CREATE` under `obj_id` of library `library`'s `name` among the
++    /// functions the function of `stage` of pipeline state `pipeline` links.
++    fn render_handle_create(
++        obj_id: u64,
++        pipeline: u64,
++        stage: u32,
++        library: u64,
++        name: &str,
++    ) -> Vec<u8> {
++        let head = size_of::<RgfxRenderFunctionHandleCreate>();
++        let len = (head + name.len()).next_multiple_of(8);
++        let mut bytes = RgfxRenderFunctionHandleCreate {
++            header: RgfxMsgHeader {
++                r#type: RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE,
++                size: len as u32,
++                seqno: 7,
++            },
++            obj_id,
++            pipeline_obj_id: pipeline,
++            stage,
++            reserved_24: 0,
++            function: RgfxLinkedFunction {
++                library_obj_id: library,
++                name_offset: head as u32,
++                name_len: name.len() as u32,
++                list: RGFX_LINKED_FUNCTIONS,
++                ..RgfxLinkedFunction::default()
++            },
++        }
++        .as_bytes()
++        .to_vec();
++        bytes.extend_from_slice(name.as_bytes());
++        bytes.resize(len, 0);
++        bytes
++    }
++
+     /// A `FUNCTION_TABLE_CREATE` under `obj_id` of `count` entries of pipeline state `pipeline`.
+     fn table_create(obj_id: u64, pipeline: u64, count: u64) -> Vec<u8> {
+         RgfxFunctionTableCreate {
+@@ -330,6 +408,52 @@ mod tests {
+         );
+     }
+ 
++    /// A render pipeline state's handle is of a function of one stage, and its table of no stage:
++    /// each the platform's through the render state. A stage that is not one bit of
++    /// `MTLRenderStages` is invalid, and a handle's message of a state of the other kind not found;
++    /// none makes anything.
++    #[test]
++    fn a_render_pipeline_s_handles_and_tables_are_the_platform_s() {
++        const RENDER: u64 = 8;
++        let (p, mut dec) = decoder();
++        let made = dec
++            .decode(&p.device(), &whole_render_create(RENDER, true))
++            .unwrap();
++        assert_eq!(made, Ok(()));
++        let state = |m: &[u8]| dec.function_pointer_state(m).unwrap().unwrap();
++        for (obj_id, stage) in [(0x40, 1), (0x41, 2), (0x42, 4), (0x43, 8), (0x44, 16)] {
++            let m = p.call_log().mark();
++            let answer = state(&render_handle_create(obj_id, RENDER, stage, 1, "fp_add1"));
++            assert_eq!((answer.header.seqno, answer.status), (7, RGFX_STATUS_OK));
++            let sels = p.call_log().sels_since(m);
++            assert_eq!(
++                sels.last().copied(),
++                Some("functionHandleWithFunction:stage:")
++            );
++            assert!(matches!(
++                dec.object(obj_id),
++                Some(ObjHandle::FunctionHandle(_))
++            ));
++        }
++        let m = p.call_log().mark();
++        let answer = state(&table_create(0x50, RENDER, 3));
++        assert_eq!(answer.status, RGFX_STATUS_OK);
++        assert_ne!(answer.gpu_resource_id, 0);
++        assert_eq!(
++            p.call_log().sels_since(m),
++            ["newVisibleFunctionTableWithDescriptor:stage:"]
++        );
++        for stage in [0, 3, 32] {
++            let answer = state(&render_handle_create(0x45, RENDER, stage, 1, "fp_add1"));
++            assert_eq!(answer.status, RGFX_STATUS_INVALID_ARGUMENT, "stage {stage}");
++        }
++        let kernel_s = state(&render_handle_create(0x45, PIPELINE, 1, 1, "fp_add1"));
++        assert_eq!(kernel_s.status, RGFX_STATUS_NOT_FOUND);
++        let stage_s = handle_create(0x45, RENDER, 1, "fp_add1", RGFX_LINKED_FUNCTIONS);
++        assert_eq!(state(&stage_s).status, RGFX_STATUS_NOT_FOUND);
++        assert!(dec.object(0x45).is_none());
++    }
++
+     /// A create of a pipeline state the sender does not hold is not found, of an id not the
+     /// sender's or a message too short invalid; none makes anything.
+     #[test]
+diff --git a/crates/reims-vgpu/src/graphics/decode/fuzz.rs b/crates/reims-vgpu/src/graphics/decode/fuzz.rs
+index fe4fe1aa6ad77ec84ae48ac6f9d8dfcc4c77f5aa..468288f3fd5c18a64d8c824b04d4c939903e6f2a 100644
+--- a/crates/reims-vgpu/src/graphics/decode/fuzz.rs
++++ b/crates/reims-vgpu/src/graphics/decode/fuzz.rs
+@@ -64,13 +64,13 @@ use reims_vgpu_graphics::wire::{
+     RGFX_CMD_MANAGED_BUFFER_CREATE, RGFX_CMD_MANAGED_TEXTURE_CREATE,
+     RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, RGFX_CMD_PAGES_BUFFER_ADDRESS, RGFX_CMD_PIPELINE_ANSWERS,
+     RGFX_CMD_PIPELINE_CREATE_PART, RGFX_CMD_QUEUE_CREATE, RGFX_CMD_RATE_MAP_CREATE,
+-    RGFX_CMD_RATE_MAP_QUERY, RGFX_CMD_RATE_MAP_RESET, RGFX_CMD_RENDER_PIPELINE_CREATE,
+-    RGFX_CMD_SAMPLER_CREATE, RGFX_CMD_SHARED_EVENT_CREATE, RGFX_CMD_SHARED_EVENT_IMPORT,
+-    RGFX_CMD_SHARED_EVENT_NAME, RGFX_CMD_SHARED_EVENT_SET_VALUE, RGFX_CMD_SHARED_EVENT_UNNAME,
+-    RGFX_CMD_SHARED_TEXTURE_IMPORT, RGFX_CMD_SHARED_TEXTURE_NAME, RGFX_CMD_SHARED_TEXTURE_UNNAME,
+-    RGFX_CMD_SURFACE_PAGES, RGFX_CMD_TEXTURE_CREATE, RGFX_CMD_TEXTURE_FROM_BUFFER,
+-    RGFX_CMD_TEXTURE_FROM_IOSURFACE, RGFX_CMD_TEXTURE_REPLACE_REGION, RGFX_CMD_TEXTURE_VIEW,
+-    RGFX_CMD_TILE_RENDER_PIPELINE_CREATE, RGFX_CMD_VIDEO_SESSION_CREATE,
++    RGFX_CMD_RATE_MAP_QUERY, RGFX_CMD_RATE_MAP_RESET, RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE,
++    RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_SAMPLER_CREATE, RGFX_CMD_SHARED_EVENT_CREATE,
++    RGFX_CMD_SHARED_EVENT_IMPORT, RGFX_CMD_SHARED_EVENT_NAME, RGFX_CMD_SHARED_EVENT_SET_VALUE,
++    RGFX_CMD_SHARED_EVENT_UNNAME, RGFX_CMD_SHARED_TEXTURE_IMPORT, RGFX_CMD_SHARED_TEXTURE_NAME,
++    RGFX_CMD_SHARED_TEXTURE_UNNAME, RGFX_CMD_SURFACE_PAGES, RGFX_CMD_TEXTURE_CREATE,
++    RGFX_CMD_TEXTURE_FROM_BUFFER, RGFX_CMD_TEXTURE_FROM_IOSURFACE, RGFX_CMD_TEXTURE_REPLACE_REGION,
++    RGFX_CMD_TEXTURE_VIEW, RGFX_CMD_TILE_RENDER_PIPELINE_CREATE, RGFX_CMD_VIDEO_SESSION_CREATE,
+     RGFX_CONTEXT_ALLOCATIONS_OFFSET, RGFX_CURSOR_SPAN, RGFX_EVT_CB_SCHEDULED,
+     RGFX_LIBRARY_FLAG_KEYED, RGFX_LINKED_FUNCTIONS, RGFX_MANAGED_TEXTURE_LINEAR,
+     RGFX_RATE_MAP_QUERY_COPY_PARAMETER_DATA, RGFX_RATE_MAP_QUERY_PHYSICAL_SIZE,
+@@ -88,11 +88,12 @@ use reims_vgpu_graphics::wire::{
+     RgfxLinearTextureFromBuffer, RgfxLinkedFunction, RgfxManagedBufferCreate,
+     RgfxManagedTextureCreate, RgfxMeshRenderPipelineCreate, RgfxMsgHeader, RgfxObjectCreate,
+     RgfxPageRun, RgfxPagesBufferAddress, RgfxQueueCreate, RgfxRateMapCreate, RgfxRateMapLayer,
+-    RgfxRateMapQuery, RgfxRenderPipelineCreate, RgfxSamplerCreate, RgfxSharedEventCreate,
+-    RgfxSharedEventImport, RgfxSharedEventName, RgfxSharedEventSetValue, RgfxStencilDescriptor,
+-    RgfxSurfaceFacts, RgfxSurfacePages, RgfxTextureCreate, RgfxTextureDescriptor,
+-    RgfxTextureFromBuffer, RgfxTextureFromIOSurface, RgfxTextureReplaceRegion, RgfxTextureView,
+-    RgfxTileRenderPipelineCreate, RgfxVideoCodecCaps, RgfxVideoSessionCreate,
++    RgfxRateMapQuery, RgfxRenderFunctionHandleCreate, RgfxRenderPipelineCreate, RgfxSamplerCreate,
++    RgfxSharedEventCreate, RgfxSharedEventImport, RgfxSharedEventName, RgfxSharedEventSetValue,
++    RgfxStencilDescriptor, RgfxSurfaceFacts, RgfxSurfacePages, RgfxTextureCreate,
++    RgfxTextureDescriptor, RgfxTextureFromBuffer, RgfxTextureFromIOSurface,
++    RgfxTextureReplaceRegion, RgfxTextureView, RgfxTileRenderPipelineCreate, RgfxVideoCodecCaps,
++    RgfxVideoSessionCreate,
+ };
+ use reims_vgpu_vulkan::core::memory::descriptor::{GuestPhysicalRange, MemoryMapDescriptor};
+ use reims_vgpu_vulkan::core::memory::map::MemoryMap;
+@@ -654,7 +655,7 @@ fn setup_over(
+         .as_bytes(),
+     );
+     for m in [
+-        function_table(TABLE, TABLE_ENTRIES),
++        function_table(TABLE, PIPELINE, TABLE_ENTRIES),
+         function_handle(HANDLE),
+     ] {
+         let answer = dec.function_pointer_state(&m).unwrap().unwrap();
+@@ -934,7 +935,7 @@ fn sized(mut m: Vec<u8>) -> Vec<u8> {
+ /// message names are rarely right at random. The fuzz seeds its messages with them well-formed
+ /// ([`seeded`]), over `setup`'s objects and video, so each is carried out, and later messages are
+ /// mutated from them.
+-const SEEDED: [u32; 37] = [
++const SEEDED: [u32; 38] = [
+     RGFX_CMD_TEXTURE_CREATE,
+     RGFX_CMD_BUFFER_AT_OFFSET,
+     RGFX_CMD_TEXTURE_FROM_BUFFER,
+@@ -959,6 +960,7 @@ const SEEDED: [u32; 37] = [
+     RGFX_CMD_TEXTURE_VIEW,
+     RGFX_CMD_ICB_WRITE,
+     RGFX_CMD_FUNCTION_HANDLE_CREATE,
++    RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE,
+     RGFX_CMD_FUNCTION_TABLE_CREATE,
+     RGFX_CMD_FUNCTION_TABLE_SET,
+     RGFX_CMD_ARGUMENT_LAYOUT,
+@@ -1403,7 +1405,15 @@ fn seeded(rng: &mut Rng, made: &Made) -> Vec<u8> {
+             m
+         }
+         RGFX_CMD_FUNCTION_HANDLE_CREATE => function_handle(obj_id),
+-        RGFX_CMD_FUNCTION_TABLE_CREATE => function_table(obj_id, 1 + rng.below(2 * TABLE_ENTRIES)),
++        RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE => render_function_handle(obj_id, 1 << rng.below(5)),
++        RGFX_CMD_FUNCTION_TABLE_CREATE => {
++            let pipeline = if rng.one_in(2) {
++                PIPELINE
++            } else {
++                RENDER_PIPELINE
++            };
++            function_table(obj_id, pipeline, 1 + rng.below(2 * TABLE_ENTRIES))
++        }
+         RGFX_CMD_FUNCTION_TABLE_SET => {
+             let first = rng.below(TABLE_ENTRIES);
+             let count = 1 + rng.below(TABLE_ENTRIES - first);
+@@ -1722,16 +1732,41 @@ fn function_handle(obj_id: u64) -> Vec<u8> {
+     sized(m)
+ }
+ 
+-/// A `FUNCTION_TABLE_CREATE` of object `obj_id`: a visible function table of the compute
+-/// pipeline's, of `entries` entries.
+-fn function_table(obj_id: u64, entries: u64) -> Vec<u8> {
++/// A `RENDER_FUNCTION_HANDLE_CREATE` of object `obj_id`: the render pipeline's handle of the
++/// library's `fmain` among those its function of `stage` links.
++fn render_function_handle(obj_id: u64, stage: u32) -> Vec<u8> {
++    let head = size_of::<RgfxRenderFunctionHandleCreate>();
++    let (spans, names) = tail(head, &[b"fmain"]);
++    let mut m = RgfxRenderFunctionHandleCreate {
++        header: header(RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE, 0),
++        obj_id,
++        pipeline_obj_id: RENDER_PIPELINE,
++        stage,
++        reserved_24: 0,
++        function: RgfxLinkedFunction {
++            library_obj_id: LIBRARY,
++            name_offset: spans[0].0,
++            name_len: spans[0].1,
++            list: RGFX_LINKED_FUNCTIONS,
++            ..RgfxLinkedFunction::default()
++        },
++    }
++    .as_bytes()
++    .to_vec();
++    m.extend_from_slice(&names);
++    sized(m)
++}
++
++/// A `FUNCTION_TABLE_CREATE` of object `obj_id`: a visible function table of pipeline state
++/// `pipeline`'s, of `entries` entries.
++fn function_table(obj_id: u64, pipeline: u64, entries: u64) -> Vec<u8> {
+     RgfxFunctionTableCreate {
+         header: header(
+             RGFX_CMD_FUNCTION_TABLE_CREATE,
+             size_of::<RgfxFunctionTableCreate>(),
+         ),
+         obj_id,
+-        pipeline_obj_id: PIPELINE,
++        pipeline_obj_id: pipeline,
+         function_count: entries,
+     }
+     .as_bytes()
+@@ -1806,7 +1841,7 @@ fn arm_types(source: &'static str, opens: &str, indent: usize) -> Vec<u32> {
+ /// The types ring 0 carries out through the decoder's own calls outside `decode`, as
+ /// `GraphicsControl::handle_stage3` routes them: the queries and creates it answers at once, and
+ /// the creates the ICB worker answers ([`carry_out`]).
+-const ANSWERED: [u32; 18] = [
++const ANSWERED: [u32; 19] = [
+     RGFX_CMD_LIBRARY_LOOKUP,
+     RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN,
+     RGFX_CMD_ARGUMENT_LAYOUT,
+@@ -1815,6 +1850,7 @@ const ANSWERED: [u32; 18] = [
+     RGFX_CMD_RATE_MAP_RESET,
+     RGFX_CMD_RATE_MAP_QUERY,
+     RGFX_CMD_FUNCTION_HANDLE_CREATE,
++    RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE,
+     RGFX_CMD_FUNCTION_TABLE_CREATE,
+     RGFX_CMD_DYNAMIC_LIBRARY_CREATE,
+     RGFX_CMD_SAMPLER_CREATE,
+@@ -1907,7 +1943,9 @@ fn carry_out(
+             of(sender.rate_map_state(device, m, reset)?.map(|a| a.status))
+         }
+         RGFX_CMD_RATE_MAP_QUERY => of(sender.rate_map_answer(m)?.map(|a| a.status)),
+-        RGFX_CMD_FUNCTION_HANDLE_CREATE | RGFX_CMD_FUNCTION_TABLE_CREATE => {
++        RGFX_CMD_FUNCTION_HANDLE_CREATE
++        | RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE
++        | RGFX_CMD_FUNCTION_TABLE_CREATE => {
+             let _ = super::function_table_pipeline(m);
+             of(sender.function_pointer_state(m)?.map(|a| a.status))
+         }
+@@ -2728,6 +2766,18 @@ fn seeded_render(rng: &mut Rng, tag: u16) -> Vec<u8> {
+         }
+         .as_bytes()
+         .to_vec(),
++        RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES => {
++            let (range_location, range_length) = slots(rng);
++            let head = RgfxOpSetVisibleFunctionTables {
++                stage: 1 << rng.below(5),
++                reserved_04: 0,
++                range_location,
++                range_length,
++            };
++            records(head.as_bytes(), range_length, || {
++                TABLE.to_le_bytes().to_vec()
++            })
++        }
+         _ => unreachable!("{tag:#06x} is no render op seeded"),
+     }
+ }
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 9a6f71e9e20cf3f60d34b41b9c94e24f519f2797..9f48a023739739b02c6b7332681200c6a7da6567 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -682,13 +682,14 @@ enum ObjHandle<P: Platform> {
+     /// ([`RGFX_CMD_RATE_MAP_CREATE`](reims_vgpu_graphics::wire::RGFX_CMD_RATE_MAP_CREATE)), which
+     /// render passes name ([`rate_map`]).
+     RateMap(P::RateMap),
+-    /// A compute pipeline state's handle of a function it links
+-    /// ([`RGFX_CMD_FUNCTION_HANDLE_CREATE`](reims_vgpu_graphics::wire::RGFX_CMD_FUNCTION_HANDLE_CREATE)),
++    /// A compute or render pipeline state's handle of a function it links
++    /// ([`RGFX_CMD_FUNCTION_HANDLE_CREATE`](reims_vgpu_graphics::wire::RGFX_CMD_FUNCTION_HANDLE_CREATE),
++    /// [`RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE`](reims_vgpu_graphics::wire::RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE)),
+     /// which its tables' entries name ([`function_table`]).
+     FunctionHandle(P::FunctionHandle),
+     /// A visible function table
+     /// ([`RGFX_CMD_FUNCTION_TABLE_CREATE`](reims_vgpu_graphics::wire::RGFX_CMD_FUNCTION_TABLE_CREATE)),
+-    /// which compute encoders bind ([`function_table`]).
++    /// which compute and render encoders bind ([`function_table`]).
+     FunctionTable(P::VisibleFunctionTable),
+     /// A dynamic library
+     /// ([`RGFX_CMD_DYNAMIC_LIBRARY_CREATE`](reims_vgpu_graphics::wire::RGFX_CMD_DYNAMIC_LIBRARY_CREATE)),
+diff --git a/crates/reims-vgpu/src/graphics/decode/render.rs b/crates/reims-vgpu/src/graphics/decode/render.rs
+index 8ebec6d1e1f501ee9f0d7092ae588092bd15903e..82b92eb3fe166476c9f6f397775a4af927003d0d 100644
+--- a/crates/reims-vgpu/src/graphics/decode/render.rs
++++ b/crates/reims-vgpu/src/graphics/decode/render.rs
+@@ -32,6 +32,7 @@ use reims_vgpu_graphics::ops::render::*;
+ use reims_vgpu_vulkan::core::platform::Platform;
+ use reims_vgpu_vulkan::core::platform::blit::ResourceRef;
+ use reims_vgpu_vulkan::core::platform::render::{RenderCmd, RenderEncoder};
++use reims_vgpu_vulkan::core::platform::resource::RenderFunction;
+ use reims_vgpu_vulkan::core::platform::types::{
+     MtlOrigin, MtlRegion, MtlScissorRect, MtlSize, MtlViewport, NsRange,
+     VertexAmplificationViewMapping,
+@@ -701,6 +702,16 @@ pub(super) fn names(tag: u16, payload: &[u8], found: &mut impl FnMut(u64) -> boo
+             |m: &RgfxOpSetMeshSamplerStatesLodClamps| m.range_length,
+             found,
+         ),
++        RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES => {
++            head::<RgfxOpSetVisibleFunctionTables>(payload)
++                .and_then(|m| {
++                    run::<RgfxOpSetVisibleFunctionTables, RgfxVisibleFunctionTableBinding>(
++                        payload,
++                        m.range_length,
++                    )
++                })
++                .map(|r| each(found, r.map(|e| e.table_obj_id)))
++        }
+         RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT => {
+             head::<RgfxOpDrawMeshThreadgroupsIndirect>(payload)
+                 .map(|m| each(found, [m.indirect_buffer_obj_id]))
+@@ -2297,6 +2308,54 @@ pub(crate) fn decode_op<P: Platform>(
+             .go_on();
+         }
+ 
++        // ---- Visible function tables, of any stage ----
++        RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES => {
++            let m: RgfxOpSetVisibleFunctionTables = body(tag, payload)?;
++            let es: Tail<'_, RgfxVisibleFunctionTableBinding> = tail(
++                tag,
++                payload,
++                size_of::<RgfxOpSetVisibleFunctionTables>(),
++                m.range_length as usize,
++            )?;
++            // The guest's bundle sends one stage's bit; an op of another value faults its exec, as
++            // one whose body is too short.
++            let Some(function) = RenderFunction::of_stage(m.stage) else {
++                return Err(op_fault(format_args!(
++                    "render op {tag:#06x}: function tables of render stages {:#x}, not of one",
++                    m.stage
++                )));
++            };
++            let stage = match function {
++                RenderFunction::Vertex => Stage::Vertex,
++                RenderFunction::Fragment => Stage::Fragment,
++                RenderFunction::Tile => Stage::Tile,
++                RenderFunction::Object => Stage::Object,
++                RenderFunction::Mesh => Stage::Mesh,
++            };
++            let mut function_tables: Listed<Option<&P::VisibleFunctionTable>> =
++                Listed::new(es.len());
++            for (i, e) in (0u64..).zip(es.iter()) {
++                let index = m.range_location.wrapping_add(i);
++                function_tables.push(refused::bind!(
++                    pass.refused,
++                    Slot::new(stage, Bound::Buffer, index),
++                    objs.get_function_table(e.table_obj_id)
++                ));
++            }
++            enc.encode(
++                on,
++                RenderCmd::SetVisibleFunctionTables {
++                    function,
++                    function_tables: function_tables.as_slice(),
++                    range: NsRange {
++                        location: m.range_location,
++                        length: m.range_length,
++                    },
++                },
++            )?
++            .go_on();
++        }
++
+         // ---- Array-tailed: viewports, scissor rects, amplification ----
+         RGFX_OP_RENDER_SET_SCISSOR_RECTS => {
+             let m: RgfxOpSetScissorRects = body(tag, payload)?;
+@@ -2460,6 +2519,7 @@ mod tests {
+     };
+     use reims_vgpu_vulkan::core::platform::command::{CommandBuffer, CommandQueue};
+     use reims_vgpu_vulkan::core::platform::device::GpuDevice;
++    use reims_vgpu_vulkan::core::platform::resource::{ComputePipeline, Library};
+     use reims_vgpu_vulkan::core::platform::{Handle, Platform};
+     use reims_vgpu_vulkan::core::testkit::impls::icb::made_desc;
+     use reims_vgpu_vulkan::core::testkit::{Arg, FakePlatform};
+@@ -2497,6 +2557,8 @@ mod tests {
+     const SAMP_B: u64 = 21;
+     const DEPTH_STENCIL: u64 = 30;
+     const FENCE: u64 = 40;
++    /// A visible function table.
++    const TABLE: u64 = 48;
+     const HEAP: u64 = 45;
+     const ICB: u64 = 50;
+ 
+@@ -2606,6 +2668,12 @@ mod tests {
+             .unwrap()
+             .unwrap();
+         dec.insert(ICB, ObjHandle::Icb(icb)).unwrap().unwrap();
++        let library = device.new_shader_library().unwrap().unwrap();
++        let kernel = library.new_function(ON, "k").unwrap().unwrap();
++        let state = device.new_compute_pipeline_state_for_function(Some(&kernel));
++        let made = state.unwrap().unwrap().new_visible_function_table(2);
++        let table = ObjHandle::FunctionTable(made.unwrap().unwrap());
++        dec.insert(TABLE, table).unwrap().unwrap();
+ 
+         (p, dec)
+     }
+@@ -3285,6 +3353,31 @@ mod tests {
+                 ),
+                 "setTileTextures:withRange:",
+             ),
++            (
++                RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES,
++                function_tables(1),
++                "setVertexVisibleFunctionTables:withBufferRange:",
++            ),
++            (
++                RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES,
++                function_tables(2),
++                "setFragmentVisibleFunctionTables:withBufferRange:",
++            ),
++            (
++                RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES,
++                function_tables(4),
++                "setTileVisibleFunctionTables:withBufferRange:",
++            ),
++            (
++                RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES,
++                function_tables(8),
++                "setObjectVisibleFunctionTables:withBufferRange:",
++            ),
++            (
++                RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES,
++                function_tables(16),
++                "setMeshVisibleFunctionTables:withBufferRange:",
++            ),
+             (
+                 RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES,
+                 tailed(
+@@ -3645,7 +3738,42 @@ mod tests {
+         let got = p.call_log().sels_since(mark);
+         assert_eq!(got, expected);
+         // The whole remaining set was exercised.
+-        assert_eq!(expected.len(), 86);
++        assert_eq!(expected.len(), 91);
++    }
++
++    /// A `SET_VISIBLE_FUNCTION_TABLES` of the bits `stage`, binding [`TABLE`] at index 3 and nil at
++    /// 4.
++    fn function_tables(stage: u32) -> Vec<u8> {
++        tailed(
++            RgfxOpSetVisibleFunctionTables {
++                stage,
++                reserved_04: 0,
++                range_location: 3,
++                range_length: 2,
++            }
++            .as_bytes(),
++            &[TABLE, 0]
++                .map(|table_obj_id| RgfxVisibleFunctionTableBinding { table_obj_id })
++                .each_ref()
++                .map(IntoBytes::as_bytes),
++        )
++    }
++
++    /// A function tables' op of no one stage, and one shorter than its tables, faults and reaches
++    /// no platform.
++    #[test]
++    fn a_function_tables_op_of_no_single_stage_binds_nothing() {
++        let (p, dec) = setup();
++        let (_cb, enc) = encoder(&p);
++        let tag = RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES;
++        let mark = p.call_log().mark();
++        for stage in [0, 3, 32] {
++            let done = decode_op(tag, &function_tables(stage), &dec, &enc, &results(2), ON);
++            assert!(done.is_err(), "stage {stage}");
++        }
++        let short = &function_tables(1)[..32];
++        assert!(decode_op(tag, short, &dec, &enc, &results(2), ON).is_err());
++        assert_eq!(p.call_log().sels_since(mark), [""; 0]);
+     }
+ 
+     /// An array-tailed op resolves each element and passes the slices through: the
+@@ -3984,7 +4112,7 @@ mod tests {
+             assert_eq!(decodes, read.is_some(), "render op {tag:#06x}");
+             decoded += usize::from(decodes);
+         }
+-        assert!(decoded >= 94, "the render ops decode: {decoded}");
++        assert!(decoded >= 95, "the render ops decode: {decoded}");
+     }
+ 
+     /// [`names`] reads each id a render op names, in its order, nil and a nil resource kind left
+diff --git a/crates/reims-vgpu/src/graphics/device_info.rs b/crates/reims-vgpu/src/graphics/device_info.rs
+index fdd5ce4479a3923e94108017af1b048491caa154..d42f28f12238eb16e87f09ecf6b684ea68b84f1f 100644
+--- a/crates/reims-vgpu/src/graphics/device_info.rs
++++ b/crates/reims-vgpu/src/graphics/device_info.rs
+@@ -275,10 +275,12 @@ const APPLE_PIECES: [(i64, &[Piece]); 11] = {
+ /// rate maps (`RATE_MAP_CREATE`, `RATE_MAP_RESET` and `RATE_MAP_QUERY`, and a pass's map after its
+ /// other records, `RGFX_PASS_FLAG_RATE_MAP`), whose layer counts are the platform's, and which the
+ /// device offers only where the platform makes a layer ([`makes_rate_maps`]). Function
+-/// pointers (`FUNCTION_HANDLE_CREATE`, `FUNCTION_TABLE_CREATE` and `FUNCTION_TABLE_SET`, and a
+-/// compute pass's table bindings) are carried in compute pipelines alone, so their piece stays out
+-/// of this list until a render pipeline's are carried too, and so are dynamic libraries
+-/// (`DYNAMIC_LIBRARY_CREATE`, and the run of libraries that ends a compute create).
++/// pointers (`FUNCTION_HANDLE_CREATE`, `RENDER_FUNCTION_HANDLE_CREATE`, `FUNCTION_TABLE_CREATE` and
++/// `FUNCTION_TABLE_SET`, and a compute or render pass's table bindings) are carried for kernels and
++/// for a render pipeline's functions, but the platform makes no tile function that would call
++/// through them, so their piece stays out of this list. Dynamic libraries
++/// (`DYNAMIC_LIBRARY_CREATE`, and the run of libraries that ends a compute create) are carried in
++/// compute pipelines alone, and their piece stays out until a render pipeline's are carried too.
+ /// A piece joins this list when its wire messages, its decoding and its bundle members land (a
+ /// shader's piece, when the platform makes it), and
+ /// the Apple families it holds back rise with it once every piece up to Apple7's is here
+@@ -344,7 +346,6 @@ fn cap_apple_families(identity: &mut IdentityCaps, wired: &[Piece]) {
+ /// | `supportsFamily:` of Mac1, Mac2, Common1 to Common3 and Metal3 | the platform's | nothing [`APPLE_PIECES`] lists: it lists the Apple families' pieces alone, and the pieces of Apple1 and Apple2 these rows were held to (argument encoders, automatic heaps, sample positions and IO command queues) the lane carries |
+ /// | `supportsFamily:` of Metal4 | no | the `MTL4` API: its command queues and buffers, argument tables, compiler and allocators |
+ /// | `supportsRaytracing`, `supportsRaytracingFromRender`, `supportsPrimitiveMotionBlur` | no | acceleration structures, their builds, and intersection function tables |
+-/// | `supportsFunctionPointersFromRender` | no, as the AMD Radeon Pro 5300M answers | a render pipeline's visible function tables and function handles: the lane carries a compute pipeline's alone |
+ /// | `supportsRenderDynamicLibraries` | no, as the AMD Radeon Pro 5300M answers | a render pipeline's preloaded and linked dynamic libraries: the lane carries a compute pipeline's alone |
+ /// | `supportsPlacementSparse` | no | placement sparse buffers and textures |
+ /// | `supportsCounterSampling:` | no, at every point | counter sample buffers |
+@@ -429,7 +430,6 @@ fn lane(mut identity: IdentityCaps, compile_threads: u64, guest_ram: Option<u64>
+         &mut f.supports_raytracing,
+         &mut f.supports_raytracing_from_render,
+         &mut f.supports_primitive_motion_blur,
+-        &mut f.supports_function_pointers_from_render,
+         &mut f.supports_render_dynamic_libraries,
+         &mut f.supports_placement_sparse,
+     ] {
+@@ -1134,14 +1134,13 @@ mod tests {
+         assert_eq!(info.identity_flags[..4], [1, 0, 0, 0]);
+         // supports_bc_texture_compression is the platform's yes; dynamic libraries (11) the
+         // platform's yes, but a render pipeline's (12) the lane's no; raytracing (13) the lane's
+-        // no; function pointers (14) the platform's yes, but from a render pipeline (15) the
+-        // lane's no.
++        // no; function pointers (14), and from a render pipeline (15), the platform's yes.
+         assert_eq!(info.identity_flags[7], 1);
+         assert_eq!(info.identity_flags[11], 1);
+         assert_eq!(info.identity_flags[12], 0);
+         assert_eq!(info.identity_flags[13], 0);
+         assert_eq!(info.identity_flags[14], 1);
+-        assert_eq!(info.identity_flags[15], 0);
++        assert_eq!(info.identity_flags[15], 1);
+         assert_eq!(info.identity_flags[18], 0);
+         assert_eq!(info.counter_sampling, [0; 5]);
+         // recommended_max_working_set_size first, the rate maps' layers at 14 (the platform's 2),
+diff --git a/docs/accuracy-ledger.md b/docs/accuracy-ledger.md
+index 633c8560339a020a2223c0fd940a1b41af3f0347..188e5640306eb94bb65527b3e8a7706b2c8cb2ee 100644
+--- a/docs/accuracy-ledger.md
++++ b/docs/accuracy-ledger.md
+@@ -303,8 +303,9 @@ create. A kernel that takes its table at a buffer index is made, and its handles
+ rt's (`rt_platform/function_table.rs`); a table's `allocatedSize` is its words' bytes, 4 for
+ each of its two header words and each entry, in pages of 4 KiB (4096 up to 1022 entries), where
+ the AMD Radeon Pro 5300M and the Intel UHD Graphics 630 count about 8 bytes an entry
+-(`docs/graphics-kext/dgpu-oracle.md` Q29). Render pipelines take no tables: the device
+-answers `supportsFunctionPointersFromRender` NO, as the two Macs do.
++(`docs/graphics-kext/dgpu-oracle.md` Q29). A render pipeline's vertex and fragment functions
++take their tables at a buffer index too, as an Apple GPU's do: the device answers
++`supportsFunctionPointersFromRender` YES, where those two Macs answer NO.
+ 
+ A pipeline create whose driver's create fails after its reply is answered made, where Metal's
+ synchronous creator answers the failure as the create's error. rt's creators answer before the
+diff --git a/docs/graphics-kext/design.md b/docs/graphics-kext/design.md
+index c79c8724f127454bfc32ab7c9b7443d145ce351c..a16046612672ebcc6eb520c649d16c0a5ad80a0b 100644
+--- a/docs/graphics-kext/design.md
++++ b/docs/graphics-kext/design.md
+@@ -3005,10 +3005,19 @@ only where no negotiation can carry it.
+   at a buffer index (`RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLE`, 0x201e) or
+   a range of them (`RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLES`, 0x201f), and
+   an argument buffer holds a table by its `gpuResourceID`, which the kernel
+-  reads with or without `useResource:`. Render stages carry no function
+-  pointers. Every host offers it, and the kext takes it; a bundle on a host
+-  that did not offer it makes no handle or table, and answers NO to
+-  `supportsFunctionPointers`.
++  reads with or without `useResource:`. A render pipeline state's come with
++  the device info's `supports_function_pointers_from_render`, which is their
++  gate, as no feature bit is free: `RENDER_FUNCTION_HANDLE_CREATE` (0x242,
++  `RgfxRenderFunctionHandleCreate`) names one stage too, one bit of raw
++  `MTLRenderStages`, its tables are `FUNCTION_TABLE_CREATE`'s, which names no
++  stage, and a render pass binds a range of them for a stage
++  (`RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES`, 0x105f). rt binds those of
++  the vertex and fragment functions and makes no tile stage's handle. A bundle
++  on a host that answers no sends none of these: it makes no handle or table of
++  a render pipeline state, logged, and answers NO to
++  `supportsFunctionPointersFromRender`. Every host offers the bit, and the kext
++  takes it; a bundle on a host that did not offer it makes no handle or table,
++  and answers NO to `supportsFunctionPointers`.
+ - Bit 40, `FEATURES_HI`'s bit 8, is `DYNAMIC_LIBRARIES`: a compute
+   pipeline's dynamic libraries. Ring 0 carries `DYNAMIC_LIBRARY_CREATE`
+   (0x239, `RgfxDynamicLibraryCreate`: the dynamic library's `ObjId` and that
+@@ -6239,7 +6248,7 @@ that waits for its answer would close it, at the cost the known creates remove.
+ | a texture's bytes changed | `TEXTURE_DID_MODIFY_DATA` (not answered; carried out as a range message) | `Texture::did_modify_data` |
+ | heap sizes | `HEAP_TEXTURE_SIZE_AND_ALIGN` (answered `SIZE_AND_ALIGN` on the control completion ring; makes nothing) | `heap_texture_size_and_align` |
+ | rasterization rate maps | `RATE_MAP_CREATE`, `RATE_MAP_RESET` (answered `RATE_MAP_STATE`), `RATE_MAP_QUERY` (answered `RATE_MAP_ANSWER`; makes nothing), `*_DESTROY` | `new_rate_map`, `RateMap::reset`, `RateMap::physical_size`, `screen_to_physical` and `physical_to_screen`, `RateMap::copy_parameter_data` |
+-| function pointers | `FUNCTION_HANDLE_CREATE`, `FUNCTION_TABLE_CREATE` (answered `FUNCTION_POINTER_STATE`), `FUNCTION_TABLE_SET` (not answered; makes nothing), `*_DESTROY` | `ComputePipeline::function_handle`, `ComputePipeline::new_visible_function_table`, `VisibleFunctionTable::set_functions` |
++| function pointers | `FUNCTION_HANDLE_CREATE`, `RENDER_FUNCTION_HANDLE_CREATE`, `FUNCTION_TABLE_CREATE` (answered `FUNCTION_POINTER_STATE`), `FUNCTION_TABLE_SET` (not answered; makes nothing), `*_DESTROY` | `ComputePipeline::function_handle`, `ComputePipeline::new_visible_function_table`, `RenderPipeline`'s of both, `VisibleFunctionTable::set_functions` |
+ | dynamic libraries | `DYNAMIC_LIBRARY_CREATE` (answered `COMPLETE`), `*_DESTROY`; a `COMPUTE_PIPELINE_CREATE`'s run of `RgfxPipelineLibrary` | `new_dynamic_library`; the compute descriptor's `libraries` (`preloaded`, and `loaded` by install name) |
+ | state | `SAMPLER_CREATE`, `DEPTH_STENCIL_CREATE`, `*_DESTROY` | `new_sampler_state`, `new_depth_stencil_state` |
+ | shaders | `LIBRARY_LOOKUP` (the content key of the `.metallib`'s AIR slice: a hit binds the library the device made for any process, and no bytes cross), `LIBRARY_CREATE` and `LIBRARY_FROM_REGION` (the slice's bytes forwarded unchanged on a miss, answered once made), `RENDER_PIPELINE_CREATE`, `MESH_RENDER_PIPELINE_CREATE`, `COMPUTE_PIPELINE_CREATE`, `*_DESTROY` | the device's library cache, `new_library_with_data`, `new_render_pipeline_state_full`, `new_mesh_render_pipeline_state_full` and `new_compute_pipeline_state_full` (the whole descriptor the guest set: vertex or stage-input descriptor, every colour attachment, a render pipeline's tessellation state and vertex and fragment call stack depths, each stage's linked functions, made with their constant values, none among them too, as each stage's function is, and those made with options or a specialized name by `Library::new_function_with_options`; the Vulkan platform refuses a specialized name, which its runtime's function descriptor lacks) |
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 48f3166c237ccad244fbda7be8631f80cabcf285..86a008c31107c0368296239805dd32024ef20c0a 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -4486,6 +4486,7 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
+ 	RgfxStageArguments _air;
+ 	// Whether the host makes mesh pipelines, so the object and mesh stages' commands are sent.
+ 	BOOL _meshes;
++	BOOL _boundTables; // a visible function table was bound to one of its stages
+ 	// The index the encoder's indexed strips restart at since setPrimitiveRestartEnabled:YES
+ 	// index:, where `_restartSet` (else their index type's all-ones index, as before any call).
+ 	BOOL _restartSet;
+@@ -6037,8 +6038,28 @@ RGFX_LOG_UNRECOGNIZED
+ 	_meshes = meshes;
+ }
+ 
+-// Ray tracing and function tables: the device makes no acceleration structure, intersection
+-// or visible function table, so only nil reaches these.
++// A range of a stage's visible function tables (RgfxVisibleFunctionTable), which the command buffer
++// keeps while it runs; nil unbinds an index. The host's tables are read as the pass runs, so their
++// entries are those set before the command buffer's commit. The op goes only to a host that made a
++// table: nil alone, before any table was bound here, unbinds nothing.
++- (void)rgfxSetVisibleFunctionTables:
++            (const id<MTLVisibleFunctionTable> __nullable[__nonnull])functionTables
++                     withBufferRange:(NSRange)range
++                               stage:(MTLRenderStages)stage
++{
++	std::vector<RgfxVisibleFunctionTableBinding> t(range.length);
++	for (NSUInteger i = 0; i < range.length; i++) {
++		t[i].table_obj_id = rgfxNamed(_enc, functionTables[i]);
++		_boundTables = _boundTables || t[i].table_obj_id != 0;
++	}
++	if (t.empty() || !_boundTables)
++		return;
++	_enc->renderSetVisibleFunctionTables(static_cast<uint32_t>(stage), range.location, t.data(),
++	                                     static_cast<uint32_t>(range.length));
++}
++
++// Ray tracing: the device makes no acceleration structure or intersection function table, so only
++// nil reaches these.
+ - (void)setVertexAccelerationStructure:(nullable id<MTLAccelerationStructure>)accelerationStructure
+                        atBufferIndex:(NSUInteger)bufferIndex
+ {
+@@ -6062,14 +6083,17 @@ RGFX_LOG_UNRECOGNIZED
+ - (void)setVertexVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)functionTable
+                       atBufferIndex:(NSUInteger)bufferIndex
+ {
+-	if (functionTable != nil)
+-		RGFX_UNSUPPORTED("function pointers");
++	__unsafe_unretained id<MTLVisibleFunctionTable> one[1] = {functionTable};
++	[self rgfxSetVisibleFunctionTables:one
++	                     withBufferRange:NSMakeRange(bufferIndex, 1)
++	                               stage:MTLRenderStageVertex];
+ }
+ - (void)setVertexVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable[__nonnull])functionTables
+                      withBufferRange:(NSRange)range
+ {
+-	if (range.length != 0)
+-		RGFX_UNSUPPORTED("function pointers");
++	[self rgfxSetVisibleFunctionTables:functionTables
++	                     withBufferRange:range
++	                               stage:MTLRenderStageVertex];
+ }
+ - (void)setFragmentAccelerationStructure:(nullable id<MTLAccelerationStructure>)accelerationStructure
+                        atBufferIndex:(NSUInteger)bufferIndex
+@@ -6094,14 +6118,17 @@ RGFX_LOG_UNRECOGNIZED
+ - (void)setFragmentVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)functionTable
+                       atBufferIndex:(NSUInteger)bufferIndex
+ {
+-	if (functionTable != nil)
+-		RGFX_UNSUPPORTED("function pointers");
++	__unsafe_unretained id<MTLVisibleFunctionTable> one[1] = {functionTable};
++	[self rgfxSetVisibleFunctionTables:one
++	                     withBufferRange:NSMakeRange(bufferIndex, 1)
++	                               stage:MTLRenderStageFragment];
+ }
+ - (void)setFragmentVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable[__nonnull])functionTables
+                      withBufferRange:(NSRange)range
+ {
+-	if (range.length != 0)
+-		RGFX_UNSUPPORTED("function pointers");
++	[self rgfxSetVisibleFunctionTables:functionTables
++	                     withBufferRange:range
++	                               stage:MTLRenderStageFragment];
+ }
+ - (void)setTileAccelerationStructure:(nullable id<MTLAccelerationStructure>)accelerationStructure
+                        atBufferIndex:(NSUInteger)bufferIndex
+@@ -6126,14 +6153,17 @@ RGFX_LOG_UNRECOGNIZED
+ - (void)setTileVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)functionTable
+                       atBufferIndex:(NSUInteger)bufferIndex
+ {
+-	if (functionTable != nil)
+-		RGFX_UNSUPPORTED("function pointers");
++	__unsafe_unretained id<MTLVisibleFunctionTable> one[1] = {functionTable};
++	[self rgfxSetVisibleFunctionTables:one
++	                     withBufferRange:NSMakeRange(bufferIndex, 1)
++	                               stage:MTLRenderStageTile];
+ }
+ - (void)setTileVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable[__nonnull])functionTables
+                      withBufferRange:(NSRange)range
+ {
+-	if (range.length != 0)
+-		RGFX_UNSUPPORTED("function pointers");
++	[self rgfxSetVisibleFunctionTables:functionTables
++	                     withBufferRange:range
++	                               stage:MTLRenderStageTile];
+ }
+ 
+ // --- MTLRenderCommandEncoderSPI -----------------------------------------------------------
+@@ -6141,7 +6171,7 @@ RGFX_LOG_UNRECOGNIZED
+ // answer (measured with respondsToSelector:, macOS 26.7.1, tools/oracle/oracle_spi_members.m).
+ 
+ // The object and mesh stages' acceleration structures and function tables, as the vertex,
+-// fragment and tile stages' (above): none bound is nothing to carry out.
++// fragment and tile stages' (above).
+ - (void)setObjectAccelerationStructure:(nullable id<MTLAccelerationStructure>)accelerationStructure
+                          atBufferIndex:(NSUInteger)bufferIndex
+ {
+@@ -6165,14 +6195,17 @@ RGFX_LOG_UNRECOGNIZED
+ - (void)setObjectVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)functionTable
+                         atBufferIndex:(NSUInteger)bufferIndex
+ {
+-	if (functionTable != nil)
+-		RGFX_UNSUPPORTED("function pointers");
++	__unsafe_unretained id<MTLVisibleFunctionTable> one[1] = {functionTable};
++	[self rgfxSetVisibleFunctionTables:one
++	                     withBufferRange:NSMakeRange(bufferIndex, 1)
++	                               stage:MTLRenderStageObject];
+ }
+ - (void)setObjectVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable[__nonnull])functionTables
+                        withBufferRange:(NSRange)range
+ {
+-	if (range.length != 0)
+-		RGFX_UNSUPPORTED("function pointers");
++	[self rgfxSetVisibleFunctionTables:functionTables
++	                     withBufferRange:range
++	                               stage:MTLRenderStageObject];
+ }
+ - (void)setMeshAccelerationStructure:(nullable id<MTLAccelerationStructure>)accelerationStructure
+                        atBufferIndex:(NSUInteger)bufferIndex
+@@ -6197,14 +6230,17 @@ RGFX_LOG_UNRECOGNIZED
+ - (void)setMeshVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)functionTable
+                       atBufferIndex:(NSUInteger)bufferIndex
+ {
+-	if (functionTable != nil)
+-		RGFX_UNSUPPORTED("function pointers");
++	__unsafe_unretained id<MTLVisibleFunctionTable> one[1] = {functionTable};
++	[self rgfxSetVisibleFunctionTables:one
++	                     withBufferRange:NSMakeRange(bufferIndex, 1)
++	                               stage:MTLRenderStageMesh];
+ }
+ - (void)setMeshVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable[__nonnull])functionTables
+                      withBufferRange:(NSRange)range
+ {
+-	if (range.length != 0)
+-		RGFX_UNSUPPORTED("function pointers");
++	[self rgfxSetVisibleFunctionTables:functionTables
++	                     withBufferRange:range
++	                               stage:MTLRenderStageMesh];
+ }
+ 
+ // The depth clip mode, as setDepthClipMode: sets it: Metal's IOAccel encoder sends itself that
+diff --git a/guest/bundle/src/RgfxEncoder.cpp b/guest/bundle/src/RgfxEncoder.cpp
+index 329ba0f6844329e7e32bdeb8e1a2bcae7d2e957b..7c6b8a13343b22f3a1255f8b23cd2b0433368132 100644
+--- a/guest/bundle/src/RgfxEncoder.cpp
++++ b/guest/bundle/src/RgfxEncoder.cpp
+@@ -1232,6 +1232,18 @@ void RgfxEncoder::renderSetMeshBufferOffset(uint64_t offset, uint64_t index)
+ 	appendOp(RGFX_OP_RENDER_SET_MESH_BUFFER_OFFSET, &b, sizeof(b));
+ }
+ 
++void RgfxEncoder::renderSetVisibleFunctionTables(uint32_t stage, uint64_t range_location,
++                                                 const RgfxVisibleFunctionTableBinding *tables,
++                                                 uint32_t count)
++{
++	RgfxOpSetVisibleFunctionTables h = {};
++	h.stage = stage;
++	h.range_location = range_location;
++	h.range_length = count;
++	appendArrayOp(RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES, &h, sizeof(h), tables, count,
++	              sizeof(RgfxVisibleFunctionTableBinding));
++}
++
+ void RgfxEncoder::renderSetMeshTextures(uint64_t range_location, const RgfxTextureBinding *textures,
+                                         uint32_t count)
+ {
+diff --git a/guest/bundle/src/RgfxEncoder.hpp b/guest/bundle/src/RgfxEncoder.hpp
+index 1547e610af14ac05efd22a7892262015f7152046..7846f017150bd66de8bf032d61eb39380e17652a 100644
+--- a/guest/bundle/src/RgfxEncoder.hpp
++++ b/guest/bundle/src/RgfxEncoder.hpp
+@@ -379,6 +379,10 @@ public:
+ 	void renderSetMeshSamplerStatesLodClamps(uint64_t range_location,
+ 	                                         const RgfxSamplerLodBinding *samplers, uint32_t count);
+ 	void renderSetObjectThreadgroupMemoryLength(uint64_t length, uint64_t index);
++	/// A range of visible function tables of `stage`, one bit of raw MTLRenderStages.
++	void renderSetVisibleFunctionTables(uint32_t stage, uint64_t range_location,
++	                                    const RgfxVisibleFunctionTableBinding *tables,
++	                                    uint32_t count);
+ 	/// The mesh draws: each size is width, height and depth.
+ 	void renderDrawMeshThreadgroups(const uint64_t threadgroups_per_grid[3],
+ 	                                const uint64_t threads_per_object_threadgroup[3],
+diff --git a/guest/bundle/src/RgfxFunctionTable.h b/guest/bundle/src/RgfxFunctionTable.h
+index bb8f82ae59adefcda9bde9247d23c985ce8b751b..be839c69666ba9623c7c9d50aaac7244d89f6603 100644
+--- a/guest/bundle/src/RgfxFunctionTable.h
++++ b/guest/bundle/src/RgfxFunctionTable.h
+@@ -1,5 +1,5 @@
+ /*
+- * RgfxFunctionTable: the reims-graphics bundle's function pointers, a compute pipeline's
++ * RgfxFunctionTable: the reims-graphics bundle's function pointers, a compute or render pipeline's
+  * MTLFunctionHandle and MTLVisibleFunctionTable (the wrapper convention is RgfxResource.h).
+  *
+  * A handle is made by `+handleOfFunction:pipeline:device:serializer:`, which carries the function
+@@ -14,6 +14,11 @@
+  * process posts after the set, so a dispatch encoded before a set and committed after it calls
+  * the entry set, as on Metal (measured: AMD Radeon Pro 5300M, macOS 26.7.1, oracle_fnptr).
+  *
++ * A render pipeline's handles are each of one stage's function (`+handleOfFunction:stage:pipeline:
++ * device:serializer:`, RENDER_FUNCTION_HANDLE_CREATE), and its tables are made as a compute
++ * pipeline's: Metal makes one of any single stage, which takes the handles of the stage it is bound
++ * to (measured: Apple M6, macOS 27.2.1).
++ *
+  * What a handle and a table answer, measured on the AMD Radeon Pro 5300M (macOS 26.7.1,
+  * guest/bundle/tools/oracle/oracle_fnptr), and where ours differ:
+  *  - A handle answers its function's name and type (MTLFunctionTypeVisible for a visible
+@@ -25,7 +30,8 @@
+  *  - Its gpuResourceID is the host's (the 5300M numbers its tables from 1, the lowest free).
+  *
+  * Every create is nil where the host makes no function pointers
+- * (RgfxSerializer::carriesFunctionPointers).
++ * (RgfxSerializer::carriesFunctionPointers, and carriesRenderFunctionPointers for a render
++ * pipeline's handles; the pipeline asks it before it makes a table).
+  *
+  * Our own ObjC++: conforms to the Metal protocols but subclasses only NSObject (via
+  * RgfxResource), so it instantiates and is unit-tested on the Mac.
+@@ -51,11 +57,19 @@ NS_ASSUME_NONNULL_BEGIN
+                                    device:(nullable id<MTLDevice>)device
+                                serializer:(nullable RgfxSerializer *)serializer;
+ 
++/// As `+handleOfFunction:pipeline:device:serializer:`, among the functions render pipeline
++/// `pipeline`'s function of `stage`, one stage, links.
+++ (nullable instancetype)handleOfFunction:(id<MTLFunction>)function
++                                    stage:(MTLRenderStages)stage
++                                 pipeline:(uint64_t)pipeline
++                                   device:(nullable id<MTLDevice>)device
++                               serializer:(nullable RgfxSerializer *)serializer;
++
+ @end
+ 
+ @interface RgfxVisibleFunctionTable : RgfxResource <MTLVisibleFunctionTable>
+ 
+-/// A table of `count` entries, each nil, of compute pipeline `pipeline` (its objId), through
++/// A table of `count` entries, each nil, of compute or render pipeline `pipeline` (its objId), through
+ /// `serializer`. Nil where `serializer` is null, the host makes no function pointers, or the
+ /// host made none.
+ + (nullable instancetype)tableOfPipeline:(uint64_t)pipeline
+diff --git a/guest/bundle/src/RgfxFunctionTable.mm b/guest/bundle/src/RgfxFunctionTable.mm
+index ce0460a94e39a1e0941ce72c58abe5d7714ec350..acb08e7e2fdca507eb8355a382bed53b277a5943 100644
+--- a/guest/bundle/src/RgfxFunctionTable.mm
++++ b/guest/bundle/src/RgfxFunctionTable.mm
+@@ -40,17 +40,36 @@ void noteNoAnswer(const char *what, uint32_t status)
+                         pipeline:(uint64_t)pipeline
+                           device:(id<MTLDevice>)device
+                       serializer:(RgfxSerializer *)serializer
++{
++	return [self handleOfFunction:function
++	                        stage:0
++	                     pipeline:pipeline
++	                       device:device
++	                   serializer:serializer];
++}
++
++// Of a compute pipeline's kernel where `stage` is 0.
+++ (instancetype)handleOfFunction:(id<MTLFunction>)function
++                           stage:(MTLRenderStages)stage
++                        pipeline:(uint64_t)pipeline
++                          device:(id<MTLDevice>)device
++                      serializer:(RgfxSerializer *)serializer
+ {
+ 	if (serializer == nullptr || ![(id)function isKindOfClass:[RgfxFunction class]])
+ 		return nil;
+ 	RgfxFunction *rf = (RgfxFunction *)function;
+ 	RgfxFunctionPointerState state = {};
+-	RgfxCreated created = serializer->createFunctionHandle(
+-	    pipeline, RgfxLinkedFunctionRefOf(rf, RGFX_LINKED_FUNCTIONS, nullptr), &state);
++	const RgfxLinkedFunctionRef linked = RgfxLinkedFunctionRefOf(rf, RGFX_LINKED_FUNCTIONS, nullptr);
++	RgfxCreated created =
++	    stage == 0 ? serializer->createFunctionHandle(pipeline, linked, &state)
++	               : serializer->createRenderFunctionHandle(
++	                     pipeline, static_cast<uint32_t>(stage), linked, &state);
+ 	// Not found is Metal's nil, a function the pipeline does not link, and no fault.
+ 	if (created.status != RGFX_STATUS_OK) {
+ 		if (created.status != RGFX_STATUS_NOT_FOUND)
+-			noteNoAnswer("functionHandleWithFunction:", created.status);
++			noteNoAnswer(stage == 0 ? "functionHandleWithFunction:"
++			                        : "functionHandleWithFunction:stage:",
++			             created.status);
+ 		return nil;
+ 	}
+ 	RgfxFunctionHandle *handle = [[RgfxFunctionHandle alloc] initWithObjId:created.obj_id
+diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+index 3881fb9b83dd087c4ffac258d12e26654e5850db..52788e5f364ebdd1623c450c78312efdd6f70a2d 100644
+--- a/guest/bundle/src/RgfxMetalDevice.mm
++++ b/guest/bundle/src/RgfxMetalDevice.mm
+@@ -1477,6 +1477,9 @@ RGFX_LOG_UNRECOGNIZED
+ 	_serializer->setSharesPipelines(_controlRing->shares());
+ 	_serializer->setCarriesFunctionPointers((_caps.features() & RGFX_FEATURE_FUNCTION_POINTERS) !=
+ 	                                        0);
++	_serializer->setCarriesRenderFunctionPointers(
++	    (_caps.features() & RGFX_FEATURE_FUNCTION_POINTERS) != 0 &&
++	    _caps.identityFlag(kRgfxIdentitySupportsFunctionPointersFromRender));
+ 	_serializer->setCarriesDynamicLibraries((_caps.features() & RGFX_FEATURE_DYNAMIC_LIBRARIES) !=
+ 	                                        0);
+ 	_serializer->setManagedAtCopy((_caps.features() & RGFX_FEATURE_MANAGED_AT_COPY) != 0);
+@@ -2215,11 +2218,13 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+ 	       _caps.identityFlag(kRgfxIdentitySupportsFunctionPointers);
+ }
+ 
+-// NO: the bundle carries no render stage's handles or tables (a render pipeline's are
+-// RGFX_UNSUPPORTED), as the AMD Radeon Pro 5300M answers (measured: macOS 26.7.1, oracle_fnptr).
++// The host's answer, where it makes a render pipeline's handles and tables: YES as an Apple GPU
++// answers (measured: Apple M6, macOS 27.2.1), and NO of a host that makes a compute pipeline's
++// alone, as the AMD Radeon Pro 5300M answers (measured: macOS 26.7.1, oracle_fnptr).
+ - (BOOL)supportsFunctionPointersFromRender
+ {
+-	return NO;
++	return (_caps.features() & RGFX_FEATURE_FUNCTION_POINTERS) != 0 &&
++	       _caps.identityFlag(kRgfxIdentitySupportsFunctionPointersFromRender);
+ }
+ 
+ // The device's private compile of a visible function (`v40@0:8@16@24^@32`,
+diff --git a/guest/bundle/src/RgfxRenderPipelineState.mm b/guest/bundle/src/RgfxRenderPipelineState.mm
+index 618275a4266374f24342ddd1d87c737ae6898e14..576e091643a98e766b81bf9c304fd04c3525dda5 100644
+--- a/guest/bundle/src/RgfxRenderPipelineState.mm
++++ b/guest/bundle/src/RgfxRenderPipelineState.mm
+@@ -9,10 +9,13 @@
+ 
+ #import <objc/message.h>
+ 
++#include <mutex>
++
+ #include <cstring>
+ #include <vector>
+ 
+ #import "RgfxFunction.h"
++#import "RgfxFunctionTable.h"
+ #import "RgfxMetalError.h"
+ #import "RgfxSeparateDepthStencil.h"
+ #import "RgfxTexture.h" // rgfxAppleGPU
+@@ -254,6 +257,16 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ 	return s;
+ }
+ 
++// The number of `stage`'s bit where it is one stage of MTLRenderStages (vertex, fragment, tile,
++// object or mesh); -1 where it is none or several.
++int oneStage(MTLRenderStages stage)
++{
++	for (int i = 0; i < 5; i++)
++		if (stage == static_cast<MTLRenderStages>(1u << i))
++			return i;
++	return -1;
++}
++
+ } // namespace
+ 
+ // The device's makers of function tables of no stage (MTLDeviceSPI), which Metal's base render
+@@ -298,6 +311,10 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ 	BOOL _deferred;
+ 	RgfxPipelineAnswer _answer;
+ 	NSInteger _textureWriteRoundingMode; // the descriptor's (MTLRenderPipelineDescriptorSPI)
++	// functionHandleWithFunction:stage:'s answers, by stage (its bit's number) and function
++	// (NSNull for nil), under _handlesLock.
++	std::mutex _handlesLock;
++	NSMapTable *_handles[5];
+ }
+ 
+ // The host drops the pipeline as the app lets it go, after any command buffer that names it (each
+@@ -1271,48 +1288,43 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ 	return nil;
+ }
+ 
+-// A stage's function handle: function pointers, as functionHandleWithFunction:stage:.
++// A stage's function handle: functionHandleWithFunction:stage:'s, the same object (measured: Apple
++// M6, macOS 27.2.1).
+ 
+ - (id)vertexFunctionHandleWithFunction:(id<MTLFunction>)function
+ {
+-	(void)function;
+-	RGFX_UNSUPPORTED("function pointers");
+-	return nil;
++	return [self functionHandleWithFunction:function stage:MTLRenderStageVertex];
+ }
+ 
+ - (id)fragmentFunctionHandleWithFunction:(id<MTLFunction>)function
+ {
+-	(void)function;
+-	RGFX_UNSUPPORTED("function pointers");
+-	return nil;
++	return [self functionHandleWithFunction:function stage:MTLRenderStageFragment];
+ }
+ 
+ - (id)tileFunctionHandleWithFunction:(id<MTLFunction>)function
+ {
+-	(void)function;
+-	RGFX_UNSUPPORTED("function pointers");
+-	return nil;
++	return [self functionHandleWithFunction:function stage:MTLRenderStageTile];
+ }
+ 
+ - (id)meshFunctionHandleWithFunction:(id<MTLFunction>)function
+ {
+-	(void)function;
+-	RGFX_UNSUPPORTED("function pointers");
+-	return nil;
++	return [self functionHandleWithFunction:function stage:MTLRenderStageMesh];
+ }
+ 
+ - (id)objectFunctionHandleWithFunction:(id<MTLFunction>)function
+ {
+-	(void)function;
+-	RGFX_UNSUPPORTED("function pointers");
+-	return nil;
++	return [self functionHandleWithFunction:function stage:MTLRenderStageObject];
+ }
+ 
+ // A stage's function tables, which the base asks its device for, as these do
+-// (RgfxDeviceFunctionTables).
++// (RgfxDeviceFunctionTables), but for the visible ones the host makes: the M6's pipeline of a vertex
++// and a fragment function answers one from its vertex, fragment and tile stages, and nil from its
++// mesh and object stages (measured: macOS 27.2.1).
+ - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableFromVertexStageWithDescriptor:
+     (MTLVisibleFunctionTableDescriptor *)descriptor
+ {
++	if (_serializer != nullptr && _serializer->carriesRenderFunctionPointers())
++		return [self newVisibleFunctionTableWithDescriptor:descriptor stage:MTLRenderStageVertex];
+ 	id<RgfxDeviceFunctionTables> device = (id<RgfxDeviceFunctionTables>)self.device;
+ 	return [device newVisibleFunctionTableWithDescriptor:descriptor];
+ }
+@@ -1327,6 +1339,8 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableFromFragmentStageWithDescriptor:
+     (MTLVisibleFunctionTableDescriptor *)descriptor
+ {
++	if (_serializer != nullptr && _serializer->carriesRenderFunctionPointers())
++		return [self newVisibleFunctionTableWithDescriptor:descriptor stage:MTLRenderStageFragment];
+ 	id<RgfxDeviceFunctionTables> device = (id<RgfxDeviceFunctionTables>)self.device;
+ 	return [device newVisibleFunctionTableWithDescriptor:descriptor];
+ }
+@@ -1341,6 +1355,8 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableFromTileStageWithDescriptor:
+     (MTLVisibleFunctionTableDescriptor *)descriptor
+ {
++	if (_serializer != nullptr && _serializer->carriesRenderFunctionPointers())
++		return [self newVisibleFunctionTableWithDescriptor:descriptor stage:MTLRenderStageTile];
+ 	id<RgfxDeviceFunctionTables> device = (id<RgfxDeviceFunctionTables>)self.device;
+ 	return [device newVisibleFunctionTableWithDescriptor:descriptor];
+ }
+@@ -1355,6 +1371,8 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableFromMeshStageWithDescriptor:
+     (MTLVisibleFunctionTableDescriptor *)descriptor
+ {
++	if (_mesh && _serializer != nullptr && _serializer->carriesRenderFunctionPointers())
++		return [self newVisibleFunctionTableWithDescriptor:descriptor stage:MTLRenderStageMesh];
+ 	id<RgfxDeviceFunctionTables> device = (id<RgfxDeviceFunctionTables>)self.device;
+ 	return [device newVisibleFunctionTableWithDescriptor:descriptor];
+ }
+@@ -1369,6 +1387,8 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableFromObjectStageWithDescriptor:
+     (MTLVisibleFunctionTableDescriptor *)descriptor
+ {
++	if (_mesh && _serializer != nullptr && _serializer->carriesRenderFunctionPointers())
++		return [self newVisibleFunctionTableWithDescriptor:descriptor stage:MTLRenderStageObject];
+ 	id<RgfxDeviceFunctionTables> device = (id<RgfxDeviceFunctionTables>)self.device;
+ 	return [device newVisibleFunctionTableWithDescriptor:descriptor];
+ }
+@@ -1558,15 +1578,63 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ 	return 0;
+ }
+ 
+-// --- unsupported: function pointers, binary functions, function tables, Metal 4 ----------
++// --- function pointers ---------------------------------------------------------------
++// Where the host makes them (RgfxSerializer::carriesRenderFunctionPointers): the handle of a function
++// the pipeline's function of a stage links and a table of the pipeline's, the host's
++// (RgfxFunctionTable.h). Else nil, logged, as before the host made any. Of no stage or of several,
++// nil: Metal answers a handle of vertex | fragment and a table of it nil (measured: Apple M6, macOS
++// 27.2.1).
+ 
+ - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
+                                               stage:(MTLRenderStages)stage
+ {
+-	RGFX_UNSUPPORTED("function pointers");
+-	return nil;
++	if (_serializer == nullptr || !_serializer->carriesRenderFunctionPointers()) {
++		RGFX_UNSUPPORTED("function pointers (the host makes none of a render pipeline)");
++		return nil;
++	}
++	const int at = oneStage(stage);
++	if (function == nil || at < 0)
++		return nil;
++	std::lock_guard<std::mutex> hold(_handlesLock);
++	NSMapTable *handles = _handles[at];
++	if (handles == nil) {
++		handles = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsStrongMemory |
++		                                             NSPointerFunctionsObjectPointerPersonality
++		                                valueOptions:NSPointerFunctionsStrongMemory];
++		_handles[at] = handles;
++	}
++	// One handle object for a function of a stage each time it is asked, as the M6 answers.
++	id known = [handles objectForKey:function];
++	if (known != nil)
++		return known == [NSNull null] ? nil : known;
++	RgfxFunctionHandle *handle = [RgfxFunctionHandle handleOfFunction:function
++	                                                            stage:stage
++	                                                         pipeline:_objId
++	                                                           device:self.device
++	                                                       serializer:_serializer];
++	[handles setObject:handle != nil ? (id)handle : [NSNull null] forKey:function];
++	return handle;
++}
++
++- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:
++                                   (MTLVisibleFunctionTableDescriptor *)descriptor
++                                                               stage:(MTLRenderStages)stage
++{
++	if (_serializer == nullptr || !_serializer->carriesRenderFunctionPointers()) {
++		RGFX_UNSUPPORTED("function pointers (the host makes none of a render pipeline)");
++		return nil;
++	}
++	if (oneStage(stage) < 0)
++		return nil;
++	id<MTLDevice> device = self.device;
++	return RgfxCounted(device, [RgfxVisibleFunctionTable tableOfPipeline:_objId
++	                                                               count:descriptor.functionCount
++	                                                              device:device
++	                                                          serializer:_serializer]);
+ }
+ 
++// --- unsupported: function handles by name, binary functions, Metal 4 --------------------
++
+ - (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name stage:(MTLRenderStages)stage
+ {
+ 	RGFX_UNSUPPORTED("function pointers");
+@@ -1604,14 +1672,6 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ 	return nil;
+ }
+ 
+-- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:
+-                                   (MTLVisibleFunctionTableDescriptor *)descriptor
+-                                                               stage:(MTLRenderStages)stage
+-{
+-	RGFX_UNSUPPORTED("function pointers");
+-	return nil;
+-}
+-
+ - (id<MTLIntersectionFunctionTable>)
+     newIntersectionFunctionTableWithDescriptor:(MTLIntersectionFunctionTableDescriptor *)descriptor
+                                          stage:(MTLRenderStages)stage
+diff --git a/guest/bundle/src/RgfxSerializer.cpp b/guest/bundle/src/RgfxSerializer.cpp
+index e9245c028c9857e7adeec4b996f424db3ffb32c2..99133e6f01176f7aab9e0ac93cb2f4d030e069a1 100644
+--- a/guest/bundle/src/RgfxSerializer.cpp
++++ b/guest/bundle/src/RgfxSerializer.cpp
+@@ -1971,8 +1971,9 @@ RgfxCreated RgfxSerializer::createComputePipeline(const RgfxComputePipelineParam
+ 	return out;
+ }
+ 
+-// Asks `ask` the `size` bytes at `message`, a FUNCTION_HANDLE_CREATE or FUNCTION_TABLE_CREATE
+-// whose header is stamped, into `out` and `*state`: the answer's status, or kRgfxNoAnswer.
++// Asks `ask` the `size` bytes at `message`, a FUNCTION_HANDLE_CREATE, RENDER_FUNCTION_HANDLE_CREATE
++// or FUNCTION_TABLE_CREATE whose header is stamped, into `out` and `*state`: the answer's status, or
++// kRgfxNoAnswer.
+ static void askFunctionPointer(RgfxSerializer::AskFn ask, void *askContext, const uint8_t *message,
+                                uint32_t size, RgfxCreated &out, RgfxFunctionPointerState *state)
+ {
+@@ -1989,17 +1990,14 @@ static void askFunctionPointer(RgfxSerializer::AskFn ask, void *askContext, cons
+ 	}
+ }
+ 
+-RgfxCreated RgfxSerializer::createFunctionHandle(RgfxObjId pipeline,
+-                                                 const RgfxLinkedFunctionRef &function,
+-                                                 RgfxFunctionPointerState *state)
++// Asks `ask` the handle create `msg`, whose type and ids are set and whose `function` is, with the
++// tail it names after it: posted where it is no longer than `most`.
++template <typename Create>
++static void askFunctionHandle(RgfxSerializer::AskFn ask, void *askContext, Create msg,
++                              const RgfxLinkedFunctionRef &function, uint64_t most,
++                              RgfxCreated &out, RgfxFunctionPointerState *state)
+ {
+-	RgfxCreated out = {};
+-	*state = {};
+-	out.status = kRgfxNoAnswer;
+-	if (!m_functionPointers || m_ask == nullptr)
+-		return out;
+-	out.obj_id = m_ids.allocObjId();
+-	const uint32_t head = sizeof(RgfxFunctionHandleCreate);
++	const uint32_t head = sizeof(Create);
+ 	std::vector<uint8_t> tail;
+ 	auto append = [&](const void *data, size_t n) -> uint32_t {
+ 		uint32_t off = static_cast<uint32_t>(head + tail.size());
+@@ -2009,20 +2007,52 @@ RgfxCreated RgfxSerializer::createFunctionHandle(RgfxObjId pipeline,
+ 		}
+ 		return off;
+ 	};
+-	RgfxFunctionHandleCreate msg = {};
+-	msg.obj_id = out.obj_id;
+-	msg.pipeline_obj_id = pipeline;
+ 	msg.function = linkedFunctionRecord(append, function);
+ 	const uint64_t total = roundUp8(head + tail.size());
+-	if (total > m_control.dataSize() / 2)
+-		return out;
+-	msg.header.type = RGFX_CMD_FUNCTION_HANDLE_CREATE;
++	if (total > most)
++		return;
+ 	msg.header.size = static_cast<uint32_t>(total);
+ 	std::vector<uint8_t> buf(static_cast<size_t>(total), 0);
+ 	std::memcpy(buf.data(), &msg, sizeof(msg));
+ 	if (!tail.empty())
+ 		std::memcpy(buf.data() + head, tail.data(), tail.size());
+-	askFunctionPointer(m_ask, m_askContext, buf.data(), static_cast<uint32_t>(total), out, state);
++	askFunctionPointer(ask, askContext, buf.data(), static_cast<uint32_t>(total), out, state);
++}
++
++RgfxCreated RgfxSerializer::createFunctionHandle(RgfxObjId pipeline,
++                                                 const RgfxLinkedFunctionRef &function,
++                                                 RgfxFunctionPointerState *state)
++{
++	RgfxCreated out = {};
++	*state = {};
++	out.status = kRgfxNoAnswer;
++	if (!m_functionPointers || m_ask == nullptr)
++		return out;
++	out.obj_id = m_ids.allocObjId();
++	RgfxFunctionHandleCreate msg = {};
++	msg.header.type = RGFX_CMD_FUNCTION_HANDLE_CREATE;
++	msg.obj_id = out.obj_id;
++	msg.pipeline_obj_id = pipeline;
++	askFunctionHandle(m_ask, m_askContext, msg, function, m_control.dataSize() / 2, out, state);
++	return out;
++}
++
++RgfxCreated RgfxSerializer::createRenderFunctionHandle(RgfxObjId pipeline, uint32_t stage,
++                                                       const RgfxLinkedFunctionRef &function,
++                                                       RgfxFunctionPointerState *state)
++{
++	RgfxCreated out = {};
++	*state = {};
++	out.status = kRgfxNoAnswer;
++	if (!m_renderFunctionPointers || m_ask == nullptr)
++		return out;
++	out.obj_id = m_ids.allocObjId();
++	RgfxRenderFunctionHandleCreate msg = {};
++	msg.header.type = RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE;
++	msg.obj_id = out.obj_id;
++	msg.pipeline_obj_id = pipeline;
++	msg.stage = stage;
++	askFunctionHandle(m_ask, m_askContext, msg, function, m_control.dataSize() / 2, out, state);
+ 	return out;
+ }
+ 
+diff --git a/guest/bundle/src/RgfxSerializer.hpp b/guest/bundle/src/RgfxSerializer.hpp
+index 29481a92fba4564b199965bc6d519fc3f47afbfe..99729f50d9966ae2ff2c5540adf94fd7cd34f496 100644
+--- a/guest/bundle/src/RgfxSerializer.hpp
++++ b/guest/bundle/src/RgfxSerializer.hpp
+@@ -487,6 +487,13 @@ public:
+ 	/// RGFX_FEATURE_FUNCTION_POINTERS. Set once, before the first pipeline; off by default.
+ 	void setCarriesFunctionPointers(bool carries) { m_functionPointers = carries; }
+ 	bool carriesFunctionPointers() const { return m_functionPointers; }
++	/// Whether the host makes a render pipeline's function handles and visible function tables too
++	/// (createRenderFunctionHandle, and createFunctionTable of a render pipeline) and binds a table
++	/// to its functions (RgfxEncoder::renderSetVisibleFunctionTables): it makes function pointers,
++	/// and its device info answers supportsFunctionPointersFromRender. Set once, before the first
++	/// pipeline; off by default.
++	void setCarriesRenderFunctionPointers(bool carries) { m_renderFunctionPointers = carries; }
++	bool carriesRenderFunctionPointers() const { return m_renderFunctionPointers; }
+ 	/// Whether the host makes dynamic libraries (createDynamicLibrary) and links them into a
+ 	/// compute pipeline (RgfxComputePipelineParams::libraries): it took
+ 	/// RGFX_FEATURE_DYNAMIC_LIBRARIES. Set once, before the first library; off by default.
+@@ -816,7 +823,14 @@ public:
+ 	RgfxCreated createFunctionHandle(RgfxObjId pipeline, const RgfxLinkedFunctionRef &function,
+ 	                                 RgfxFunctionPointerState *state);
+ 
+-	/// A visible function table of `count` entries of compute pipeline `pipeline`
++	/// As createFunctionHandle, one of the functions render pipeline `pipeline`'s function of
++	/// `stage`, one bit of raw MTLRenderStages, links (RENDER_FUNCTION_HANDLE_CREATE). No message
++	/// goes where the host makes no render pipeline's (carriesRenderFunctionPointers).
++	RgfxCreated createRenderFunctionHandle(RgfxObjId pipeline, uint32_t stage,
++	                                       const RgfxLinkedFunctionRef &function,
++	                                       RgfxFunctionPointerState *state);
++
++	/// A visible function table of `count` entries of compute or render pipeline `pipeline`
+ 	/// (FUNCTION_TABLE_CREATE), asked as createFunctionHandle: the state holds the table's
+ 	/// gpuResourceID, allocatedSize and resourceOptions.
+ 	RgfxCreated createFunctionTable(RgfxObjId pipeline, uint64_t count,
+@@ -1097,6 +1111,7 @@ private:
+ 	bool m_bufferEscaped = false;
+ 	bool m_rateMaps = false;
+ 	bool m_functionPointers = false;
++	bool m_renderFunctionPointers = false;
+ 	bool m_dynamicLibraries = false;
+ 	bool m_managedAtCopy = false;
+ 	bool m_pagesLater = false;
+diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+index 6c1e72e1d78c310bf2fcbfaa6fc4c12f9c1facfe..d437f478348357adb16204a1a8c15a47b023f003 100644
+--- a/guest/bundle/tests/protocol_members.txt
++++ b/guest/bundle/tests/protocol_members.txt
+@@ -868,7 +868,7 @@ supportsFragmentBufferWrites implemented
+ supportsFragmentOnlyEncoders base %base-spi
+ supportsFunctionPointers implemented
+ supportsFunctionPointersFromMesh base %base-spi
+-supportsFunctionPointersFromRender metal NO, as the AMD 5300M answers (measured: macOS 26.7.1, tools/oracle/oracle_fnptr.m): the bundle carries no render stage's handles or tables
++supportsFunctionPointersFromRender implemented
+ supportsGFXIndirectCommandBuffers implemented
+ supportsGPUStatistics base %spi-no-counters
+ supportsGlobalVariableBindingInDylibs base %spi-no-dylibs
+@@ -1134,8 +1134,8 @@ setFragmentSamplerStates:lodMinClamps:lodMaxClamps:withRange: implemented
+ setFragmentSamplerStates:withRange: implemented
+ setFragmentTexture:atIndex: implemented
+ setFragmentTextures:withRange: implemented
+-setFragmentVisibleFunctionTable:atBufferIndex: partial function pointers
+-setFragmentVisibleFunctionTables:withBufferRange: partial function pointers
++setFragmentVisibleFunctionTable:atBufferIndex: implemented
++setFragmentVisibleFunctionTables:withBufferRange: implemented
+ setFrontFacingWinding: implemented
+ setLabel: implemented
+ setMeshBuffer:offset:atIndex: partial mesh shading (the host makes no mesh pipeline)
+@@ -1182,8 +1182,8 @@ setTileSamplerStates:lodMinClamps:lodMaxClamps:withRange: implemented
+ setTileSamplerStates:withRange: implemented
+ setTileTexture:atIndex: implemented
+ setTileTextures:withRange: implemented
+-setTileVisibleFunctionTable:atBufferIndex: partial function pointers
+-setTileVisibleFunctionTables:withBufferRange: partial function pointers
++setTileVisibleFunctionTable:atBufferIndex: implemented
++setTileVisibleFunctionTables:withBufferRange: implemented
+ setTriangleFillMode: implemented
+ setVertexAccelerationStructure:atBufferIndex: partial ray tracing
+ setVertexAmplificationCount:viewMappings: implemented
+@@ -1203,8 +1203,8 @@ setVertexSamplerStates:lodMinClamps:lodMaxClamps:withRange: implemented
+ setVertexSamplerStates:withRange: implemented
+ setVertexTexture:atIndex: implemented
+ setVertexTextures:withRange: implemented
+-setVertexVisibleFunctionTable:atBufferIndex: partial function pointers
+-setVertexVisibleFunctionTables:withBufferRange: partial function pointers
++setVertexVisibleFunctionTable:atBufferIndex: implemented
++setVertexVisibleFunctionTables:withBufferRange: implemented
+ setViewport: implemented
+ setViewports:count: implemented
+ setVisibilityResultMode:offset: implemented
+@@ -1225,7 +1225,7 @@ waitForFence:beforeStages: implemented
+ [RgfxRenderPipelineState]
+ allocatedSize unsupported a pipeline's allocated size (not in the host's reflection)
+ functionHandleWithBinaryFunction:stage: unsupported function pointers
+-functionHandleWithFunction:stage: unsupported function pointers
++functionHandleWithFunction:stage: partial function pointers, where the host makes none of a render pipeline
+ functionHandleWithName:stage: unsupported function pointers
+ gpuResourceID implemented
+ imageblockMemoryLengthForDimensions: unsupported imageblock memory queries (not in the host's reflection)
+@@ -1239,7 +1239,7 @@ newIntersectionFunctionTableWithDescriptor:stage: unsupported ray tracing
+ newRenderPipelineDescriptorForSpecialization unsupported Metal 4 pipeline specialization
+ newRenderPipelineStateWithAdditionalBinaryFunctions:error: unsupported binary functions
+ newRenderPipelineStateWithBinaryFunctions:error: unsupported binary functions
+-newVisibleFunctionTableWithDescriptor:stage: unsupported function pointers
++newVisibleFunctionTableWithDescriptor:stage: partial function pointers, where the host makes none of a render pipeline
+ objectThreadExecutionWidth implemented
+ reflection metal %pipeline-reflection
+ requiredThreadsPerMeshThreadgroup implemented
+@@ -1791,13 +1791,13 @@ setLineWidth: implemented
+ setMeshAccelerationStructure:atBufferIndex: partial ray tracing
+ setMeshIntersectionFunctionTable:atBufferIndex: partial ray tracing
+ setMeshIntersectionFunctionTables:withBufferRange: partial ray tracing
+-setMeshVisibleFunctionTable:atBufferIndex: partial function pointers
+-setMeshVisibleFunctionTables:withBufferRange: partial function pointers
++setMeshVisibleFunctionTable:atBufferIndex: implemented
++setMeshVisibleFunctionTables:withBufferRange: implemented
+ setObjectAccelerationStructure:atBufferIndex: partial ray tracing
+ setObjectIntersectionFunctionTable:atBufferIndex: partial ray tracing
+ setObjectIntersectionFunctionTables:withBufferRange: partial ray tracing
+-setObjectVisibleFunctionTable:atBufferIndex: partial function pointers
+-setObjectVisibleFunctionTables:withBufferRange: partial function pointers
++setObjectVisibleFunctionTable:atBufferIndex: implemented
++setObjectVisibleFunctionTables:withBufferRange: implemented
+ setPointSize: absent %spi-neither
+ setPrimitiveRestartEnabled: partial disabling primitive restart
+ setPrimitiveRestartEnabled:index: implemented
+@@ -1832,7 +1832,7 @@ emulationPrimitiveTopology metal 0, as both x86 Macs' fresh pipeline answers (%s
+ emulationVertexShaderIntermediateBufferSlot metal 0, as both x86 Macs' fresh pipeline answers (%spi-answers) and Metal's base pipeline answers until its emulation is set up (unmeasured, %pipe-base): no pipeline of the device emulates mesh shaders
+ explicitVisibilityGroupID metal 0, as both x86 Macs' fresh pipeline answers (%spi-answers); the device makes no visibility groups
+ fragmentDebugInstrumentationData metal nil, as Metal's base pipeline answers for one made without debug instrumentation (unmeasured, %pipe-base; %spi-answers): the device instruments no shader
+-fragmentFunctionHandleWithFunction: unsupported function pointers
++fragmentFunctionHandleWithFunction: implemented
+ fragmentGlobalConstantsBase metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
+ fragmentGlobalConstantsSize metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
+ functionReflectionWithFunctionDescriptor:stage: metal raises an unrecognized selector, as Metal's base pipeline does: it sends itself doesNotRecognizeSelector: (unmeasured, %pipe-base)
+@@ -1841,7 +1841,7 @@ getVertexShaderTelemetryID metal the low 32 bits of uniqueIdentifier, as Metal's
+ gpuAddress metal 0 for every pipeline, one that supports indirect command buffers too, as Metal's answer (measured: M3 Max, macOS 27)
+ gpuHandle metal resourceIndex, as Metal's base pipeline answers (unmeasured, %pipe-base; %spi-answers)
+ meshDebugInstrumentationData metal nil, as Metal's base pipeline answers for one made without debug instrumentation (unmeasured, %pipe-base; %spi-answers): the device instruments no shader
+-meshFunctionHandleWithFunction: unsupported function pointers
++meshFunctionHandleWithFunction: implemented
+ meshGlobalConstantsBase metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
+ meshGlobalConstantsSize metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
+ newFragmentIntersectionFunctionTableWithDescriptor: implemented
+@@ -1859,7 +1859,7 @@ newVisibleFunctionTableFromObjectStageWithDescriptor: implemented
+ newVisibleFunctionTableFromTileStageWithDescriptor: implemented
+ newVisibleFunctionTableFromVertexStageWithDescriptor: implemented
+ objectDebugInstrumentationData metal nil, as Metal's base pipeline answers for one made without debug instrumentation (unmeasured, %pipe-base; %spi-answers): the device instruments no shader
+-objectFunctionHandleWithFunction: unsupported function pointers
++objectFunctionHandleWithFunction: implemented
+ objectGlobalConstantsBase metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
+ objectGlobalConstantsSize metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
+ pipelineBinaries metal an empty dictionary, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
+@@ -1879,13 +1879,13 @@ setUsesMeshShaderEmulation: metal does nothing: Metal's base pipeline stores a f
+ shaderValidationState metal MTLShaderValidationDisabled, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers) and shaderValidation answers (%no-validation)
+ textureWriteRoundingMode implemented
+ tileDebugInstrumentationData metal nil, as Metal's base pipeline answers for one made without debug instrumentation (unmeasured, %pipe-base; %spi-answers): the device instruments no shader
+-tileFunctionHandleWithFunction: unsupported function pointers
++tileFunctionHandleWithFunction: implemented
+ tileGlobalConstantsBase metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
+ tileGlobalConstantsSize metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
+ uniqueIdentifier implemented
+ usesMeshShaderEmulation metal NO, as both x86 Macs' fresh pipeline answers (%spi-answers): the device carries mesh draws to the host, so no pipeline of it emulates mesh shaders
+ vertexDebugInstrumentationData metal nil, as Metal's base pipeline answers for one made without debug instrumentation (unmeasured, %pipe-base; %spi-answers): the device instruments no shader
+-vertexFunctionHandleWithFunction: unsupported function pointers
++vertexFunctionHandleWithFunction: implemented
+ vertexGlobalConstantsBase metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
+ vertexGlobalConstantsSize metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
+ [RgfxResidencySet]
+diff --git a/guest/bundle/tests/protocol_tests.mm b/guest/bundle/tests/protocol_tests.mm
+index 790c6db8c8c0cfaa275fd9ac045829a3e906cb83..9fe148e2e3f6c00c9cdd8bb5ec56aa452a88a579 100644
+--- a/guest/bundle/tests/protocol_tests.mm
++++ b/guest/bundle/tests/protocol_tests.mm
+@@ -1868,6 +1868,71 @@ void test_compute_function_table_bindings()
+ 	} // @autoreleasepool
+ }
+ 
++// A render encoder binds visible function tables to each of its stages by their ids, one at an
++// index or a range, nil among them, and unbinds with nil once it bound one; nil before any table,
++// and an empty range, send nothing, so a host that makes no table is told of none.
++void test_render_function_table_bindings()
++{
++	QueueFixture fx;
++	@autoreleasepool {
++	RgfxTexture *target = shapeTexture(
++	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++	                                                       width:8
++	                                                      height:8
++	                                                   mipmapped:NO],
++	    0x42);
++	RgfxVisibleFunctionTable *t = [[RgfxVisibleFunctionTable alloc] initWithObjId:0x77
++	                                                                         device:nil
++	                                                                     serializer:nullptr];
++	RgfxVisibleFunctionTable *u = [[RgfxVisibleFunctionTable alloc] initWithObjId:0x78
++	                                                                         device:nil
++	                                                                     serializer:nullptr];
++	id<MTLVisibleFunctionTable> tables[3] = {u, nil, t}, none[1] = {nil};
++	id<MTLCommandBuffer> cb = [fx.queue commandBuffer];
++	id e = [cb renderCommandEncoderWithDescriptor:onePass(target)];
++	[e setVertexVisibleFunctionTable:nil atBufferIndex:29];
++	[e setFragmentVisibleFunctionTables:none withBufferRange:NSMakeRange(1, 1)];
++	NSArray<NSString *> *stages = @[ @"Vertex", @"Fragment", @"Tile", @"Object", @"Mesh" ];
++	for (NSString *stage in stages) {
++		SEL one = NSSelectorFromString(
++		    [NSString stringWithFormat:@"set%@VisibleFunctionTable:atBufferIndex:", stage]);
++		SEL range = NSSelectorFromString(
++		    [NSString stringWithFormat:@"set%@VisibleFunctionTables:withBufferRange:", stage]);
++		using Range = void (*)(id, SEL, const id<MTLVisibleFunctionTable> __unsafe_unretained *, NSRange);
++		((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(e, one, t, 29);
++		((Range)objc_msgSend)(e, range, tables, NSMakeRange(4, 3));
++		((Range)objc_msgSend)(e, range, tables, NSMakeRange(9, 0));
++		((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(e, one, nil, 29);
++	}
++	[e endEncoding];
++	[cb commit];
++	uint64_t seqno = 0;
++	std::vector<Op> ops = fx.nextOps(&seqno);
++	std::vector<const Op *> sets;
++	for (const Op &op : ops)
++		if (op.tag == RGFX_OP_RENDER_SET_VISIBLE_FUNCTION_TABLES)
++			sets.push_back(&op);
++	CHECK(sets.size() == 3 * stages.count);
++	for (size_t i = 0; i < sets.size(); i++) {
++		auto head = sets[i]->as<RgfxOpSetVisibleFunctionTables>();
++		auto tableAt = [&](size_t n) {
++			return sets[i]
++			    ->elem<RgfxOpSetVisibleFunctionTables, RgfxVisibleFunctionTableBinding>(n)
++			    .table_obj_id;
++		};
++		CHECK(head.stage == 1u << (i / 3) && head.reserved_04 == 0);
++		if (i % 3 == 1) {
++			CHECK(head.range_location == 4 && head.range_length == 3);
++			CHECK(tableAt(0) == 0x78 && tableAt(1) == 0 && tableAt(2) == 0x77);
++		} else {
++			CHECK(head.range_location == 29 && head.range_length == 1);
++			CHECK(tableAt(0) == (i % 3 == 0 ? 0x77 : 0));
++		}
++	}
++	fx.complete(cb, seqno);
++	} // @autoreleasepool
++}
++
+ // copyFromTexture:toTexture: copies as many whole surfaces as both have: lined up at the
+ // level of one that is the other's first level's size, the levels both have from there, and
+ // the slices both have (six faces a cube); textures no level of which lines up copy nothing.
+@@ -4597,6 +4662,7 @@ void rgfxProtocolTests(const char *self)
+ 	test_render_barriers();
+ 	test_compute_dispatch_type();
+ 	test_compute_function_table_bindings();
++	test_render_function_table_bindings();
+ 	test_blit_copy_texture_to_texture();
+ 	test_render_tile_size();
+ 	test_trace_ids();
+diff --git a/guest/bundle/tests/serializer_tests.cpp b/guest/bundle/tests/serializer_tests.cpp
+index bc6aafae558e7e90c7c6aca33c41ad5185ad1fb2..3eaadc7292fdc53dd7f2af47e1c4e499882c446b 100644
+--- a/guest/bundle/tests/serializer_tests.cpp
++++ b/guest/bundle/tests/serializer_tests.cpp
+@@ -4683,6 +4683,23 @@ void test_function_pointer_messages()
+ 	CHECK(f.group_len == 0 && f.specialized_name_len == 6 &&
+ 	      std::memcmp(asker.asked.data() + f.specialized_name_offset, "add1_7", 6) == 0);
+ 
++	// A render pipeline's handle names one of its stages too, the function's strings after its
++	// longer head. A host that makes a compute pipeline's alone is asked nothing.
++	CHECK(ser.createRenderFunctionHandle(0x45, 2, fn, &state).status == kRgfxNoAnswer);
++	CHECK(asker.calls == 1);
++	ser.setCarriesRenderFunctionPointers(true);
++	RgfxCreated staged = ser.createRenderFunctionHandle(0x45, 2, fn, &state);
++	CHECK(staged.posted && staged.status == RGFX_STATUS_OK && asker.calls == 2);
++	RgfxRenderFunctionHandleCreate rc = {};
++	std::memcpy(&rc, asker.asked.data(), sizeof(rc));
++	CHECK(rc.header.type == RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE &&
++	      rc.header.size == asker.asked.size());
++	CHECK(rc.obj_id == staged.obj_id && rc.obj_id != handle.obj_id &&
++	      rc.pipeline_obj_id == 0x45 && rc.stage == 2 && rc.reserved_24 == 0);
++	CHECK(rc.function.name_offset == sizeof(rc) && rc.function.name_len == 7 &&
++	      std::memcmp(asker.asked.data() + rc.function.name_offset, "fp_add1", 7) == 0);
++	CHECK(rc.function.list == RGFX_LINKED_FUNCTIONS && rc.function.constant_count == 1);
++
+ 	// Not found (a function the pipeline does not link) answers its status, no resource id.
+ 	asker.status = RGFX_STATUS_NOT_FOUND;
+ 	RgfxCreated none = ser.createFunctionHandle(0x44, fn, &state);
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 113eabeec22f380d9d2609657d1ba12758b48ac9..c1e4f8ecc67afd59c0eec910c15067d112273396 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -20192,6 +20192,54 @@ void test_function_pointers()
+ 	std::vector<uint8_t> noneBytes;
+ 	CHECK(!fx.ring.next(&none, &noneBytes));
+ 
++	// A render pipeline's: nil and asked of no host that makes a compute pipeline's alone. Else a
++	// handle for each stage it is asked of, one object a stage, the stage's SPI form answering the
++	// same; nil, asking nothing, of no stage or of several; and a table of any one stage, which
++	// the host is told no stage of.
++	MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
++	rd.vertexFunction = [lib newFunctionWithName:@"fp_vertex"];
++	rd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
++	RgfxRenderPipelineState *rs = [RgfxRenderPipelineState renderPipelineStateWithDescriptor:rd
++	                                                                                  device:nil
++	                                                                              serializer:&fx.ser
++	                                                                                   error:&err];
++	CHECK(rs != nil);
++	if (rs == nil)
++		return;
++	(void)nextMessage(fx.ring, RGFX_CMD_RENDER_PIPELINE_CREATE);
++	uint32_t asked = device.calls;
++	CHECK([rs functionHandleWithFunction:add1 stage:MTLRenderStageVertex] == nil);
++	CHECK([rs newVisibleFunctionTableWithDescriptor:td stage:MTLRenderStageVertex] == nil);
++	CHECK(device.calls == asked);
++	fx.ser.setCarriesRenderFunctionPointers(true);
++	id<MTLFunctionHandle> staged[2] = {};
++	for (NSUInteger i = 0; i < 2; i++) {
++		const MTLRenderStages stage = i == 0 ? MTLRenderStageVertex : MTLRenderStageFragment;
++		staged[i] = [rs functionHandleWithFunction:add1 stage:stage];
++		CHECK(staged[i] != nil && device.calls == ++asked);
++		RgfxRenderFunctionHandleCreate rc = {};
++		std::memcpy(&rc, device.asked.data(), sizeof(rc));
++		CHECK(rc.header.type == RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE && rc.stage == stage);
++		CHECK(rc.pipeline_obj_id == rs.rgfxObjId &&
++		      rc.obj_id == ((RgfxFunctionHandle *)staged[i]).rgfxObjId);
++		CHECK([rs functionHandleWithFunction:add1 stage:stage] == staged[i]);
++	}
++	CHECK(staged[0] != staged[1] && device.calls == asked);
++	CHECK(((id (*)(id, SEL, id))objc_msgSend)(
++	          rs, NSSelectorFromString(@"vertexFunctionHandleWithFunction:"), add1) == staged[0]);
++	for (NSUInteger stages : {0, 3, 32}) {
++		CHECK([rs functionHandleWithFunction:add1 stage:(MTLRenderStages)stages] == nil);
++		CHECK([rs newVisibleFunctionTableWithDescriptor:td stage:(MTLRenderStages)stages] == nil);
++	}
++	CHECK(device.calls == asked);
++	id<MTLVisibleFunctionTable> rt = [rs newVisibleFunctionTableWithDescriptor:td
++	                                                                     stage:MTLRenderStageFragment];
++	CHECK(rt != nil && device.calls == ++asked && rt.gpuResourceID._impl == 3);
++	std::memcpy(&tc, device.asked.data(), sizeof(tc));
++	CHECK(tc.header.type == RGFX_CMD_FUNCTION_TABLE_CREATE && tc.pipeline_obj_id == rs.rgfxObjId &&
++	      tc.function_count == 3);
++	device.calls = 3;
++
+ 	// A refused table is nil.
+ 	device.status = RGFX_STATUS_REFUSED;
+ 	CHECK([cs newVisibleFunctionTableWithDescriptor:td] == nil && device.calls == 4);
+diff --git a/guest/kext/src/RgfxAcceleratorUserClientContexts.cpp b/guest/kext/src/RgfxAcceleratorUserClientContexts.cpp
+index 6e54181f804b7d5f282b2f4fca659903f5050550..20afc0295c1d735ea4b9472bb7cf621d0d9634ad 100644
+--- a/guest/kext/src/RgfxAcceleratorUserClientContexts.cpp
++++ b/guest/kext/src/RgfxAcceleratorUserClientContexts.cpp
+@@ -810,7 +810,9 @@ IOReturn RgfxAcceleratorUserClient::submitMethod(IOExternalMethodArguments *a)
+ 		replyType = RGFX_EVT_RATE_MAP_STATE;
+ 	else if (type == RGFX_CMD_RATE_MAP_QUERY)
+ 		replyType = RGFX_EVT_RATE_MAP_ANSWER;
+-	else if (type == RGFX_CMD_FUNCTION_HANDLE_CREATE || type == RGFX_CMD_FUNCTION_TABLE_CREATE)
++	else if (type == RGFX_CMD_FUNCTION_HANDLE_CREATE ||
++	         type == RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE ||
++	         type == RGFX_CMD_FUNCTION_TABLE_CREATE)
+ 		replyType = RGFX_EVT_FUNCTION_POINTER_STATE;
+ 	else if (type == RGFX_CMD_LIBRARY_CREATE || type == RGFX_CMD_LIBRARY_LOOKUP ||
+ 	         type == RGFX_CMD_ARGUMENT_LAYOUT || type == RGFX_CMD_DYNAMIC_LIBRARY_CREATE ||
+diff --git a/guest/kext/src/RgfxFeatures.hpp b/guest/kext/src/RgfxFeatures.hpp
+index e833d60a0ec8cdbbfa39f9ecf548c4a62b950c3f..46c52cc349445dba1c39cbd3d78c5284bb5fd646 100644
+--- a/guest/kext/src/RgfxFeatures.hpp
++++ b/guest/kext/src/RgfxFeatures.hpp
+@@ -126,11 +126,12 @@
+ //    (RGFX_CMD_RATE_MAP_CREATE, _RESET and _QUERY), whose messages the kext admits as any create
+ //    or query of the client's own objects (RgfxSubmitGate.hpp), waiting for their RATE_MAP_STATE
+ //    or RATE_MAP_ANSWER, and names a map in a render pass's begin;
+-//  - FUNCTION_POINTERS (bit 39): the bundle makes a compute pipeline's function handles and
+-//    visible function tables (RGFX_CMD_FUNCTION_HANDLE_CREATE and _TABLE_CREATE), waiting for
++//  - FUNCTION_POINTERS (bit 39): the bundle makes a compute or render pipeline's function
++//    handles and visible function tables (RGFX_CMD_FUNCTION_HANDLE_CREATE,
++//    RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE and RGFX_CMD_FUNCTION_TABLE_CREATE), waiting for
+ //    their FUNCTION_POINTER_STATE, and sets a table's entries (RGFX_CMD_FUNCTION_TABLE_SET,
+ //    unanswered), which the kext admits as any create or write of the client's own objects
+-//    (RgfxSubmitGate.hpp), and binds tables in a compute pass's ops;
++//    (RgfxSubmitGate.hpp), and binds tables in a compute or render pass's ops;
+ //  - DYNAMIC_LIBRARIES (bit 40): the bundle makes dynamic libraries of its libraries
+ //    (RGFX_CMD_DYNAMIC_LIBRARY_CREATE), which the kext admits as any create of the client's own
+ //    objects (RgfxSubmitGate.hpp), waiting for its COMPLETE, and names them at the end of a
+diff --git a/guest/kext/src/RgfxSubmitGate.hpp b/guest/kext/src/RgfxSubmitGate.hpp
+index fd67b1e5fddbe9a4bf18b5b7a222aa7d0b0fdb8a..392a4bd038fcc834e5b9581b5408324e1650aafa 100644
+--- a/guest/kext/src/RgfxSubmitGate.hpp
++++ b/guest/kext/src/RgfxSubmitGate.hpp
+@@ -154,6 +154,7 @@ inline bool rgfxSubmitMakes(uint32_t type)
+ 	case RGFX_CMD_ICB_CREATE:
+ 	case RGFX_CMD_RATE_MAP_CREATE:
+ 	case RGFX_CMD_FUNCTION_HANDLE_CREATE:
++	case RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE:
+ 	case RGFX_CMD_FUNCTION_TABLE_CREATE:
+ 	case RGFX_CMD_DYNAMIC_LIBRARY_CREATE:
+ 	case RGFX_CMD_SHARED_TEXTURE_CREATE:
+diff --git a/guest/kext/tests/submit_gate_test.cpp b/guest/kext/tests/submit_gate_test.cpp
+index 0a99817ddae1a35aae52a21f996e7fc33f07c39e..9356a50b06cc1727717cfe2a17688baf5a3c1d14 100644
+--- a/guest/kext/tests/submit_gate_test.cpp
++++ b/guest/kext/tests/submit_gate_test.cpp
+@@ -122,6 +122,7 @@ int main()
+ 	    RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, RGFX_CMD_TILE_RENDER_PIPELINE_CREATE,
+ 	    RGFX_CMD_RATE_MAP_CREATE,
+ 	    RGFX_CMD_FUNCTION_HANDLE_CREATE, RGFX_CMD_FUNCTION_TABLE_CREATE,
++	    RGFX_CMD_RENDER_FUNCTION_HANDLE_CREATE,
+ 	    RGFX_CMD_DYNAMIC_LIBRARY_CREATE, RGFX_CMD_HEAP_OVER_POOL, RGFX_CMD_SHARED_TEXTURE_CREATE,
+ 	};
+ 	const uint32_t makesNone[] = {

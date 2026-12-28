@@ -1,0 +1,328 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:22:59 +0800
+Subject: [PATCH] bundle: a buffer over an IOSurface
+
+newBufferWithIOSurface: answered nil to every guest, as the x86 Macs do.
+An Apple GPU makes the buffer, and in an arm64 guest Metal answers
+supportsBufferWithIOSurface: YES, so RealityKit's DirectResource keeps the
+shared part of a mesh in an IOSurface and had no buffer over it: each mesh
+of a visionOS environment failed with "Failed to create runtime data for
+asset".
+
+An arm64 guest now gets a no-copy buffer over the whole surface, which
+holds the surface and names it as its iosurface. contents and
+virtualAddress are NULL, as an Apple GPU's are. An x86-64 guest still gets
+nil.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxBuffer.h       | 24 ++++++++-
+ guest/bundle/src/RgfxBuffer.mm      | 50 +++++++++++++++---
+ guest/bundle/src/RgfxMetalDevice.mm | 18 +++++--
+ guest/bundle/src/RgfxTexture.mm     |  4 +-
+ guest/bundle/tests/shell_tests.mm   | 82 +++++++++++++++++++++++++++++
+ 5 files changed, 166 insertions(+), 12 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxBuffer.h b/guest/bundle/src/RgfxBuffer.h
+index 7259d584e4117f4ae1728520e6b5c09f1bfc07ed..9cae3f4113982624d5a6f05a36a8a947b2d8f811 100644
+--- a/guest/bundle/src/RgfxBuffer.h
++++ b/guest/bundle/src/RgfxBuffer.h
+@@ -20,6 +20,8 @@
+ 
+ #import <Metal/Metal.h>
+ 
++#include <IOSurface/IOSurfaceRef.h>
++
+ #import "RgfxResource.h"
+ 
+ #ifdef __cplusplus
+@@ -163,6 +165,25 @@ static inline BOOL RgfxMakesNoResourceOf(MTLResourceOptions options)
+                                         device:(nullable id<MTLDevice>)device
+                                     serializer:(nullable RgfxSerializer *)serializer;
+ 
++/// The buffer an Apple GPU's `newBufferWithIOSurface:` (SPI) makes over the whole of `surface`,
++/// every plane of it: a Shared one of IOSurfaceGetAllocSize bytes, which holds the surface until
++/// the host has dropped the buffer and names it as its `iosurface`. Its `contents` is NULL: the
++/// surface's own address is where the CPU reaches the bytes. The GPU reaches them as a no-copy
++/// buffer's (bufferWithBytesNoCopy), which this is but for those answers.
++///
++/// What Metal makes, as measured (Apple M6, macOS 27): over surfaces of 100, 16384 and 20000
++/// bytes with no image, of 64 x 64 and 100 x 7 BGRA and of two 420v planes, a tracked Shared
++/// buffer whose allocatedSize and resourceSize are whole 16 KiB pages, each surface retained once
++/// and its use count left alone, `virtualAddress` NULL; a blit reads what the CPU wrote and the
++/// surface's memory has what it filled. A second buffer over the same surface is another object.
++/// Nil for no surface.
+++ (nullable instancetype)bufferOverIOSurface:(nullable IOSurfaceRef)surface
++                                   maxLength:(NSUInteger)maxLength
++                                      region:(nullable RgfxRegion *)region
++                                       slabs:(nullable RgfxSlabs *)slabs
++                                      device:(nullable id<MTLDevice>)device
++                                  serializer:(nullable RgfxSerializer *)serializer;
++
+ /// The GPU's copy of app memory the buffer lies over (a no-copy buffer's outside the device
+ /// region), null for any other.
+ - (std::shared_ptr<RgfxMemoryShadow>)rgfxShadow;
+@@ -230,7 +251,8 @@ NS_ASSUME_NONNULL_END
+ /// and freeing Managed textures kept every texture's CPU copy (tests/bundle_autorelease_check.py
+ /// fails such a send). The caller keeps the buffer while it uses the pointer, in an object that
+ /// holds it or in a variable of precise lifetime (NS_VALID_UNTIL_END_OF_SCOPE). NULL for nil and
+-/// for a Private buffer; another class's buffer (a test's) answers its own -contents.
++/// for a Private buffer; the surface's address for a buffer over an IOSurface, whose `contents` is
++/// NULL (bufferOverIOSurface); another class's buffer (a test's) answers its own -contents.
+ void *_Nullable RgfxBufferContents(__unsafe_unretained id<MTLBuffer> _Nullable buffer);
+ 
+ #ifdef __cplusplus
+diff --git a/guest/bundle/src/RgfxBuffer.mm b/guest/bundle/src/RgfxBuffer.mm
+index 1398cb2b559148d016a468cbbc89483175d69af1..cde49b42614329f4187bd12110699cf043fe3b48 100644
+--- a/guest/bundle/src/RgfxBuffer.mm
++++ b/guest/bundle/src/RgfxBuffer.mm
+@@ -276,6 +276,9 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
+ 	// YES for the buffer newBufferWithBytesNoCopy: makes (bufferWithBytesNoCopy), over the
+ 	// caller's bytes, which stays NonVolatile (setPurgeableState:).
+ 	BOOL _noCopy;
++	// The surface a buffer over one lies over (bufferOverIOSurface), which its deallocator lets go;
++	// null for any other. Its `_contents` is the surface's address, which `contents` does not answer.
++	IOSurfaceRef _surface;
+ 	// YES for a Shared buffer over a pages block the host placed
+ 	// (RGFX_FEATURE_IMPORT_ADDRESSES_LATER): `_gpuAddress` is 0 until its first read asks the
+ 	// host (RgfxSerializer::pagesBufferAddress), and holds the answer from then on.
+@@ -484,6 +487,39 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
+ 	return buffer;
+ }
+ 
+++ (instancetype)bufferOverIOSurface:(IOSurfaceRef)surface
++                          maxLength:(NSUInteger)maxLength
++                             region:(RgfxRegion *)region
++                              slabs:(RgfxSlabs *)slabs
++                             device:(id<MTLDevice>)device
++                         serializer:(RgfxSerializer *)serializer
++{
++	void *base = surface != nullptr ? IOSurfaceGetBaseAddress(surface) : nullptr;
++	if (base == nullptr)
++		return nil;
++	const NSUInteger length = IOSurfaceGetAllocSize(surface);
++	CFRetain(surface);
++	RgfxBuffer *buffer = [RgfxBuffer bufferWithBytesNoCopy:base
++	                                                length:length
++	                                               options:MTLResourceStorageModeShared
++	                                           deallocator:^(void *, NSUInteger) {
++		                                           CFRelease(surface);
++	                                           }
++	                                             maxLength:maxLength
++	                                                region:region
++	                                                 slabs:slabs
++	                                                device:device
++	                                            serializer:serializer];
++	if (buffer == nil) {
++		CFRelease(surface);
++		return nil;
++	}
++	buffer->_surface = surface;
++	const NSUInteger g = kRgfxAllocationGranule;
++	buffer->_allocatedSize = (length + g - 1) / g * g;
++	return buffer;
++}
++
+ // bufferWithBytesNoCopy's buffer, before it answers its allocatedSize.
+ + (instancetype)bufferOverBytes:(void *)pointer
+                          length:(NSUInteger)length
+@@ -825,7 +861,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
+ 
+ - (void *)contents
+ {
+-	return _contents;
++	return _surface == nullptr ? _contents : nullptr;
+ }
+ 
+ - (NSUInteger)length
+@@ -956,7 +992,7 @@ RGFX_RESOURCE_SPI
+ 	if (_contents == nullptr && self.heap != nil) {
+ 		return reinterpret_cast<void *>(static_cast<uintptr_t>(self.rgfxHeapPlacement));
+ 	}
+-	return _contents;
++	return [self contents];
+ }
+ 
+ - (void)didModifyRange:(NSRange)range
+@@ -1389,17 +1425,17 @@ RGFX_RESOURCE_SPI
+ 	return heap != nil ? heap.size : self.allocatedSize;
+ }
+ 
+-// The device makes no buffer over an IOSurface, as neither x86 Mac does (newBufferWithIOSurface:,
+-// RgfxMetalDevice), so the buffer lies in none, as a buffer made from a length or bytes answers
+-// none (measured on the M3 Max under macOS 27).
++// The surface a buffer over one lies over (bufferOverIOSurface), as an Apple GPU's answers; none for
++// any other, as a buffer made from a length or bytes answers none (measured on the M3 Max under
++// macOS 27).
+ - (IOSurfaceRef)iosurface
+ {
+-	return nullptr;
++	return _surface;
+ }
+ 
+ // No surface for the Neural Engine: null, as Metal's IOAccel buffer answers, which neither x86
+ // Mac's buffer overrides (measured on the AMD 5300M and the Intel 630,
+-// %spi-answers).
++// %spi-answers), nor an Apple GPU's over a surface (Apple M6, macOS 27).
+ - (IOSurfaceRef)_aneIOSurface
+ {
+ 	return nullptr;
+diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+index a19752675a95a8f9c5eee4ab9da3a69ccafb4830..35b4c69de039aeaf726c32c716aa7dd4b4c69f37 100644
+--- a/guest/bundle/src/RgfxMetalDevice.mm
++++ b/guest/bundle/src/RgfxMetalDevice.mm
+@@ -2806,14 +2806,26 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+ 	                                          forKey:(__bridge NSString *)kIOSurfaceAllocSize];
+ }
+ 
+-// No buffer over an IOSurface, as both x86 Macs answer: the AMD 5300M and the Intel 630 under
++// In an arm64 guest, whose Metal's rules are an Apple GPU's, the buffer over the surface that one
++// makes (bufferOverIOSurface), as Metal there answers supportsBufferWithIOSurface: YES of the
++// device, and DirectResource, RealityKit's shared mesh memory among its users, then makes its
++// buffers this way alone: nil leaves it with no memory.
++// In an x86-64 guest none, as both x86 Macs answer: the AMD 5300M and the Intel 630 under
+ // macOS 26.7.1 answer nil for 64 x 64 and 100 x 7 BGRA surfaces and a two-plane 420v one
+-// (oracle_bundle iosurf.buffer). So no buffer of the device lies over a surface, and each
+-// answers iosurface NULL (RgfxBuffer).
++// (oracle_bundle iosurf.buffer).
+ - (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface
+ {
++#if defined(__arm64__)
++	return RgfxCounted(self, [RgfxBuffer bufferOverIOSurface:surface
++	                                               maxLength:[self maxBufferLength]
++	                                                  region:[self region]
++	                                                   slabs:[self slabs]
++	                                                  device:self
++	                                              serializer:[self serializer]]);
++#else
+ 	(void)surface;
+ 	return nil;
++#endif
+ }
+ 
+ // A buffer of the descriptor's length and options, its bytes copied from `contents` where it
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index 5ae6ae1916196c0fce7616b239d1f0df83be94d1..e1fdf5dda72c5ce8ee1d44be52fc282833bf6365 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -3135,7 +3135,9 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+ 		// 2D array (the linear form's) rgfxBufferSlicePitch after the one before; the CPU reaches
+ 		// a tiled texture's level 0 there too, not in the device's copy. A tiled texture's other
+ 		// levels are the device's copy's, which a blit reaches (below).
+-		uint8_t *contents = static_cast<uint8_t *>([_buffer contents]);
++		// (RgfxBufferContents: a buffer over an IOSurface answers no `contents`, and Metal's CPU
++		// copies of a texture over one reach the surface's bytes all the same, Apple M6, macOS 27.)
++		uint8_t *contents = static_cast<uint8_t *>(RgfxBufferContents(_buffer));
+ 		RgfxBlockShape b = rgfxBlockShapeOf(self.pixelFormat);
+ 		const uint64_t slices =
+ 		    rgfxSlicesOf(static_cast<MTLTextureType>(_desc.texture_type), _desc.array_length);
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index cef03bbde646456dd47b04236c88dd5e6cbd6123..9d6c132543db85f782deeb5e75d30a258e1cc3f4 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -143,6 +143,11 @@
+ - (void)__waitUntilCompletedAsync:(void (^)(id<MTLCommandBuffer>))block;
+ @end
+ 
++// MTLBufferSPI's surface of a buffer over one (bufferOverIOSurface).
++@protocol RgfxTestBufferSPI
++- (IOSurfaceRef)iosurface;
++@end
++
+ // A drawable that records how it was presented: "now", "at T" or "after D", in order. It keeps
+ // the present-scheduled handlers Metal's presentDrawable: adds (addPresentScheduledHandler:,
+ // RgfxMetalPrivate.h) and calls them at reportPresentScheduled, as CAMetalDrawable does once its
+@@ -17812,6 +17817,82 @@ void drainRing(TestRing &ring)
+ 	}
+ }
+ 
++// newBufferWithIOSurface: (bufferOverIOSurface): a no-copy buffer over the whole surface that names
++// it and answers no address of its own. The CPU's writes to the surface go to the host at a commit
++// that uses the buffer, what the GPU writes is in the surface at its completion, a texture over it
++// is one the CPU copies to, and the surface is held until the host has dropped the buffer.
++void test_buffers_over_an_iosurface()
++{
++	@autoreleasepool {
++	QueueFixture f;
++	(void)expectQueueCreate(f.control);
++	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x200000, 0xff);
++	RgfxRegion region(mem.data(), mem.size());
++	RgfxRegionSlabSource slabSource(region, f.ser);
++	RgfxSlabs slabs(slabSource);
++	auto over = [&](IOSurfaceRef s) {
++		return [RgfxBuffer bufferOverIOSurface:s
++		                             maxLength:0
++		                                region:&region
++		                                 slabs:&slabs
++		                                device:nil
++		                            serializer:&f.ser];
++	};
++	CHECK(over(nullptr) == nil);
++	IOSurfaceRef surface =
++	    IOSurfaceCreate((__bridge CFDictionaryRef) @{(id)kIOSurfaceAllocSize : @20000});
++	CHECK(surface != nullptr);
++	uint8_t *p = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(surface));
++	std::memset(p, 0x11, 20000);
++	const CFIndex held = CFGetRetainCount(surface);
++	@autoreleasepool {
++		RgfxBuffer *b = over(surface);
++		CHECK(b != nil && b.length == 20000 && b.allocatedSize == 32768);
++		CHECK(b.storageMode == MTLStorageModeShared);
++		CHECK([b contents] == nullptr && RgfxBufferContents(b) == p);
++		CHECK([(id<RgfxTestBufferSPI>)b iosurface] == surface && CFGetRetainCount(surface) == held + 1);
++		auto heap =
++		    expectMessage<RgfxHeapOverHostMemory>(f.control, RGFX_CMD_HEAP_OVER_HOST_MEMORY);
++		auto create = expectMessage<RgfxBufferAtOffset>(f.control, RGFX_CMD_BUFFER_AT_OFFSET);
++		CHECK(create.obj_id == b.rgfxObjId && create.length == 20000);
++		CHECK(b.gpuAddress == heap.gpu_address + create.offset);
++		uint8_t *block = mem.data() + heap.region_offset + create.offset;
++
++		p[19999] = 0xa1;
++		id<MTLCommandBuffer> cb = [f.queue commandBuffer];
++		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++		[blit fillBuffer:b range:NSMakeRange(0x1000, 0x100) value:0x77];
++		[blit endEncoding];
++		[cb commit];
++		CHECK(block[0] == 0x11 && block[19999] == 0xa1);
++		std::memset(block + 0x1000, 0x77, 0x100);
++		RgfxCbComplete done = cbComplete(f.nextSeqno(), ((RgfxResource *)cb).rgfxObjId);
++		CHECK(f.completion.postFromHost(&done, sizeof(done)));
++		[cb waitUntilCompleted];
++		CHECK(p[0xfff] == 0x11 && p[0x1000] == 0x77 && p[0x10ff] == 0x77 && p[0x1100] == 0x11);
++		CHECK(p[19999] == 0xa1);
++
++		MTLTextureDescriptor *td =
++		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++		                                                       width:16
++		                                                      height:16
++		                                                   mipmapped:NO];
++		td.storageMode = MTLStorageModeShared;
++		id<MTLTexture> tex = [b newTextureWithDescriptor:td offset:0 bytesPerRow:256];
++		CHECK(tex != nil);
++		const uint32_t pixel = 0x22222222;
++		[tex replaceRegion:MTLRegionMake2D(0, 1, 1, 1) mipmapLevel:0 withBytes:&pixel bytesPerRow:4];
++		CHECK(p[256] == 0x22 && p[259] == 0x22 && p[260] == 0x11);
++
++		RgfxBuffer *second = over(surface);
++		CHECK(second != nil && second != b && [(id<RgfxTestBufferSPI>)second iosurface] == surface);
++	}
++	CHECK(eventually([&] { return CFGetRetainCount(surface) == held; }));
++	CFRelease(surface);
++	drainRing(f.control);
++	}
++}
++
+ // newBufferWithBytesNoCopy: over app memory outside the region (RgfxBuffer.h): `contents` is the
+ // app's pointer and the buffer lies over a block of its own, seeded from the memory. A command
+ // buffer that uses it takes the CPU's writes into the block at its commit, and one that may write
+@@ -27793,6 +27874,7 @@ int main(int argc, char **argv)
+ 		test_automatic_shared_heap_buffers_are_its_bytes();
+ 		test_memoryless_heap_textures_take_none_of_the_heap();
+ 		test_managed_texture_copy_block_after_destroys();
++		test_buffers_over_an_iosurface();
+ 		test_no_copy_buffers();
+ 		test_no_copy_buffers_past_max_buffer_length_are_nil();
+ 		test_no_copy_buffers_in_place();

@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:01:40 +0800
+Subject: [PATCH] bundle: log a refused reflection for each function, not once
+ a reason
+
+One function's refusal hid every other's of the same reason: fsSplatComposite's hid vsCALayer's. A
+render pipeline that lost one stage's bindings logged nothing at all, as its other stage still made a
+reflection; each stage's refusal is now logged.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxPipelineReflection.h    |  5 ++
+ guest/bundle/src/RgfxPipelineReflectionOf.mm | 50 ++++++++++++--------
+ guest/bundle/tests/shell_tests.mm            |  5 ++
+ 3 files changed, 41 insertions(+), 19 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxPipelineReflection.h b/guest/bundle/src/RgfxPipelineReflection.h
+index 391b09063714ca68e87bc2d7296bc49d3610979b..02bc338487c36cdb399ed32426ecac90f9802f4d 100644
+--- a/guest/bundle/src/RgfxPipelineReflection.h
++++ b/guest/bundle/src/RgfxPipelineReflection.h
+@@ -183,6 +183,11 @@ NSError *_Nullable RgfxInvalidLocationError(const RgfxAirEntries &module, const
+                                             const RgfxFunctionConstant *_Nullable values, uint32_t count,
+                                             const RgfxFunctionConstant *_Nullable lacking, uint32_t lackingCount);
+ 
++// Logs that `what` (a pipeline or one of its functions, by name) has no reflection for `why`, once
++// for each `what` and `why` in the process: a reason alone would let the first function it stops
++// hide every other. Answers whether it logged. RgfxPipelineReflectionOf.mm's.
++bool RgfxLogReflectionRefused(NSString *_Nullable what, NSString *_Nullable why);
++
+ // As RgfxStageReflectionOfEntry, of `function`, one of our libraries' (RgfxFunction), with an
+ // Apple GPU's answers where its device is one (rgfxAppleGPU); where
+ // `openCLMode` and the function is a kernel's of OpenCL mode (RgfxFunction's rgfxClBindings), as
+diff --git a/guest/bundle/src/RgfxPipelineReflectionOf.mm b/guest/bundle/src/RgfxPipelineReflectionOf.mm
+index ca097473c554cecac25bf5f46a8f664e6892d21c..4da57a40f25975b47b1ec7bb956225c4e0c6188b 100644
+--- a/guest/bundle/src/RgfxPipelineReflectionOf.mm
++++ b/guest/bundle/src/RgfxPipelineReflectionOf.mm
+@@ -14,21 +14,25 @@
+ #include <mutex>
+ #include <set>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+-namespace {
+-
+-// Logs `why` for a pipeline of `what`, once per reason.
+-void logOnce(NSString *what, NSString *why)
++bool RgfxLogReflectionRefused(NSString *what, NSString *why)
+ {
+ 	// Never destroyed: a pipeline may be made on any thread while the process exits.
+ 	static std::mutex &lock = *new std::mutex();
+-	static std::set<std::string> &said = *new std::set<std::string>();
+-	std::lock_guard<std::mutex> hold(lock);
+-	if (said.insert(why.UTF8String).second)
+-		rgfxLogLine(@"RGFX: %@: no reflection (%@); answered nil", what, why);
++	static std::set<std::pair<std::string, std::string>> &said = *new std::set<std::pair<std::string, std::string>>();
++	{
++		std::lock_guard<std::mutex> hold(lock);
++		if (!said.emplace(what.UTF8String ?: "", why.UTF8String ?: "").second)
++			return false;
++	}
++	rgfxLogLine(@"RGFX: %@: no reflection (%@); answered nil", what, why);
++	return true;
+ }
+ 
++namespace {
++
+ // A kernel's entry as its pipeline of OpenCL mode binds it (RgfxClMode.hpp; measured: macOS
+ // 26.7.1, the Intel 630 and the AMD 5300M alike, through the GL renderer, and driving OpenCL mode
+ // directly for images and samplers): each __global and __constant pointer at its index plus 3;
+@@ -126,7 +130,7 @@ id RgfxComputePipelineReflectionOf(id<MTLFunction> kernel, MTLStageInputOutputDe
+ 	           ? RgfxComputePipelineReflectionMake(k, &why)
+ 	           : nil;
+ 	if (r == nil)
+-		logOnce([NSString stringWithFormat:@"compute pipeline of %@", kernel.name], why);
++		RgfxLogReflectionRefused([NSString stringWithFormat:@"compute pipeline of %@", kernel.name], why);
+ 	return r;
+ }
+ 
+@@ -137,7 +141,7 @@ id RgfxFunctionReflectionOf(id<MTLFunction> function)
+ 	id r = RgfxStageReflectionOf(function, @"stageInBuffer", {}, stage, &why) ? RgfxFunctionReflectionMake(stage, &why)
+ 	                                                                          : nil;
+ 	if (r == nil)
+-		logOnce([NSString stringWithFormat:@"function %@", function.name], why);
++		RgfxLogReflectionRefused([NSString stringWithFormat:@"function %@", function.name], why);
+ 	return r;
+ }
+ 
+@@ -204,7 +208,7 @@ NSArray *RgfxStageAttributesOf(id<MTLFunction> function)
+ 			return nil;
+ 		NSArray *list = RgfxStageAttributesMake(declarationsOf(theirs), vertex, &why);
+ 		if (list == nil)
+-			logOnce([NSString stringWithFormat:@"stage input attributes of %@", f.name], why);
++			RgfxLogReflectionRefused([NSString stringWithFormat:@"stage input attributes of %@", f.name], why);
+ 		return list;
+ 	}
+ 	// Else those its library's metadata declares, or where it declares none those of Metal's own
+@@ -236,7 +240,7 @@ NSArray *RgfxStageAttributesOf(id<MTLFunction> function)
+ 	}
+ 	NSArray *list = why == nil ? RgfxStageAttributesMake(attributes, vertex, &why) : nil;
+ 	if (list == nil)
+-		logOnce([NSString stringWithFormat:@"stage input attributes of %@", f.name], why);
++		RgfxLogReflectionRefused([NSString stringWithFormat:@"stage input attributes of %@", f.name], why);
+ 	return list;
+ }
+ 
+@@ -250,18 +254,24 @@ id RgfxRenderPipelineReflectionOf(id<MTLFunction> vertex, MTLVertexDescriptor *v
+ 	// read leaves its bindings out and the other's stay. A stage that did not reflect is never given
+ 	// to the maker (its struct may hold a partial answer). Only where neither reflects is there none.
+ 	RgfxStageReflection v, f;
+-	NSString *why = nil, *fragmentWhy = nil;
++	NSString *vertexWhy = nil, *fragmentWhy = nil, *why = nil;
+ 	const bool vertexOk =
+-	    RgfxStageReflectionOf(vertex, @"vertexBuffer", RgfxVertexDescriptorBuffers(vertexDescriptor), v, &why);
++	    RgfxStageReflectionOf(vertex, @"vertexBuffer", RgfxVertexDescriptorBuffers(vertexDescriptor), v, &vertexWhy);
+ 	const bool fragmentOk = fragment != nil && RgfxStageReflectionOf(fragment, @"fragmentBuffer", {}, f, &fragmentWhy);
+-	if (why == nil)
+-		why = fragmentWhy;
++	// Logged of the stage, whose bindings the reflection then lacks whether or not there is one.
++	if (!vertexOk)
++		RgfxLogReflectionRefused([NSString stringWithFormat:@"vertex function %@ of a render pipeline", vertex.name],
++		                         vertexWhy);
++	if (!fragmentOk && fragment != nil)
++		RgfxLogReflectionRefused(
++		    [NSString stringWithFormat:@"fragment function %@ of a render pipeline", fragment.name], fragmentWhy);
+ 	id r = vertexOk || fragmentOk
+ 	           ? RgfxRenderPipelineReflectionMake(vertexOk ? &v : nullptr, fragmentOk ? &f : nullptr, nullptr, nullptr,
+ 	                                              &why)
+ 	           : nil;
+-	if (r == nil)
+-		logOnce([NSString stringWithFormat:@"render pipeline of %@", vertex.name], why);
++	if (r == nil && (vertexOk || fragmentOk))
++		RgfxLogReflectionRefused([NSString stringWithFormat:@"render pipeline of %@ and %@", vertex.name, fragment.name],
++		                         why);
+ 	return r;
+ }
+ 
+@@ -279,6 +289,8 @@ id RgfxMeshPipelineReflectionOf(id<MTLFunction> object, id<MTLFunction> mesh, id
+ 	                                             &ms, &why)
+ 	          : nil;
+ 	if (r == nil)
+-		logOnce([NSString stringWithFormat:@"mesh pipeline of %@", mesh.name], why);
++		RgfxLogReflectionRefused([NSString stringWithFormat:@"mesh pipeline of %@, %@ and %@", object.name, mesh.name,
++		                                                    fragment.name],
++		                         why);
+ 	return r;
+ }
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 560634b6afae266d3dcb9ecf38b1fd284e81e633..6bbb89cc0072b1156439924a372bf98b27fcbda1 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -9092,6 +9092,11 @@ void test_pipeline_reflection_from_air()
+ 	}
+ 	CHECK(links == 6 && link.members.count == 2 && [link.members[1].name isEqualToString:@"v"] &&
+ 	      link.members[1].argumentIndex == 1);
++	// A refusal is logged once for each function and reason, not once for each reason.
++	CHECK(RgfxLogReflectionRefused(@"vertex function one", @"a test's reason"));
++	CHECK(!RgfxLogReflectionRefused(@"vertex function one", @"a test's reason"));
++	CHECK(RgfxLogReflectionRefused(@"vertex function two", @"a test's reason"));
++	CHECK(RgfxLogReflectionRefused(@"vertex function one", @"a test's other reason"));
+ 	// Function tables and acceleration structures: bindings of their own types, read only (the
+ 	// intersection function table's AIR says read_write).
+ 	NSArray *tables = ask(RgfxComputePipelineReflectionOf(fn(@"k_tables"), nil, both), @"bindings");

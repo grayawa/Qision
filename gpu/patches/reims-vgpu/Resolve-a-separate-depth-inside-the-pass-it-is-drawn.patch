@@ -1,0 +1,816 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:59:33 +0800
+Subject: [PATCH] Resolve a separate depth inside the pass it is drawn in
+
+A pass whose depth and stencil are two textures is drawn into one combined
+Depth32Float_Stencil8 texture. Its depth resolve ran after the pass: the
+multisampled depth was stored in full, then a second full-screen pass read it.
+visionOS draws every window so, at 4 samples.
+
+Where the pass only resolves its depth and drops its stencil, the pass itself
+now resolves into a combined texture of one sample, and one draw copies that
+depth into the client's texture. Vulkan resolves into the attachment's own
+format alone, hence the copy. The multisampled texture is then needed by nobody
+after the pass, so it is Memoryless unless a Load fills it: a tiled GPU keeps it
+in its tiles and stores nothing.
+
+The host says in the device info (bit 3 of integrated) whether its device
+resolves a depth without its stencil by each filter. Where it does not, or the
+host is older, the stencil is resolved beside it, and both then need one mode:
+sample 0, the only one every device has for both. Min and Max take sample 0
+there too, a shortcut the log names once: they differ from it only in the pixels
+an edge crosses. Every pass that stores its depth or stencil, or sets its action
+late, is as before.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../include/reims_graphics_wire.h             |  11 +-
+ crates/reims-vgpu-graphics/src/wire.rs        |  10 +-
+ crates/reims-vgpu-graphics/tests/header.rs    |   1 +
+ .../src/core/platform/device.rs               |   7 +
+ .../src/core/testkit/impls/device.rs          |   5 +
+ .../src/rt_platform/device.rs                 |   5 +
+ crates/reims-vgpu/src/graphics.rs             |  29 +--
+ crates/reims-vgpu/src/graphics/tests.rs       |   1 +
+ guest/bundle/src/RgfxCaps.hpp                 |   7 +
+ guest/bundle/src/RgfxMetalDevice.h            |   4 +
+ guest/bundle/src/RgfxMetalDevice.mm           |   5 +
+ guest/bundle/src/RgfxSeparateDepthStencil.h   |  15 +-
+ guest/bundle/src/RgfxSeparateDepthStencil.mm  | 129 ++++++++++--
+ guest/bundle/tests/serializer_tests.cpp       |   5 +
+ guest/bundle/tests/shell_tests.mm             | 192 ++++++++++++++++++
+ 15 files changed, 395 insertions(+), 31 deletions(-)
+
+diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+index faef10cc062c78316c58434b401f51baa1050e8f..3748a4a612537eb6316ff23a5b12e004be37d850 100644
+--- a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
++++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+@@ -3827,6 +3827,12 @@
+ // the ring fails in the guest, with its size.
+ #define RGFX_DEVICE_INFO_LARGE_CREATES (1 << 2)
+ 
++// [`RgfxDeviceInfo::integrated`], bit 3: a render pass over a combined depth-stencil texture of
++// several samples resolves its depth with each of Metal's filters while its stencil is not
++// resolved. The guest's device gives such a pass the resolve of a client's depth texture that it
++// joined with a stencil one; where the bit is clear, only by sample 0 and the stencil with it.
++#define RGFX_DEVICE_INFO_DEPTH_RESOLVES (1 << 3)
++
+ // The most bytes of a device name [`RgfxDeviceInfo`] carries: Vulkan's
+ // `VK_MAX_PHYSICAL_DEVICE_NAME_SIZE`, so no host GPU's name is cut short.
+ #define RGFX_DEVICE_NAME_LEN 256
+@@ -5594,13 +5600,14 @@ typedef struct {
+   // the sampler's [`RgfxSamplerCreateExt`]; 0 from every other host, which wrote it as zero.
+   // No host writes it yet.
+   uint8_t sampler_reduction_support;
+-  // Three answers, 0 from a host older than each. Bit 0: the host's GPU is an integrated one, as
++  // Four answers, 0 from a host older than each. Bit 0: the host's GPU is an integrated one, as
+   // its platform answers: on the Vulkan platform, where its driver reports the physical
+   // device's type as `INTEGRATED_GPU`; 0 for every other type (discrete, virtual, CPU, other).
+   // Nothing in the guest reads it: an x86-64 guest's Metal device gives every type of GPU the
+   // same name prefix. Bit 1, [`RGFX_DEVICE_INFO_TILE_PIPELINES`]: the host makes tile render
+   // pipelines. Bit 2, [`RGFX_DEVICE_INFO_LARGE_CREATES`]: it takes a pipeline create larger
+-  // than the control ring.
++  // than the control ring. Bit 3, [`RGFX_DEVICE_INFO_DEPTH_RESOLVES`]: its passes resolve the
++  // depth of a combined depth-stencil texture alone.
+   uint8_t integrated;
+   // The bytes the host's GPU aligns the offset and rows of a linear BGRA8 image to, to make
+   // one over a surface's bytes in place there, where the host offers the surfaces' pages
+diff --git a/crates/reims-vgpu-graphics/src/wire.rs b/crates/reims-vgpu-graphics/src/wire.rs
+index 365c3ffcce5dc6399add7b7bceb9b2548dca3a67..4700d7409d89a07556d6b962a8a6c54d3d03aff9 100644
+--- a/crates/reims-vgpu-graphics/src/wire.rs
++++ b/crates/reims-vgpu-graphics/src/wire.rs
+@@ -5503,6 +5503,11 @@ pub const RGFX_DEVICE_INFO_TILE_PIPELINES: u8 = 1 << 1;
+ /// there in parts ([`RGFX_CMD_PIPELINE_CREATE_PART`]). Where it is clear, a create that does not fit
+ /// the ring fails in the guest, with its size.
+ pub const RGFX_DEVICE_INFO_LARGE_CREATES: u8 = 1 << 2;
++/// [`RgfxDeviceInfo::integrated`], bit 3: a render pass over a combined depth-stencil texture of
++/// several samples resolves its depth with each of Metal's filters while its stencil is not
++/// resolved. The guest's device gives such a pass the resolve of a client's depth texture that it
++/// joined with a stencil one; where the bit is clear, only by sample 0 and the stencil with it.
++pub const RGFX_DEVICE_INFO_DEPTH_RESOLVES: u8 = 1 << 3;
+ 
+ /// The most bytes of a device name [`RgfxDeviceInfo`] carries: Vulkan's
+ /// `VK_MAX_PHYSICAL_DEVICE_NAME_SIZE`, so no host GPU's name is cut short.
+@@ -5639,13 +5644,14 @@ pub struct RgfxDeviceInfo {
+     /// the sampler's [`RgfxSamplerCreateExt`]; 0 from every other host, which wrote it as zero.
+     /// No host writes it yet.
+     pub sampler_reduction_support: u8,
+-    /// Three answers, 0 from a host older than each. Bit 0: the host's GPU is an integrated one, as
++    /// Four answers, 0 from a host older than each. Bit 0: the host's GPU is an integrated one, as
+     /// its platform answers: on the Vulkan platform, where its driver reports the physical
+     /// device's type as `INTEGRATED_GPU`; 0 for every other type (discrete, virtual, CPU, other).
+     /// Nothing in the guest reads it: an x86-64 guest's Metal device gives every type of GPU the
+     /// same name prefix. Bit 1, [`RGFX_DEVICE_INFO_TILE_PIPELINES`]: the host makes tile render
+     /// pipelines. Bit 2, [`RGFX_DEVICE_INFO_LARGE_CREATES`]: it takes a pipeline create larger
+-    /// than the control ring.
++    /// than the control ring. Bit 3, [`RGFX_DEVICE_INFO_DEPTH_RESOLVES`]: its passes resolve the
++    /// depth of a combined depth-stencil texture alone.
+     pub integrated: u8,
+     /// The bytes the host's GPU aligns the offset and rows of a linear BGRA8 image to, to make
+     /// one over a surface's bytes in place there, where the host offers the surfaces' pages
+diff --git a/crates/reims-vgpu-graphics/tests/header.rs b/crates/reims-vgpu-graphics/tests/header.rs
+index 4d9b0c38cad48e0d844d70beed281d2075fdcf86..dbd7e6674b67c881a273b649f9db11412ca5fd52 100644
+--- a/crates/reims-vgpu-graphics/tests/header.rs
++++ b/crates/reims-vgpu-graphics/tests/header.rs
+@@ -297,6 +297,7 @@ CHECK(offsetof(RgfxTileRenderPipelineCreate, color_pixel_formats) == 96);
+ CHECK(RGFX_PIPELINE_KIND_TILE == 3);
+ CHECK(RGFX_DEVICE_INFO_TILE_PIPELINES == (1 << 1));
+ CHECK(RGFX_DEVICE_INFO_LARGE_CREATES == (1 << 2));
++CHECK(RGFX_DEVICE_INFO_DEPTH_RESOLVES == (1 << 3));
+ CHECK(RGFX_CMD_PIPELINE_CREATE_PART == 0x244);
+ CHECK(RGFX_PIPELINE_CREATE_MAX == 0x10000);
+ CHECK(sizeof(RgfxPipelineCreatePart) == 32);
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/device.rs b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
+index 91aeb49b09702fbd60f02128412bfefbc4152cd2..96f68539eaae03e5976a059295ca397de9d9f73d 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
+@@ -448,6 +448,13 @@ pub trait GpuDevice<P: Platform>: Handle {
+     fn is_integrated(&self) -> bool {
+         false
+     }
++    /// No Metal counterpart: whether a render pass over a combined depth-stencil texture of several
++    /// samples resolves its depth with each of `MTLMultisampleDepthResolveFilter`'s filters while
++    /// its stencil is not resolved, as the platform answers. The graphics lane tells the guest in
++    /// the device info. The default is no.
++    fn resolves_depth_alone(&self) -> bool {
++        false
++    }
+     /// No Metal counterpart: the bytes apart the device's own linear 2D images of one level lay
+     /// `rows` rows of `row_bytes` bytes of texels each, as the platform answers, where it lays
+     /// them alike for every format a buffer backs whose texel size divides `row_bytes`: a texture
+diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs b/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs
+index e6fce55098350993b471ea59f5f8649fd388a5fc..6b398c2b760734aec30d75de56a6273dbce78eaa 100644
+--- a/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs
++++ b/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs
+@@ -824,6 +824,11 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
+         self.with_model(|m: &DeviceModel| m.integrated)
+     }
+ 
++    /// Yes, unlogged.
++    fn resolves_depth_alone(&self) -> bool {
++        true
++    }
++
+     /// `row_bytes` rounded up to the world's linear rows' alignment where it has one
+     /// ([`World::lay_linear_rows`](super::super::objects::World::lay_linear_rows)), else `None`;
+     /// unlogged.
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 936541ea869f784a5457502d2c1073d29f9d3ed0..95807c3782c1a32eaa5a701b2981516cdd993cb1 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -4058,6 +4058,11 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+         integrated(properties.device_type)
+     }
+ 
++    /// rt's `resolves_depth_alone`.
++    fn resolves_depth_alone(&self) -> bool {
++        self.rt.resolves_depth_alone()
++    }
++
+     /// Yes, as on the Vulkan platform: rt's translator links an OpenCL-mode kernel as Metal does.
+     fn makes_opencl_mode_pipelines(&self) -> bool {
+         true
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 04e6371c710a09de8dcde5c3ce442df17994c8c4..bc50af45430620eb8a4df4be02ac66d2681d70fe 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -86,16 +86,16 @@ use reims_vgpu_graphics::wire::{
+     RGFX_CMD_SHARED_EVENT_NAME, RGFX_CMD_SHARED_EVENT_UNNAME, RGFX_CMD_SHARED_TEXTURE_IMPORT,
+     RGFX_CMD_SHARED_TEXTURE_NAME, RGFX_CMD_SHARED_TEXTURE_UNNAME, RGFX_CMD_TEXTURE_FROM_BUFFER,
+     RGFX_CMD_TILE_RENDER_PIPELINE_CREATE, RGFX_CONTEXT_OBJ_ID_SHIFT,
+-    RGFX_DEVICE_INFO_LARGE_CREATES, RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH, RGFX_DEVICE_INFO_OFFSET,
+-    RGFX_DEVICE_INFO_TILE_PIPELINES, RGFX_DISPLAYS_MAX, RGFX_EVT_COMPLETE,
+-    RGFX_EVT_FUNCTION_POINTER_STATE, RGFX_EVT_ICB_STATE, RGFX_EVT_RATE_MAP_ANSWER,
+-    RGFX_EVT_RATE_MAP_STATE, RGFX_EVT_SAMPLER_STATE, RGFX_EVT_SHARED_TEXTURE,
+-    RGFX_FEATURE_BUFFER_ESCAPED, RGFX_FEATURE_CB_SUBMITTED, RGFX_FEATURE_COMMIT_ORDER,
+-    RGFX_FEATURE_CURSOR_COLOR, RGFX_FEATURE_DISPLAY_COLOR, RGFX_FEATURE_DISPLAY_POWER,
+-    RGFX_FEATURE_DISPLAY_SCALE, RGFX_FEATURE_DOORBELL_ASKS, RGFX_FEATURE_DOORBELL_PAGES,
+-    RGFX_FEATURE_DYNAMIC_LIBRARIES, RGFX_FEATURE_EXT_DISPLAY_RATE, RGFX_FEATURE_EXT_QUEUE_COUNT,
+-    RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES, RGFX_FEATURE_EXT_STOP_REQUEST,
+-    RGFX_FEATURE_EXT_SURFACE_HOLD, RGFX_FEATURE_EXT_TEXTURE_CREATOR,
++    RGFX_DEVICE_INFO_DEPTH_RESOLVES, RGFX_DEVICE_INFO_LARGE_CREATES,
++    RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH, RGFX_DEVICE_INFO_OFFSET, RGFX_DEVICE_INFO_TILE_PIPELINES,
++    RGFX_DISPLAYS_MAX, RGFX_EVT_COMPLETE, RGFX_EVT_FUNCTION_POINTER_STATE, RGFX_EVT_ICB_STATE,
++    RGFX_EVT_RATE_MAP_ANSWER, RGFX_EVT_RATE_MAP_STATE, RGFX_EVT_SAMPLER_STATE,
++    RGFX_EVT_SHARED_TEXTURE, RGFX_FEATURE_BUFFER_ESCAPED, RGFX_FEATURE_CB_SUBMITTED,
++    RGFX_FEATURE_COMMIT_ORDER, RGFX_FEATURE_CURSOR_COLOR, RGFX_FEATURE_DISPLAY_COLOR,
++    RGFX_FEATURE_DISPLAY_POWER, RGFX_FEATURE_DISPLAY_SCALE, RGFX_FEATURE_DOORBELL_ASKS,
++    RGFX_FEATURE_DOORBELL_PAGES, RGFX_FEATURE_DYNAMIC_LIBRARIES, RGFX_FEATURE_EXT_DISPLAY_RATE,
++    RGFX_FEATURE_EXT_QUEUE_COUNT, RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES,
++    RGFX_FEATURE_EXT_STOP_REQUEST, RGFX_FEATURE_EXT_SURFACE_HOLD, RGFX_FEATURE_EXT_TEXTURE_CREATOR,
+     RGFX_FEATURE_FUNCTION_POINTERS, RGFX_FEATURE_GUEST_TIMES, RGFX_FEATURE_HEAP_OVER_PAGES,
+     RGFX_FEATURE_HOST_TIME, RGFX_FEATURE_ICB_SLOTS, RGFX_FEATURE_ICB_SLOTS_IN_PAGES,
+     RGFX_FEATURE_IMPORT_ADDRESSES, RGFX_FEATURE_IMPORT_ADDRESSES_LATER,
+@@ -1421,10 +1421,15 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+             // Whether the host's GPU is an integrated one. Nothing in the guest reads it: the
+             // bundle's `rgfxMetalNameOf` gives every type the same prefix.
+             // Beside it, that ring 0 carries a tile render pipeline's create, and a create larger
+-            // than the ring in parts.
++            // than the ring in parts; and whether a pass resolves the depth of a combined texture
++            // alone.
+             info.integrated = u8::from(gpu_device.is_integrated())
+                 | RGFX_DEVICE_INFO_TILE_PIPELINES
+-                | RGFX_DEVICE_INFO_LARGE_CREATES;
++                | RGFX_DEVICE_INFO_LARGE_CREATES
++                | match gpu_device.resolves_depth_alone() {
++                    true => RGFX_DEVICE_INFO_DEPTH_RESOLVES,
++                    false => 0,
++                };
+             region.write(RGFX_DEVICE_INFO_OFFSET, info.as_bytes());
+             // The host's hardware video, whose codecs the video caps after the device info list
+             // for the guest's video driver, and whose decoders and encoders VideoToolbox's
+diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+index 271c728f80d2c83e9713d4779f79f7b5c9655bc3..0abcda0663c2a62275d0ca06cbb4c8855120f4db 100644
+--- a/crates/reims-vgpu/src/graphics/tests.rs
++++ b/crates/reims-vgpu/src/graphics/tests.rs
+@@ -1090,6 +1090,7 @@ fn the_blob_carries_whether_the_host_s_gpu_is_integrated() {
+     for guest in [GuestArch::X86_64, GuestArch::Arm64] {
+         let every = reims_vgpu_graphics::wire::RGFX_DEVICE_INFO_TILE_PIPELINES
+             | reims_vgpu_graphics::wire::RGFX_DEVICE_INFO_LARGE_CREATES;
++        let every = every | reims_vgpu_graphics::wire::RGFX_DEVICE_INFO_DEPTH_RESOLVES;
+         assert_eq!(blob(guest, true), 1 | every, "{guest:?}");
+         assert_eq!(blob(guest, false), every, "{guest:?}");
+     }
+diff --git a/guest/bundle/src/RgfxCaps.hpp b/guest/bundle/src/RgfxCaps.hpp
+index 14ddb18f3699c5ad19aad783c7915044b99ab370..025d6b9904d9f2d1216987d90c89b13c68ee860a 100644
+--- a/guest/bundle/src/RgfxCaps.hpp
++++ b/guest/bundle/src/RgfxCaps.hpp
+@@ -348,6 +348,13 @@ public:
+ 	{
+ 		return m_valid && (m_info.integrated & RGFX_DEVICE_INFO_LARGE_CREATES) != 0;
+ 	}
++	/// Whether a pass over a combined depth-stencil texture resolves its depth alone, with each
++	/// filter Metal has: the device info's `integrated` holds RGFX_DEVICE_INFO_DEPTH_RESOLVES; no
++	/// from an older host, and with no caps.
++	bool hostResolvesDepthAlone() const
++	{
++		return m_valid && (m_info.integrated & RGFX_DEVICE_INFO_DEPTH_RESOLVES) != 0;
++	}
+ 	/// Takes the kext's answer to the features call (kRgfxAccelMethodFeatures): `kr` its return,
+ 	/// 0 for success, and the `count` words it gave: the device's feature word, the kext's own and
+ 	/// the kext's selector map. True where it gave all three and the map is this bundle's
+diff --git a/guest/bundle/src/RgfxMetalDevice.h b/guest/bundle/src/RgfxMetalDevice.h
+index 3589734e7a0d0640b75668d164d4c6067a675d8d..3fe23aa56bd9aa04f57b5fc4b5240726a4d77129 100644
+--- a/guest/bundle/src/RgfxMetalDevice.h
++++ b/guest/bundle/src/RgfxMetalDevice.h
+@@ -114,6 +114,10 @@ NS_ASSUME_NONNULL_BEGIN
+ /// (RgfxCaps::hostMakesTilePipelines).
+ - (BOOL)rgfxMakesTilePipelines;
+ 
++/// Whether the host resolves the depth of a combined depth-stencil texture inside a pass
++/// (RgfxCaps::hostResolvesDepthAlone; RgfxDepthResolveDevice, which RgfxSeparateDepthStencil asks).
++- (BOOL)rgfxResolvesDepthAlone;
++
+ /// Whether the host carries out barrierAfterQueueStages:beforeStages: as its op: the caps' features
+ /// hold RGFX_FEATURE_QUEUE_BARRIER (RgfxQueueBarrierDevice, which the queues ask as they are made).
+ - (BOOL)rgfxTakesQueueBarriers;
+diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+index 52788e5f364ebdd1623c450c78312efdd6f70a2d..a19752675a95a8f9c5eee4ab9da3a69ccafb4830 100644
+--- a/guest/bundle/src/RgfxMetalDevice.mm
++++ b/guest/bundle/src/RgfxMetalDevice.mm
+@@ -2463,6 +2463,11 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+ 	return _caps.hostMakesTilePipelines();
+ }
+ 
++- (BOOL)rgfxResolvesDepthAlone
++{
++	return _caps.hostResolvesDepthAlone();
++}
++
+ // Whether the host carries out queue barriers as their op (RgfxQueueBarrierDevice): its
+ // QUEUE_BARRIER feature taken.
+ - (BOOL)rgfxTakesQueueBarriers
+diff --git a/guest/bundle/src/RgfxSeparateDepthStencil.h b/guest/bundle/src/RgfxSeparateDepthStencil.h
+index d612d2a12ae5d241b5461bbc61a90d50006973e6..92172391be85a274242ac9b54c178377528bb0f9 100644
+--- a/guest/bundle/src/RgfxSeparateDepthStencil.h
++++ b/guest/bundle/src/RgfxSeparateDepthStencil.h
+@@ -15,8 +15,11 @@
+  * MTLPixelFormatDepth32Float_Stencil8 attachment on render passes that bind two distinct depth
+  * and stencil views: Load copies each requested plane into the combined texture before the pass
+  * begins, and Store or MultisampleResolve copies or resolves each requested plane back into the
+- * client's original textures once the pass ends. Fixed-point depth formats such as Depth16Unorm
+- * are left untouched so depth comparisons never lose fixed-point precision across passes.
++ * client's original textures once the pass ends. A multisampled pass that only resolves its depth
++ * and drops its stencil resolves inside the pass (Min and Max by sample 0 where the host's device
++ * does not resolve depth alone: RgfxDepthResolveDevice), and its depth is copied on, from one
++ * sample. Fixed-point depth formats such as Depth16Unorm are left untouched so depth comparisons
++ * never lose fixed-point precision across passes.
+  */
+ 
+ #ifndef RGFX_SEPARATE_DEPTH_STENCIL_H_
+@@ -31,6 +34,14 @@ NS_ASSUME_NONNULL_BEGIN
+ 
+ @class RgfxSeparateDepthStencil;
+ 
++/// What a device answers of its host for the resolve inside the pass; no from one that does not
++/// implement it.
++@protocol RgfxDepthResolveDevice
++/// Whether the host resolves the depth of a combined depth-stencil texture, with each filter and
++/// its stencil left alone (RgfxCaps::hostResolvesDepthAlone).
++- (BOOL)rgfxResolvesDepthAlone;
++@end
++
+ /// Writes the wire depth and stencil pixel formats for a render or mesh pipeline descriptor,
+ /// unifying valid distinct depth and stencil attachment formats to Depth32Float_Stencil8.
+ void rgfxUnifyDepthStencilFormats(MTLPixelFormat depth, MTLPixelFormat stencil,
+diff --git a/guest/bundle/src/RgfxSeparateDepthStencil.mm b/guest/bundle/src/RgfxSeparateDepthStencil.mm
+index fe9ffc0f7e4c21dd252498e14d27882655c5b171..43c0c4de9e12fd603f362a520b0be2f9b553c4a0 100644
+--- a/guest/bundle/src/RgfxSeparateDepthStencil.mm
++++ b/guest/bundle/src/RgfxSeparateDepthStencil.mm
+@@ -53,6 +53,14 @@ bool canShaderRead(id<MTLTexture> t)
+ 	return [t isKindOfClass:[RgfxTexture class]] && [(RgfxTexture *)t rgfxHostShaderReadable];
+ }
+ 
++// Whether the host resolves the depth of a combined depth-stencil texture and not its stencil
++// (RgfxCaps::hostResolvesDepthAlone).
++bool resolvesDepthAlone(id<MTLDevice> device)
++{
++	return [(id)device respondsToSelector:@selector(rgfxResolvesDepthAlone)] &&
++	       [(id<RgfxDepthResolveDevice>)device rgfxResolvesDepthAlone];
++}
++
+ MTLStoreAction combinedStoreFor(MTLStoreAction action)
+ {
+ 	if (action == MTLStoreActionMultisampleResolve ||
+@@ -78,6 +86,11 @@ void rgfxUnifyDepthStencilFormats(MTLPixelFormat depth, MTLPixelFormat stencil,
+ 
+ @interface RgfxSeparateDepthStencil : NSObject
+ @property(nonatomic, strong) id<MTLTexture> combined;
++/// The single-sample Depth32Float_Stencil8 texture the pass itself resolves its depth into; nil
++/// where the depth is resolved after the pass, from `combined`.
++@property(nonatomic, strong, nullable) id<MTLTexture> resolved;
++/// The stencil's store action in a pass with `resolved`.
++@property(nonatomic, assign) MTLStoreAction droppedStencilStore;
+ @property(nonatomic, assign) NSUInteger width;
+ @property(nonatomic, assign) NSUInteger height;
+ @property(nonatomic, assign) NSUInteger samples;
+@@ -135,12 +148,13 @@ std::mutex &gPoolLock = *new std::mutex();
+ NSMutableArray<id<MTLTexture>> *gFreeTextures = nil;
+ NSMutableArray<id<MTLBuffer>> *gFreeBuffers = nil;
+ std::atomic<bool> gLoggedOnce{false};
++std::atomic<bool> gLoggedSample0{false};
+ 
+ bool matchesCombinedShape(id<MTLTexture> t, id<MTLDevice> device, MTLTextureType type,
+                           NSUInteger width, NSUInteger height, NSUInteger samples,
+-                          NSUInteger layers)
++                          NSUInteger layers, MTLStorageMode storage)
+ {
+-	return t.device == device && t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
++	return t.device == device && t.storageMode == storage && t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
+ 	       t.textureType == type && t.width == width && t.height == height &&
+ 	       t.sampleCount == samples && std::max<NSUInteger>(1, t.arrayLength) == layers;
+ }
+@@ -176,7 +190,8 @@ RgfxDepthStencilCmdScratch *scratchForCommandBuffer(id<MTLCommandBuffer> buffer)
+ }
+ 
+ id<MTLTexture> acquireCombinedTexture(id<MTLCommandBuffer> buffer, NSUInteger width,
+-                                      NSUInteger height, NSUInteger samples, NSUInteger layers)
++                                      NSUInteger height, NSUInteger samples, NSUInteger layers,
++                                      MTLStorageMode storage)
+ {
+ 	id<MTLDevice> device = buffer.device;
+ 	const MTLTextureType type =
+@@ -185,7 +200,7 @@ id<MTLTexture> acquireCombinedTexture(id<MTLCommandBuffer> buffer, NSUInteger wi
+ 	RgfxDepthStencilCmdScratch *s = scratchForCommandBuffer(buffer);
+ 	for (NSUInteger i = 0; i < s.idleTextures.count; i++) {
+ 		id<MTLTexture> cand = s.idleTextures[i];
+-		if (matchesCombinedShape(cand, device, type, width, height, samples, layers)) {
++		if (matchesCombinedShape(cand, device, type, width, height, samples, layers, storage)) {
+ 			[s.idleTextures removeObjectAtIndex:i];
+ 			return cand;
+ 		}
+@@ -194,7 +209,7 @@ id<MTLTexture> acquireCombinedTexture(id<MTLCommandBuffer> buffer, NSUInteger wi
+ 		std::lock_guard<std::mutex> hold(gPoolLock);
+ 		for (NSUInteger i = 0; gFreeTextures != nil && i < gFreeTextures.count; i++) {
+ 			id<MTLTexture> cand = gFreeTextures[i];
+-			if (matchesCombinedShape(cand, device, type, width, height, samples, layers)) {
++			if (matchesCombinedShape(cand, device, type, width, height, samples, layers, storage)) {
+ 				[gFreeTextures removeObjectAtIndex:i];
+ 				return cand;
+ 			}
+@@ -208,8 +223,10 @@ id<MTLTexture> acquireCombinedTexture(id<MTLCommandBuffer> buffer, NSUInteger wi
+ 	td.sampleCount = samples;
+ 	td.arrayLength = layers;
+ 	td.mipmapLevelCount = 1;
+-	td.storageMode = MTLStorageModePrivate;
+-	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++	td.storageMode = storage;
++	td.usage = storage == MTLStorageModeMemoryless
++	               ? MTLTextureUsageRenderTarget
++	               : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+ 	return [device newTextureWithDescriptor:td];
+ }
+ 
+@@ -951,8 +968,51 @@ MTLRenderPassDescriptor *rgfxSeparateDepthStencilPrepare(
+ 		return nil;
+ 	}
+ 
+-	id<MTLTexture> combined = acquireCombinedTexture(buffer, width, height, samples, layers);
++	// A pass that only resolves its depth and drops its stencil resolves inside the pass: Vulkan
++	// resolves into a texture of the attachment's own format alone
++	// (VUID-VkRenderingAttachmentInfo-imageView-06865), so into a Depth32Float_Stencil8 one of one
++	// sample, whose depth is copied to the client's texture afterwards. The multisampled texels are
++	// then needed by nobody once the pass ends. Where the host's device resolves no depth without
++	// its stencil, the stencil is resolved beside it, into the same texture and to no use. Both
++	// then need one mode, and sample 0 is the only one each device has for both.
++	//
++	// SHORTCUT: there Min and Max take sample 0 too, which differs from them only in the pixels
++	// an edge crosses, by which of the pixel's own samples is kept. Exact is the resolve after the
++	// pass, at the cost of storing the multisampled depth and reading all of it again; or a last
++	// draw inside the pass that reads the four samples and writes their extreme to each of them,
++	// which needs the host to read its depth attachment in place.
++	//
++	// An action the encoder sets late (Unknown) keeps the resolve after the pass.
++	id<MTLTexture> resolveTex = dep.resolveTexture;
++	const bool depthAlone = resolvesDepthAlone(buffer.device);
++	const bool inPass = samples > 1 && dep.storeAction == MTLStoreActionMultisampleResolve &&
++	                    st.storeAction == MTLStoreActionDontCare &&
++	                    dep.depthResolveFilter <= MTLMultisampleDepthResolveFilterMax &&
++	                    [resolveTex isKindOfClass:[RgfxTexture class]] &&
++	                    isDepthFormat(resolveTex.pixelFormat) &&
++	                    resolveTex.textureType != MTLTextureType3D && resolveTex.sampleCount == 1 &&
++	                    dep.resolveDepthPlane == 0 &&
++	                    dep.resolveLevel < resolveTex.mipmapLevelCount &&
++	                    dep.resolveSlice + layers <= sliceCountOf(resolveTex);
++	// A Load copies the client's texels in before the pass, which a Memoryless texture cannot hold.
++	const bool memoryless = inPass && dep.loadAction != MTLLoadActionLoad &&
++	                        st.loadAction != MTLLoadActionLoad &&
++	                        [buffer.device supportsFamily:MTLGPUFamilyApple1];
++	id<MTLTexture> resolved = nil;
++	if (inPass) {
++		resolved = acquireCombinedTexture(buffer, width, height, 1, layers, MTLStorageModePrivate);
++		if (resolved == nil) {
++			rgfxLogLine(@"RGFX: could not allocate the resolved Depth32Float_Stencil8 texture "
++			            @"(%lux%lu)", (unsigned long)width, (unsigned long)height);
++			return nil;
++		}
++	}
++
++	id<MTLTexture> combined =
++	    acquireCombinedTexture(buffer, width, height, samples, layers,
++	                           memoryless ? MTLStorageModeMemoryless : MTLStorageModePrivate);
+ 	if (combined == nil) {
++		recycleCombinedTexture(buffer, resolved);
+ 		rgfxLogLine(@"RGFX: could not allocate combined Depth32Float_Stencil8 attachment (%lux%lu)",
+ 		            (unsigned long)width, (unsigned long)height);
+ 		return nil;
+@@ -960,15 +1020,25 @@ MTLRenderPassDescriptor *rgfxSeparateDepthStencilPrepare(
+ 
+ 	if (!gLoggedOnce.exchange(true, std::memory_order_release))
+ 		rgfxLogLine(@"RGFX: unifying separate depth (%lu) and stencil (%lu) attachments (%lux%lu, "
+-		            @"%lux)",
++		            @"%lux), store actions %lu and %lu, depth resolved %@",
+ 		            (unsigned long)depTex.pixelFormat, (unsigned long)stTex.pixelFormat,
+-		            (unsigned long)width, (unsigned long)height, (unsigned long)samples);
++		            (unsigned long)width, (unsigned long)height, (unsigned long)samples,
++		            (unsigned long)dep.storeAction, (unsigned long)st.storeAction,
++		            inPass ? @"in the pass" : @"after the pass or not at all");
++
++	if (inPass && !depthAlone &&
++	    dep.depthResolveFilter != MTLMultisampleDepthResolveFilterSample0 &&
++	    !gLoggedSample0.exchange(true, std::memory_order_release))
++		rgfxLogLine(@"RGFX: a depth resolve by %@ takes sample 0: the host resolves a depth only with "
++		            @"its stencil",
++		            dep.depthResolveFilter == MTLMultisampleDepthResolveFilterMin ? @"Min" : @"Max");
+ 
+ 	if (dep.loadAction == MTLLoadActionLoad) {
+ 		for (NSUInteger l = 0; l < layers; l++) {
+ 			if (!copyDepthPlane(buffer, depTex, dep.level, dep.slice + l, combined, 0, l, width,
+ 			                    height, samples)) {
+ 				recycleCombinedTexture(buffer, combined);
++				recycleCombinedTexture(buffer, resolved);
+ 				rgfxLogLine(@"RGFX: separate depth Load transfer failed (%lux%lu, %lux)",
+ 				            (unsigned long)width, (unsigned long)height, (unsigned long)samples);
+ 				return nil;
+@@ -980,6 +1050,7 @@ MTLRenderPassDescriptor *rgfxSeparateDepthStencilPrepare(
+ 			if (!copyStencilPlane(buffer, stTex, st.level, st.slice + l, combined, 0, l, width,
+ 			                      height, samples)) {
+ 				recycleCombinedTexture(buffer, combined);
++				recycleCombinedTexture(buffer, resolved);
+ 				rgfxLogLine(@"RGFX: separate stencil Load transfer failed (%lux%lu, %lux)",
+ 				            (unsigned long)width, (unsigned long)height, (unsigned long)samples);
+ 				return nil;
+@@ -989,6 +1060,7 @@ MTLRenderPassDescriptor *rgfxSeparateDepthStencilPrepare(
+ 
+ 	RgfxSeparateDepthStencil *record = [RgfxSeparateDepthStencil new];
+ 	record.combined = combined;
++	record.resolved = resolved;
+ 	record.width = width;
+ 	record.height = height;
+ 	record.samples = samples;
+@@ -1016,11 +1088,12 @@ MTLRenderPassDescriptor *rgfxSeparateDepthStencilPrepare(
+ 	draw.depthAttachment.level = 0;
+ 	draw.depthAttachment.slice = 0;
+ 	draw.depthAttachment.depthPlane = 0;
+-	draw.depthAttachment.resolveTexture = nil;
++	draw.depthAttachment.resolveTexture = resolved;
+ 	draw.depthAttachment.resolveLevel = 0;
+ 	draw.depthAttachment.resolveSlice = 0;
+ 	draw.depthAttachment.resolveDepthPlane = 0;
+-	draw.depthAttachment.storeAction = combinedStoreFor(dep.storeAction);
++	draw.depthAttachment.storeAction =
++	    inPass ? MTLStoreActionMultisampleResolve : combinedStoreFor(dep.storeAction);
+ 
+ 	draw.stencilAttachment.texture = combined;
+ 	draw.stencilAttachment.level = 0;
+@@ -1031,12 +1104,32 @@ MTLRenderPassDescriptor *rgfxSeparateDepthStencilPrepare(
+ 	draw.stencilAttachment.resolveSlice = 0;
+ 	draw.stencilAttachment.resolveDepthPlane = 0;
+ 	draw.stencilAttachment.storeAction = combinedStoreFor(st.storeAction);
++	if (inPass && !depthAlone) {
++		draw.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
++		draw.stencilAttachment.resolveTexture = resolved;
++		draw.stencilAttachment.stencilResolveFilter = MTLMultisampleStencilResolveFilterSample0;
++		draw.stencilAttachment.storeAction = MTLStoreActionMultisampleResolve;
++	}
++	record.droppedStencilStore = draw.stencilAttachment.storeAction;
+ 	return draw;
+ }
+ 
++// A pass that resolves its depth itself keeps its store actions: Metal lets an encoder set one only
++// where the descriptor left it Unknown, which such a pass's does not.
++static void noteLateStore(MTLStoreAction held, MTLStoreAction asked, const char *plane)
++{
++	if (asked != held)
++		rgfxLogLine(@"RGFX: separate %s store action %lu set late over the descriptor's %lu, not "
++		            @"taken", plane, (unsigned long)asked, (unsigned long)held);
++}
++
+ MTLStoreAction rgfxSeparateDepthStencilSetDepthStore(RgfxSeparateDepthStencil *stores,
+                                                      MTLStoreAction action)
+ {
++	if (stores.resolved != nil) {
++		noteLateStore(stores.depthStoreAction, action, "depth");
++		return MTLStoreActionMultisampleResolve;
++	}
+ 	if (stores != nil)
+ 		stores.depthStoreAction = action;
+ 	return combinedStoreFor(action);
+@@ -1045,6 +1138,10 @@ MTLStoreAction rgfxSeparateDepthStencilSetDepthStore(RgfxSeparateDepthStencil *s
+ MTLStoreAction rgfxSeparateDepthStencilSetStencilStore(RgfxSeparateDepthStencil *stores,
+                                                        MTLStoreAction action)
+ {
++	if (stores.resolved != nil) {
++		noteLateStore(stores.stencilStoreAction, action, "stencil");
++		return stores.droppedStencilStore;
++	}
+ 	if (stores != nil)
+ 		stores.stencilStoreAction = action;
+ 	return combinedStoreFor(action);
+@@ -1076,7 +1173,11 @@ bool rgfxSeparateDepthStencilStore(id<RgfxTurnBuffer> buffer, RgfxSeparateDepthS
+ 	}
+ 	if (samples > 1 && stores.depthResolveTexture != nil &&
+ 	    (da == MTLStoreActionMultisampleResolve || dBoth)) {
+-		for (NSUInteger l = 0; l < layers; l++)
++		for (NSUInteger l = 0; l < layers && stores.resolved != nil; l++)
++			note(drawDepthPass(buffer, stores.resolved, 0, l, stores.depthResolveTexture,
++			                   stores.depthResolveLevel, stores.depthResolveSlice + l, width,
++			                   height, @"rgfx_ds_copy_2d", 1, nullptr, 0), "depth", "Resolve", l);
++		for (NSUInteger l = 0; l < layers && stores.resolved == nil; l++)
+ 			note(resolveDepthPlane(buffer, combined, l, stores.depthResolveTexture,
+ 			                       stores.depthResolveLevel, stores.depthResolveSlice + l,
+ 			                       width, height, stores.depthResolveFilter), "depth", "Resolve", l);
+@@ -1100,6 +1201,8 @@ bool rgfxSeparateDepthStencilStore(id<RgfxTurnBuffer> buffer, RgfxSeparateDepthS
+ 	}
+ 
+ 	recycleCombinedTexture(buffer, combined);
++	recycleCombinedTexture(buffer, stores.resolved);
+ 	stores.combined = nil;
++	stores.resolved = nil;
+ 	return ok;
+ }
+diff --git a/guest/bundle/tests/serializer_tests.cpp b/guest/bundle/tests/serializer_tests.cpp
+index 3eaadc7292fdc53dd7f2af47e1c4e499882c446b..5ec3142f9f8d3f41d65b3e2488420800c609f958 100644
+--- a/guest/bundle/tests/serializer_tests.cpp
++++ b/guest/bundle/tests/serializer_tests.cpp
+@@ -1140,6 +1140,11 @@ void test_metal_names()
+ 	info.integrated = RGFX_DEVICE_INFO_LARGE_CREATES;
+ 	RgfxCaps large;
+ 	CHECK(large.load(info) && large.hostTakesLargeCreates() && !large.hostMakesTilePipelines());
++	CHECK(!large.hostResolvesDepthAlone() && !none.hostResolvesDepthAlone());
++	info.integrated = RGFX_DEVICE_INFO_DEPTH_RESOLVES;
++	RgfxCaps resolves;
++	CHECK(resolves.load(info) && resolves.hostResolvesDepthAlone() &&
++	      !resolves.hostTakesLargeCreates());
+ 	info.version = RGFX_DEVICE_INFO_VERSION + 1;
+ 	RgfxCaps refused;
+ 	CHECK(!refused.load(info) && !refused.hostIntegrated() && !refused.hostMakesTilePipelines());
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index c1e4f8ecc67afd59c0eec910c15067d112273396..cef03bbde646456dd47b04236c88dd5e6cbd6123 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -510,6 +510,7 @@ int rgfxPoolLessDies(const char *name);
+ @property(nonatomic, assign) BOOL refuseCombined;
+ @property(nonatomic, assign) BOOL refuseBuffers;
+ @property(nonatomic, assign) BOOL refusePipelines;
++@property(nonatomic, assign) BOOL rgfxResolvesDepthAlone;
+ @property(nonatomic, assign) NSUInteger refusedCreates;
+ - (BOOL)supportsFamily:(MTLGPUFamily)family;
+ - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount;
+@@ -27132,6 +27133,196 @@ void test_separate_depth_stencil_transfers()
+ 	}
+ }
+ 
++// A 4x pass that only resolves its depth and drops its stencil resolves inside the pass into a
++// one-sample combined texture, and one draw copies that texture's depth into the client's: with no
++// stencil resolve where the host resolves depth alone, by each filter, and else beside the stencil's
++// by sample 0. The multisampled texture is Memoryless where no Load copies into it. Every other pass
++// stores the multisampled texture and resolves from it after the pass.
++void test_separate_depth_resolved_in_the_pass()
++{
++	enum class How { InPass, After };
++	struct Case {
++		bool alone;
++		MTLMultisampleDepthResolveFilter filter;
++		MTLLoadAction depthLoad;
++		MTLStoreAction depthStore, stencilStore;
++		NSUInteger layers;
++		bool parallel;
++		How how;
++	};
++	constexpr auto kSample0 = MTLMultisampleDepthResolveFilterSample0;
++	constexpr auto kMin = MTLMultisampleDepthResolveFilterMin;
++	constexpr auto kMax = MTLMultisampleDepthResolveFilterMax;
++	constexpr auto kClear = MTLLoadActionClear;
++	constexpr auto kResolve = MTLStoreActionMultisampleResolve;
++	constexpr auto kDrop = MTLStoreActionDontCare;
++	const Case cases[] = {
++	    {true, kSample0, kClear, kResolve, kDrop, 1, false, How::InPass},
++	    {true, kMin, MTLLoadActionDontCare, kResolve, kDrop, 1, true, How::InPass},
++	    {true, kMax, kClear, kResolve, kDrop, 2, false, How::InPass},
++	    {false, kSample0, kClear, kResolve, kDrop, 1, false, How::InPass},
++	    {false, kSample0, kClear, kResolve, kDrop, 2, true, How::InPass},
++	    {true, kSample0, MTLLoadActionLoad, kResolve, kDrop, 1, false, How::InPass},
++	    // Taken by sample 0.
++	    {false, kMin, kClear, kResolve, kDrop, 2, false, How::InPass},
++	    {false, kMax, kClear, kResolve, kDrop, 1, false, How::InPass},
++	    {true, kSample0, kClear, MTLStoreActionStoreAndMultisampleResolve, kDrop, 1, false,
++	     How::After},
++	    {true, kSample0, kClear, MTLStoreActionUnknown, kDrop, 1, false, How::After},
++	    {true, kSample0, kClear, kResolve, MTLStoreActionStore, 1, false, How::After},
++	};
++	for (const Case &c : cases) {
++		Fixture fx(0x40000);
++		TestRing &submit = *new TestRing(0x40000);
++		submit.setConsumerIdle(1);
++		RgfxRingWriter &writer = *new RgfxRingWriter(submit.base(), submit.dataSize, 1,
++		                                             TestRing::doorbell, nullptr);
++		RgfxSepDsTestDevice *dev = [RgfxSepDsTestDevice new];
++		dev.ser = &fx.ser;
++		dev.rgfxResolvesDepthAlone = c.alone;
++		RgfxCommandQueue *queue = [RgfxCommandQueue queueWithSubmitRing:&writer
++		                                                   submitOffset:0
++		                                                 completeOffset:0
++		                                               completeDataSize:0
++		                                                            ids:&fx.ids
++		                                                       maxCount:0
++		                                                         device:(id<MTLDevice>)dev
++		                                                     serializer:&fx.ser];
++		CHECK(queue != nil);
++		auto texture = [&](MTLPixelFormat format, NSUInteger samples) {
++			MTLTextureDescriptor *d = [MTLTextureDescriptor new];
++			d.textureType = samples > 1
++			                    ? (c.layers > 1 ? MTLTextureType2DMultisampleArray
++			                                    : MTLTextureType2DMultisample)
++			                    : (c.layers > 1 ? MTLTextureType2DArray : MTLTextureType2D);
++			d.pixelFormat = format;
++			d.width = 40;
++			d.height = 24;
++			d.sampleCount = samples;
++			d.arrayLength = c.layers;
++			d.storageMode = MTLStorageModePrivate;
++			d.usage = MTLTextureUsageRenderTarget;
++			return (RgfxTexture *)[dev newTextureWithDescriptor:d];
++		};
++		RgfxTexture *depth = texture(MTLPixelFormatDepth32Float, 4);
++		RgfxTexture *stencil = texture(MTLPixelFormatStencil8, 4);
++		RgfxTexture *into = texture(MTLPixelFormatDepth32Float, 1);
++		CHECK(depth != nil && stencil != nil && into != nil);
++		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++		if (c.layers > 1)
++			rp.renderTargetArrayLength = c.layers;
++		rp.depthAttachment.texture = depth;
++		rp.depthAttachment.loadAction = c.depthLoad;
++		rp.depthAttachment.storeAction = c.depthStore;
++		rp.depthAttachment.resolveTexture = into;
++		rp.depthAttachment.depthResolveFilter = c.filter;
++		rp.stencilAttachment.texture = stencil;
++		rp.stencilAttachment.loadAction = MTLLoadActionClear;
++		rp.stencilAttachment.storeAction = c.stencilStore;
++		id<MTLCommandBuffer> cb = [queue commandBuffer];
++		if (c.parallel) {
++			id<MTLParallelRenderCommandEncoder> enc =
++			    [cb parallelRenderCommandEncoderWithDescriptor:rp];
++			CHECK(enc != nil);
++			[[enc renderCommandEncoder] endEncoding];
++			[enc endEncoding];
++		} else {
++			id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
++			CHECK(enc != nil);
++			if (c.depthStore == MTLStoreActionUnknown)
++				[enc setDepthStoreAction:MTLStoreActionMultisampleResolve];
++			[enc endEncoding];
++		}
++		[cb commit];
++		// The caller's descriptor is its own.
++		CHECK(rp.depthAttachment.texture == depth && rp.depthAttachment.resolveTexture == into &&
++		      rp.depthAttachment.storeAction == c.depthStore);
++
++		uint64_t multisampled = 0, single = 0;
++		std::map<uint64_t, uint64_t> parents;
++		RgfxMsgHeader h = {};
++		std::vector<uint8_t> bytes;
++		while (fx.ring.next(&h, &bytes)) {
++			if (h.type == RGFX_CMD_TEXTURE_VIEW) {
++				RgfxTextureView view = {};
++				std::memcpy(&view, bytes.data(), sizeof(view));
++				parents[view.obj_id] = view.parent_obj_id;
++				continue;
++			}
++			if (h.type != RGFX_CMD_TEXTURE_CREATE)
++				continue;
++			RgfxTextureCreate made = {};
++			std::memcpy(&made, bytes.data(), sizeof(made));
++			if (made.desc.pixel_format !=
++			    static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8))
++				continue;
++			CHECK(made.desc.width == 40 && made.desc.height == 24 &&
++			      made.desc.array_length == c.layers);
++			const bool memoryless = c.how == How::InPass && c.depthLoad != MTLLoadActionLoad;
++			if (made.desc.sample_count == 4) {
++				CHECK(multisampled == 0);
++				multisampled = made.obj_id;
++				CHECK(((made.desc.options >> 4) & 0xf) ==
++				      (memoryless ? MTLStorageModeMemoryless : MTLStorageModePrivate));
++			} else {
++				CHECK(single == 0 && ((made.desc.options >> 4) & 0xf) == MTLStorageModePrivate);
++				single = made.obj_id;
++			}
++		}
++		CHECK(multisampled != 0 && (single != 0) == (c.how == How::InPass));
++
++		CHECK(submit.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER);
++		RgfxCommandBuffer head = {};
++		std::memcpy(&head, bytes.data(), sizeof(head));
++		OpWalk walk(bytes.data() + RGFX_COMMAND_BUFFER_OPS_OFFSET, head.op_bytes);
++		unsigned passes = 0, copies = 0;
++		bool copying = false;
++		while (!walk.done()) {
++			uint16_t tag = 0;
++			uint32_t len = 0;
++			const uint8_t *body = nullptr;
++			size_t bodyLen = 0;
++			CHECK(walk.next(&tag, &len, &body, &bodyLen));
++			if (tag == RGFX_OP_ENCODER_BEGIN_RENDER) {
++				RgfxRenderPassDesc p = {};
++				std::memcpy(&p, body, sizeof(p));
++				copying = p.depth.texture_obj_id == into.rgfxObjId;
++				if (p.stencil.texture_obj_id != multisampled) {
++					// A copy: the Load into the multisampled texture, the Store out of it, or the
++					// resolve's.
++					CHECK(copying || c.depthLoad == MTLLoadActionLoad ||
++					      c.depthStore == MTLStoreActionStoreAndMultisampleResolve);
++					if (copying)
++						CHECK(p.depth.slice == copies && p.depth.store_action == MTLStoreActionStore);
++					continue;
++				}
++				passes++;
++				CHECK(p.depth.texture_obj_id == multisampled);
++				if (c.how == How::After) {
++					CHECK(p.depth.resolve_texture_obj_id == RGFX_OBJ_NONE &&
++					      p.stencil.resolve_texture_obj_id == RGFX_OBJ_NONE);
++					continue;
++				}
++				CHECK(p.depth.resolve_texture_obj_id == single && p.depth.resolve_slice == 0 &&
++				      p.depth.depth_resolve_filter == (c.alone ? c.filter : kSample0) &&
++				      p.depth.store_action == MTLStoreActionMultisampleResolve);
++				CHECK(p.stencil.resolve_texture_obj_id == (c.alone ? RGFX_OBJ_NONE : single) &&
++				      p.stencil.store_action == (c.alone ? MTLStoreActionDontCare
++				                                         : MTLStoreActionMultisampleResolve));
++			} else if (tag == RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE && copying) {
++				RgfxOpSetFragmentTexture bound = {};
++				std::memcpy(&bound, body, sizeof(bound));
++				const auto parent = parents.find(bound.texture_obj_id);
++				const uint64_t from =
++				    parent == parents.end() ? bound.texture_obj_id : parent->second;
++				CHECK(from == (c.how == How::InPass ? single : multisampled));
++				copies++;
++			}
++		}
++		CHECK(passes == 1 && copies == c.layers);
++	}
++}
++
+ // Required scratch work fails encoder creation, rather than submitting the original separate
+ // views against a combined pipeline. These failures reach the real command-buffer entry points.
+ void test_separate_depth_stencil_failures()
+@@ -27616,6 +27807,7 @@ int main(int argc, char **argv)
+ 		test_binds_note_shadow_writes();
+ 		test_block_call();
+ 		test_separate_depth_stencil_transfers();
++		test_separate_depth_resolved_in_the_pass();
+ 		test_separate_depth_stencil_failures();
+ 		test_log_lines_stay_off_stderr();
+ 		rgfxProtocolTests(argv[0]); // tests/protocol_tests.mm

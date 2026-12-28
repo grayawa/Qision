@@ -1,0 +1,800 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:49:13 +0800
+Subject: [PATCH] graphics: take a pipeline create larger than the control ring
+
+A pipeline create carries a 48-byte record, names and constants for each of
+its functions and of every function they link. visionOS's surface materials
+link about two hundred, for 43 to 55 KB, over the control ring's 32 KB, so
+the bundle answered nil for those pipelines in every boot and the host never
+saw them.
+
+The bundle now hands over a create of up to 64 KB (RGFX_PIPELINE_CREATE_MAX)
+whole, and whoever posts it puts one larger than the ring there in parts
+(PIPELINE_CREATE_PART), one after another. The host puts them together and
+carries the create out at the last part, so it is the same message, with the
+same kept answers and keys, as one that came whole.
+
+The device info says that such a create is taken
+(RGFX_DEVICE_INFO_LARGE_CREATES, bit 2 of `integrated`). A newer bundle on an
+older host refuses it by name and size, as before.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/reims-vgpu-graphics/cbindgen.toml      |   1 +
+ .../include/reims_graphics_wire.h             |  39 +++-
+ .../include/reims_graphics_wire_sizes.h       |   1 +
+ crates/reims-vgpu-graphics/src/wire.rs        |  41 +++-
+ crates/reims-vgpu-graphics/tests/header.rs    |   6 +
+ crates/reims-vgpu/src/graphics.rs             |  59 +++--
+ .../reims-vgpu/src/graphics/create_parts.rs   | 220 ++++++++++++++++++
+ crates/reims-vgpu/src/graphics/decode/fuzz.rs |  67 +++---
+ crates/reims-vgpu/src/graphics/tests.rs       |  65 +++++-
+ guest/bundle/src/RgfxCaps.hpp                 |   7 +
+ guest/bundle/src/RgfxMetalDevice.mm           |   3 +-
+ guest/bundle/tests/serializer_tests.cpp       |   4 +
+ 12 files changed, 455 insertions(+), 58 deletions(-)
+ create mode 100644 crates/reims-vgpu/src/graphics/create_parts.rs
+
+diff --git a/crates/reims-vgpu-graphics/cbindgen.toml b/crates/reims-vgpu-graphics/cbindgen.toml
+index e8a463cd5858a3390298432339c646f01f3987cc..9cb0d10e95cc258a6d01d28e2d4436c1798ba843 100644
+--- a/crates/reims-vgpu-graphics/cbindgen.toml
++++ b/crates/reims-vgpu-graphics/cbindgen.toml
+@@ -286,6 +286,7 @@ include = [
+     "RgfxPagesAnswer",
+     "RgfxPagesBufferAddress",
+     "RgfxPipelineAnswersQuery",
++    "RgfxPipelineCreatePart",
+     "RgfxPipelineLibrary",
+     "RgfxPipelineReflection",
+     "RgfxPointerLook",
+diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+index a42a42038396fec7e4c001daa8ba20beccffbe20..014ef20a6d88695409f9a53c08571dd9dead6b10 100644
+--- a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
++++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+@@ -2833,6 +2833,18 @@
+ // message as one it does not know, and a guest that finds it clear sends none.
+ #define RGFX_CMD_TILE_RENDER_PIPELINE_CREATE 579
+ 
++// Command `PIPELINE_CREATE_PART` ([`RgfxPipelineCreatePart`]): one part of a pipeline create that
++// is larger than the control ring's byte ring, on ring 0 from whoever posts the guest's creates
++// (the accelerator kext, or the process that does its part), where the guest was told that such a
++// create is taken ([`RGFX_DEVICE_INFO_LARGE_CREATES`]). The host carries the create out at its last
++// part, as if it had come whole there, and answers it alone. A process's own message of this type
++// is refused: a create goes to its poster whole.
++#define RGFX_CMD_PIPELINE_CREATE_PART 580
++
++// The most bytes of a pipeline create, whole: what a guest told of
++// [`RGFX_DEVICE_INFO_LARGE_CREATES`] may send, and what the parts of one add up to.
++#define RGFX_PIPELINE_CREATE_MAX 65536
++
+ // `CONTEXT_CLOSE` ([`RgfxContextClose`]), on ring 0 from the accelerator kext: the process that
+ // held context `context` closed the device or died. The host ends the context's command queues
+ // and drops every object whose id lies in its range ([`RGFX_CONTEXT_OBJ_ID_SHIFT`]), then answers
+@@ -3787,6 +3799,12 @@
+ // `supportsTileShaders` answers, which is the lane's own (no).
+ #define RGFX_DEVICE_INFO_TILE_PIPELINES (1 << 1)
+ 
++// [`RgfxDeviceInfo::integrated`], bit 2: a pipeline create of up to
++// [`RGFX_PIPELINE_CREATE_MAX`] bytes is taken, larger than the control ring, which its poster puts
++// there in parts ([`RGFX_CMD_PIPELINE_CREATE_PART`]). Where it is clear, a create that does not fit
++// the ring fails in the guest, with its size.
++#define RGFX_DEVICE_INFO_LARGE_CREATES (1 << 2)
++
+ // The most bytes of a device name [`RgfxDeviceInfo`] carries: Vulkan's
+ // `VK_MAX_PHYSICAL_DEVICE_NAME_SIZE`, so no host GPU's name is cut short.
+ #define RGFX_DEVICE_NAME_LEN 256
+@@ -5554,12 +5572,13 @@ typedef struct {
+   // the sampler's [`RgfxSamplerCreateExt`]; 0 from every other host, which wrote it as zero.
+   // No host writes it yet.
+   uint8_t sampler_reduction_support;
+-  // Two answers, 0 from a host older than each. Bit 0: the host's GPU is an integrated one, as
++  // Three answers, 0 from a host older than each. Bit 0: the host's GPU is an integrated one, as
+   // its platform answers: on the Vulkan platform, where its driver reports the physical
+   // device's type as `INTEGRATED_GPU`; 0 for every other type (discrete, virtual, CPU, other).
+   // Nothing in the guest reads it: an x86-64 guest's Metal device gives every type of GPU the
+   // same name prefix. Bit 1, [`RGFX_DEVICE_INFO_TILE_PIPELINES`]: the host makes tile render
+-  // pipelines.
++  // pipelines. Bit 2, [`RGFX_DEVICE_INFO_LARGE_CREATES`]: it takes a pipeline create larger
++  // than the control ring.
+   uint8_t integrated;
+   // The bytes the host's GPU aligns the offset and rows of a linear BGRA8 image to, to make
+   // one over a surface's bytes in place there, where the host offers the surfaces' pages
+@@ -9193,6 +9212,22 @@ typedef struct {
+   uint32_t color_pixel_formats[8];
+ } RgfxTileRenderPipelineCreate;
+ 
++// `PIPELINE_CREATE_PART`: the bytes of a pipeline create from `offset` on, which follow this head
++// to the message's end: the parts of a create come in their order, each on from the last, the
++// first at 0. Put together they are the create's message, its header with the seqno every part's
++// header has too. A part that does not go on from the last, or of a create of another length, is
++// refused with what came before it.
++typedef struct {
++  // [`RGFX_CMD_PIPELINE_CREATE_PART`].
++  RgfxMsgHeader header;
++  // The new pipeline's guest-picked id.
++  uint64_t obj_id;
++  // The whole create's length in bytes, a multiple of 8.
++  uint32_t total;
++  // Where this part's bytes lie in it.
++  uint32_t offset;
++} RgfxPipelineCreatePart;
++
+ // One `Managed` buffer an [`RGFX_OP_UPLOADS_WRITTEN`] names, and the bytes its command buffer
+ // wrote there from its start.
+ typedef struct {
+diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h
+index 6fc8416e927f639e8dab8493bc671645f153063b..2dac4472faa847d8db36ce2a8840131d82026a47 100644
+--- a/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h
++++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h
+@@ -359,6 +359,7 @@ RGFX_WIRE_SIZE(RgfxTextureFromIOSurface, 120)
+ RGFX_WIRE_SIZE(RgfxTextureReplaceRegion, 56)
+ RGFX_WIRE_SIZE(RgfxTextureView, 72)
+ RGFX_WIRE_SIZE(RgfxTileRenderPipelineCreate, 128)
++RGFX_WIRE_SIZE(RgfxPipelineCreatePart, 32)
+ RGFX_WIRE_SIZE(RgfxUploadWritten, 16)
+ RGFX_WIRE_SIZE(RgfxVblank, 40)
+ RGFX_WIRE_SIZE(RgfxVertexAttribute, 16)
+diff --git a/crates/reims-vgpu-graphics/src/wire.rs b/crates/reims-vgpu-graphics/src/wire.rs
+index b352a499cf84ae4cc43c482945d646eb329be743..e345da7ea1fc8079620e4824bceaa85e46a9c289 100644
+--- a/crates/reims-vgpu-graphics/src/wire.rs
++++ b/crates/reims-vgpu-graphics/src/wire.rs
+@@ -1609,6 +1609,16 @@ pub const RGFX_CMD_SHARED_TEXTURE_UNNAME: u32 = 0x241;
+ /// drops it, as a render pipeline. A host whose device info does not set the bit refuses the
+ /// message as one it does not know, and a guest that finds it clear sends none.
+ pub const RGFX_CMD_TILE_RENDER_PIPELINE_CREATE: u32 = 0x243;
++/// Command `PIPELINE_CREATE_PART` ([`RgfxPipelineCreatePart`]): one part of a pipeline create that
++/// is larger than the control ring's byte ring, on ring 0 from whoever posts the guest's creates
++/// (the accelerator kext, or the process that does its part), where the guest was told that such a
++/// create is taken ([`RGFX_DEVICE_INFO_LARGE_CREATES`]). The host carries the create out at its last
++/// part, as if it had come whole there, and answers it alone. A process's own message of this type
++/// is refused: a create goes to its poster whole.
++pub const RGFX_CMD_PIPELINE_CREATE_PART: u32 = 0x244;
++/// The most bytes of a pipeline create, whole: what a guest told of
++/// [`RGFX_DEVICE_INFO_LARGE_CREATES`] may send, and what the parts of one add up to.
++pub const RGFX_PIPELINE_CREATE_MAX: u32 = 0x1_0000;
+ 
+ /// `CONTEXT_CLOSE` ([`RgfxContextClose`]), on ring 0 from the accelerator kext: the process that
+ /// held context `context` closed the device or died. The host ends the context's command queues
+@@ -5452,6 +5462,11 @@ pub const RGFX_DEVICE_INFO_VERSION: u32 = 3;
+ /// makes a tile render pipeline a process asks for with it, whatever its
+ /// `supportsTileShaders` answers, which is the lane's own (no).
+ pub const RGFX_DEVICE_INFO_TILE_PIPELINES: u8 = 1 << 1;
++/// [`RgfxDeviceInfo::integrated`], bit 2: a pipeline create of up to
++/// [`RGFX_PIPELINE_CREATE_MAX`] bytes is taken, larger than the control ring, which its poster puts
++/// there in parts ([`RGFX_CMD_PIPELINE_CREATE_PART`]). Where it is clear, a create that does not fit
++/// the ring fails in the guest, with its size.
++pub const RGFX_DEVICE_INFO_LARGE_CREATES: u8 = 1 << 2;
+ 
+ /// The most bytes of a device name [`RgfxDeviceInfo`] carries: Vulkan's
+ /// `VK_MAX_PHYSICAL_DEVICE_NAME_SIZE`, so no host GPU's name is cut short.
+@@ -5588,12 +5603,13 @@ pub struct RgfxDeviceInfo {
+     /// the sampler's [`RgfxSamplerCreateExt`]; 0 from every other host, which wrote it as zero.
+     /// No host writes it yet.
+     pub sampler_reduction_support: u8,
+-    /// Two answers, 0 from a host older than each. Bit 0: the host's GPU is an integrated one, as
++    /// Three answers, 0 from a host older than each. Bit 0: the host's GPU is an integrated one, as
+     /// its platform answers: on the Vulkan platform, where its driver reports the physical
+     /// device's type as `INTEGRATED_GPU`; 0 for every other type (discrete, virtual, CPU, other).
+     /// Nothing in the guest reads it: an x86-64 guest's Metal device gives every type of GPU the
+     /// same name prefix. Bit 1, [`RGFX_DEVICE_INFO_TILE_PIPELINES`]: the host makes tile render
+-    /// pipelines.
++    /// pipelines. Bit 2, [`RGFX_DEVICE_INFO_LARGE_CREATES`]: it takes a pipeline create larger
++    /// than the control ring.
+     pub integrated: u8,
+     /// The bytes the host's GPU aligns the offset and rows of a linear BGRA8 image to, to make
+     /// one over a surface's bytes in place there, where the host offers the surfaces' pages
+@@ -6422,6 +6438,26 @@ pub struct RgfxTileRenderPipelineCreate {
+     pub color_pixel_formats: [u32; 8],
+ }
+ 
++/// `PIPELINE_CREATE_PART`: the bytes of a pipeline create from `offset` on, which follow this head
++/// to the message's end: the parts of a create come in their order, each on from the last, the
++/// first at 0. Put together they are the create's message, its header with the seqno every part's
++/// header has too. A part that does not go on from the last, or of a create of another length, is
++/// refused with what came before it.
++#[repr(C)]
++#[derive(
++    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
++)]
++pub struct RgfxPipelineCreatePart {
++    /// [`RGFX_CMD_PIPELINE_CREATE_PART`].
++    pub header: RgfxMsgHeader,
++    /// The new pipeline's guest-picked id.
++    pub obj_id: u64,
++    /// The whole create's length in bytes, a multiple of 8.
++    pub total: u32,
++    /// Where this part's bytes lie in it.
++    pub offset: u32,
++}
++
+ /// Where a [`RGFX_PIPELINE_KIND_MESH`] reply's [`RgfxMeshPipelineReflection`] starts: right after
+ /// its [`RgfxPipelineReflection`].
+ pub const RGFX_PIPELINE_REFLECTION_MESH_OFFSET: u32 = 80;
+@@ -6632,6 +6668,7 @@ const _: () = {
+     assert!(size_of::<RgfxMeshRenderPipelineCreate>() == 512);
+     assert!(core::mem::offset_of!(RgfxMeshRenderPipelineCreate, colors) == 192);
+     assert!(size_of::<RgfxTileRenderPipelineCreate>() == 128);
++    assert!(size_of::<RgfxPipelineCreatePart>() == 32);
+     assert!(core::mem::offset_of!(RgfxTileRenderPipelineCreate, color_pixel_formats) == 96);
+     assert!(RGFX_PIPELINE_REFLECTION_MESH_OFFSET as usize == size_of::<RgfxPipelineReflection>());
+     assert!(size_of::<RgfxMeshPipelineReflection>() == 24);
+diff --git a/crates/reims-vgpu-graphics/tests/header.rs b/crates/reims-vgpu-graphics/tests/header.rs
+index 2c992116bd85492bf022b151eea90b746757f4d0..1af903fa36ea8002a765174b400422099001a842 100644
+--- a/crates/reims-vgpu-graphics/tests/header.rs
++++ b/crates/reims-vgpu-graphics/tests/header.rs
+@@ -296,6 +296,12 @@ CHECK(sizeof(RgfxTileRenderPipelineCreate) == 128);
+ CHECK(offsetof(RgfxTileRenderPipelineCreate, color_pixel_formats) == 96);
+ CHECK(RGFX_PIPELINE_KIND_TILE == 3);
+ CHECK(RGFX_DEVICE_INFO_TILE_PIPELINES == (1 << 1));
++CHECK(RGFX_DEVICE_INFO_LARGE_CREATES == (1 << 2));
++CHECK(RGFX_CMD_PIPELINE_CREATE_PART == 0x244);
++CHECK(RGFX_PIPELINE_CREATE_MAX == 0x10000);
++CHECK(sizeof(RgfxPipelineCreatePart) == 32);
++CHECK(offsetof(RgfxPipelineCreatePart, total) == 24);
++CHECK(offsetof(RgfxPipelineCreatePart, offset) == 28);
+ CHECK(RGFX_PIPELINE_KIND_MESH == 2);
+ CHECK(RGFX_PIPELINE_REFLECTION_MESH_OFFSET == sizeof(RgfxPipelineReflection));
+ CHECK(sizeof(RgfxPipelineReflection) + sizeof(RgfxMeshPipelineReflection) == 104);
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 19c24388bef3d65f77ad8d4ae8cf59b5ef212240..69cab79b733a8203e24e0cb41f04057b1bab484e 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -80,20 +80,22 @@ use reims_vgpu_graphics::wire::{
+     RGFX_CMD_ICB_SLOTS_IN_PAGES, RGFX_CMD_ICB_WRITE, RGFX_CMD_LIBRARY_CREATE,
+     RGFX_CMD_LIBRARY_FROM_REGION, RGFX_CMD_LIBRARY_LOOKUP, RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER,
+     RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, RGFX_CMD_OBJECT_DESTROY, RGFX_CMD_PAGES_BUFFER_ADDRESS,
+-    RGFX_CMD_PIPELINE_ANSWERS, RGFX_CMD_RATE_MAP_CREATE, RGFX_CMD_RATE_MAP_QUERY,
+-    RGFX_CMD_RATE_MAP_RESET, RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_SAMPLER_CREATE,
+-    RGFX_CMD_SHARED_EVENT_IMPORT, RGFX_CMD_SHARED_EVENT_NAME, RGFX_CMD_SHARED_EVENT_UNNAME,
+-    RGFX_CMD_SHARED_TEXTURE_IMPORT, RGFX_CMD_SHARED_TEXTURE_NAME, RGFX_CMD_SHARED_TEXTURE_UNNAME,
+-    RGFX_CMD_TEXTURE_FROM_BUFFER, RGFX_CMD_TILE_RENDER_PIPELINE_CREATE, RGFX_CONTEXT_OBJ_ID_SHIFT,
+-    RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH, RGFX_DEVICE_INFO_OFFSET, RGFX_DEVICE_INFO_TILE_PIPELINES,
+-    RGFX_DISPLAYS_MAX, RGFX_EVT_COMPLETE, RGFX_EVT_FUNCTION_POINTER_STATE, RGFX_EVT_ICB_STATE,
+-    RGFX_EVT_RATE_MAP_ANSWER, RGFX_EVT_RATE_MAP_STATE, RGFX_EVT_SAMPLER_STATE,
+-    RGFX_EVT_SHARED_TEXTURE, RGFX_FEATURE_BUFFER_ESCAPED, RGFX_FEATURE_CB_SUBMITTED,
+-    RGFX_FEATURE_COMMIT_ORDER, RGFX_FEATURE_CURSOR_COLOR, RGFX_FEATURE_DISPLAY_COLOR,
+-    RGFX_FEATURE_DISPLAY_POWER, RGFX_FEATURE_DISPLAY_SCALE, RGFX_FEATURE_DOORBELL_ASKS,
+-    RGFX_FEATURE_DOORBELL_PAGES, RGFX_FEATURE_DYNAMIC_LIBRARIES, RGFX_FEATURE_EXT_DISPLAY_RATE,
+-    RGFX_FEATURE_EXT_QUEUE_COUNT, RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES,
+-    RGFX_FEATURE_EXT_STOP_REQUEST, RGFX_FEATURE_EXT_SURFACE_HOLD, RGFX_FEATURE_EXT_TEXTURE_CREATOR,
++    RGFX_CMD_PIPELINE_ANSWERS, RGFX_CMD_PIPELINE_CREATE_PART, RGFX_CMD_RATE_MAP_CREATE,
++    RGFX_CMD_RATE_MAP_QUERY, RGFX_CMD_RATE_MAP_RESET, RGFX_CMD_RENDER_PIPELINE_CREATE,
++    RGFX_CMD_SAMPLER_CREATE, RGFX_CMD_SHARED_EVENT_IMPORT, RGFX_CMD_SHARED_EVENT_NAME,
++    RGFX_CMD_SHARED_EVENT_UNNAME, RGFX_CMD_SHARED_TEXTURE_IMPORT, RGFX_CMD_SHARED_TEXTURE_NAME,
++    RGFX_CMD_SHARED_TEXTURE_UNNAME, RGFX_CMD_TEXTURE_FROM_BUFFER,
++    RGFX_CMD_TILE_RENDER_PIPELINE_CREATE, RGFX_CONTEXT_OBJ_ID_SHIFT,
++    RGFX_DEVICE_INFO_LARGE_CREATES, RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH, RGFX_DEVICE_INFO_OFFSET,
++    RGFX_DEVICE_INFO_TILE_PIPELINES, RGFX_DISPLAYS_MAX, RGFX_EVT_COMPLETE,
++    RGFX_EVT_FUNCTION_POINTER_STATE, RGFX_EVT_ICB_STATE, RGFX_EVT_RATE_MAP_ANSWER,
++    RGFX_EVT_RATE_MAP_STATE, RGFX_EVT_SAMPLER_STATE, RGFX_EVT_SHARED_TEXTURE,
++    RGFX_FEATURE_BUFFER_ESCAPED, RGFX_FEATURE_CB_SUBMITTED, RGFX_FEATURE_COMMIT_ORDER,
++    RGFX_FEATURE_CURSOR_COLOR, RGFX_FEATURE_DISPLAY_COLOR, RGFX_FEATURE_DISPLAY_POWER,
++    RGFX_FEATURE_DISPLAY_SCALE, RGFX_FEATURE_DOORBELL_ASKS, RGFX_FEATURE_DOORBELL_PAGES,
++    RGFX_FEATURE_DYNAMIC_LIBRARIES, RGFX_FEATURE_EXT_DISPLAY_RATE, RGFX_FEATURE_EXT_QUEUE_COUNT,
++    RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES, RGFX_FEATURE_EXT_STOP_REQUEST,
++    RGFX_FEATURE_EXT_SURFACE_HOLD, RGFX_FEATURE_EXT_TEXTURE_CREATOR,
+     RGFX_FEATURE_FUNCTION_POINTERS, RGFX_FEATURE_GUEST_TIMES, RGFX_FEATURE_HEAP_OVER_PAGES,
+     RGFX_FEATURE_HOST_TIME, RGFX_FEATURE_ICB_SLOTS, RGFX_FEATURE_ICB_SLOTS_IN_PAGES,
+     RGFX_FEATURE_IMPORT_ADDRESSES, RGFX_FEATURE_IMPORT_ADDRESSES_LATER,
+@@ -201,6 +203,7 @@ mod color;
+ mod compile;
+ mod completion;
+ mod copy_counts;
++mod create_parts;
+ mod create_waits;
+ #[cfg(any(windows, test))]
+ mod d3d_removed;
+@@ -1417,9 +1420,11 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+             }
+             // Whether the host's GPU is an integrated one. Nothing in the guest reads it: the
+             // bundle's `rgfxMetalNameOf` gives every type the same prefix.
+-            // Beside it, that ring 0 carries a tile render pipeline's create.
+-            info.integrated =
+-                u8::from(gpu_device.is_integrated()) | RGFX_DEVICE_INFO_TILE_PIPELINES;
++            // Beside it, that ring 0 carries a tile render pipeline's create, and a create larger
++            // than the ring in parts.
++            info.integrated = u8::from(gpu_device.is_integrated())
++                | RGFX_DEVICE_INFO_TILE_PIPELINES
++                | RGFX_DEVICE_INFO_LARGE_CREATES;
+             region.write(RGFX_DEVICE_INFO_OFFSET, info.as_bytes());
+             // The host's hardware video, whose codecs the video caps after the device info list
+             // for the guest's video driver, and whose decoders and encoders VideoToolbox's
+@@ -1534,6 +1539,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                     let clock = Arc::clone(&platform);
+                     create_waits::CreateWaits::new(Box::new(move || clock.clock().now_mono()))
+                 },
++                create_parts: create_parts::CreateParts::default(),
+             });
+             GraphicsControl::start_precompile(&control);
+             let cursors: Vec<Arc<HostCursor>> = (0..count)
+@@ -2735,6 +2741,8 @@ struct GraphicsControl<P: ApiPlatform> {
+     /// The pipeline creates waiting for their replies, timed for the counts line
+     /// (`create_waits`): from their take ([`Self::handle_stage3`]) to their reply's post.
+     create_waits: create_waits::CreateWaits,
++    /// The pipeline creates larger than the control ring, whose parts are coming.
++    create_parts: create_parts::CreateParts,
+ }
+ 
+ /// The longest `COMMAND_BUFFER` message, in bytes, that is walked and committed on its queue's
+@@ -3923,6 +3931,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             self.pending.cancel_context(context);
+             let (dropped, closed) = decoder.close_tables(&self.device, context);
+             self.pool.context_closed(context);
++            self.create_parts.context_closed(context);
+             self.presents.context_gone(context);
+             self.queue_sinks
+                 .write()
+@@ -4157,6 +4166,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 self.pending.resetting();
+                 let _alone = self.reset_gate.write();
+                 self.pending.reset();
++                self.create_parts.reset();
+                 let decoder = self.decoder();
+                 // After the closes before it let go of their objects, as the guest's next creates
+                 // may take the texture resource ids and GPU addresses they held.
+@@ -4937,6 +4947,21 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 self.start_pipeline(poster, message);
+                 return;
+             }
++            RGFX_CMD_PIPELINE_CREATE_PART => {
++                match self.create_parts.take(message) {
++                    Ok(Some(create)) => self.handle_stage3(poster, Cow::Owned(create), None),
++                    Ok(None) => {}
++                    Err(e) => {
++                        let (_, seqno, obj_id) = message_identity(message);
++                        log::warn!(
++                            target: "reims_vgpu::graphics",
++                            "a part of a pipeline create (seqno {seqno}, object {obj_id:#x}) was \
++                             refused, and the create with it: {e:?}"
++                        );
++                    }
++                }
++                return;
++            }
+             RGFX_CMD_LIBRARY_CREATE | RGFX_CMD_LIBRARY_FROM_REGION => {
+                 self.start_library(poster, message);
+                 return;
+diff --git a/crates/reims-vgpu/src/graphics/create_parts.rs b/crates/reims-vgpu/src/graphics/create_parts.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd27702875b2c6d08a3f3e8ca13724deee94327e
+--- /dev/null
++++ b/crates/reims-vgpu/src/graphics/create_parts.rs
+@@ -0,0 +1,220 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Pipeline creates larger than the control ring, put together from the parts their poster put
++//! there (`PIPELINE_CREATE_PART`, [`RgfxPipelineCreatePart`]).
++//!
++//! A create carries, for each of its functions and of every function they link, a 48-byte record,
++//! three names and a run of 40-byte function constants. One of visionOS's surface materials links
++//! about two hundred functions, for 43 to 55 KB, and the ring's bytes are 32 KB. Its process hands
++//! the create over whole, and whoever posts it cuts it up.
++//!
++//! The parts of a create come one after another among their context's messages, which one lane
++//! carries out in order, so a context has at most one create coming, and what is kept of it is at
++//! most [`RGFX_PIPELINE_CREATE_MAX`] bytes. The create is carried out where its last part is, as
++//! one that came whole there: what it names was made by messages before it, and what names it comes
++//! after it. A context's close and the device's reset let go of one still coming.
++
++use std::collections::HashMap;
++
++use reims_vgpu_graphics::wire::{RGFX_PIPELINE_CREATE_MAX, RgfxMsgHeader, RgfxPipelineCreatePart};
++use reims_vgpu_vulkan::core::sync::Mutex;
++use zerocopy::FromBytes;
++
++use crate::graphics::create_waits::is_create;
++use crate::graphics::decode::context_of;
++
++/// Why a part was refused, with what came of its create before it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum PartRefused {
++    /// The message is shorter than its head.
++    Short,
++    /// The create's length is over [`RGFX_PIPELINE_CREATE_MAX`], or no multiple of 8.
++    Length,
++    /// The part does not go on from the last of the same create, or goes past the create's end.
++    Order,
++    /// The parts together are no pipeline create of the object, length and seqno they came under.
++    NoCreate,
++}
++
++/// A create coming in parts.
++struct Coming {
++    /// Its object, and its whole length.
++    of: (u64, u32),
++    /// Its bytes so far.
++    bytes: Vec<u8>,
++}
++
++/// The creates coming in parts, one a context at most.
++#[derive(Default)]
++pub(crate) struct CreateParts {
++    coming: Mutex<HashMap<u32, Coming>>,
++}
++
++impl CreateParts {
++    /// Takes the part `message`: the whole create where it is the last, `None` where more come.
++    pub(crate) fn take(&self, message: &[u8]) -> Result<Option<Vec<u8>>, PartRefused> {
++        let (part, bytes) =
++            RgfxPipelineCreatePart::read_from_prefix(message).map_err(|_| PartRefused::Short)?;
++        let mut coming = self.coming.lock();
++        // Kept again below where the part goes on from it.
++        let before = coming.remove(&context_of(part.obj_id));
++        if part.total > RGFX_PIPELINE_CREATE_MAX || !part.total.is_multiple_of(8) {
++            return Err(PartRefused::Length);
++        }
++        let of = (part.obj_id, part.total);
++        let mut whole = match before {
++            _ if part.offset == 0 => Vec::with_capacity(part.total as usize),
++            Some(c) if c.of == of && c.bytes.len() == part.offset as usize => c.bytes,
++            _ => return Err(PartRefused::Order),
++        };
++        if bytes.is_empty() || bytes.len() > part.total as usize - whole.len() {
++            return Err(PartRefused::Order);
++        }
++        whole.extend_from_slice(bytes);
++        if whole.len() < part.total as usize {
++            coming.insert(context_of(part.obj_id), Coming { of, bytes: whole });
++            return Ok(None);
++        }
++        drop(coming);
++        let named = RgfxMsgHeader::read_from_prefix(&whole).is_ok_and(|(header, rest)| {
++            is_create(header.r#type)
++                && (header.size, header.seqno) == (part.total, part.header.seqno)
++                && u64::read_from_prefix(rest).is_ok_and(|(obj_id, _)| obj_id == part.obj_id)
++        });
++        named.then_some(Some(whole)).ok_or(PartRefused::NoCreate)
++    }
++
++    /// Lets go of what came of a create of `context`, which closed.
++    pub(crate) fn context_closed(&self, context: u32) {
++        self.coming.lock().remove(&context);
++    }
++
++    /// Lets go of every create still coming: the device was reset.
++    pub(crate) fn reset(&self) {
++        self.coming.lock().clear();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use reims_vgpu_graphics::wire::{
++        RGFX_CMD_OBJECT_DESTROY, RGFX_CMD_PIPELINE_CREATE_PART, RGFX_CMD_RENDER_PIPELINE_CREATE,
++        RGFX_CONTEXT_OBJ_ID_SHIFT,
++    };
++    use zerocopy::IntoBytes;
++
++    const OBJ: u64 = 3 << RGFX_CONTEXT_OBJ_ID_SHIFT | 7;
++
++    /// A create of `obj_id` of `size` bytes, each past its head its place's.
++    fn create(r#type: u32, obj_id: u64, size: u32) -> Vec<u8> {
++        let header = RgfxMsgHeader {
++            r#type,
++            size,
++            seqno: 41,
++        };
++        let mut bytes = header.as_bytes().to_vec();
++        bytes.extend_from_slice(&obj_id.to_le_bytes());
++        bytes.extend((bytes.len()..size as usize).map(|i| (i / 8) as u8));
++        bytes
++    }
++
++    /// The part of `whole`, a create of `obj_id`, from `offset` on, of `len` bytes.
++    fn part(obj_id: u64, whole: &[u8], offset: usize, len: usize) -> Vec<u8> {
++        let head = RgfxPipelineCreatePart {
++            header: RgfxMsgHeader {
++                r#type: RGFX_CMD_PIPELINE_CREATE_PART,
++                size: (size_of::<RgfxPipelineCreatePart>() + len) as u32,
++                seqno: 41,
++            },
++            obj_id,
++            total: whole.len() as u32,
++            offset: offset as u32,
++        };
++        let mut bytes = head.as_bytes().to_vec();
++        bytes.extend_from_slice(&whole[offset..offset + len]);
++        bytes
++    }
++
++    #[test]
++    fn the_parts_of_a_create_are_the_create() {
++        let parts = CreateParts::default();
++        for size in [40_000, 55_480, RGFX_PIPELINE_CREATE_MAX] {
++            let whole = create(RGFX_CMD_RENDER_PIPELINE_CREATE, OBJ, size);
++            // Another context's, between them.
++            let other_id = 4 << RGFX_CONTEXT_OBJ_ID_SHIFT | 7;
++            let other = create(RGFX_CMD_RENDER_PIPELINE_CREATE, other_id, 48);
++            assert_eq!(parts.take(&part(other_id, &other, 0, 40)), Ok(None));
++            let mut at = 0;
++            while at < whole.len() {
++                let len = (whole.len() - at).min(16_352);
++                let taken = parts.take(&part(OBJ, &whole, at, len)).unwrap();
++                at += len;
++                assert_eq!(taken, (at == whole.len()).then(|| whole.clone()));
++            }
++            let last = parts.take(&part(other_id, &other, 40, 8));
++            assert_eq!(last, Ok(Some(other)));
++        }
++        assert!(parts.coming.lock().is_empty());
++    }
++
++    #[test]
++    fn a_part_out_of_its_order_is_refused_with_what_came() {
++        let parts = CreateParts::default();
++        let whole = create(RGFX_CMD_RENDER_PIPELINE_CREATE, OBJ, 64);
++        let first = part(OBJ, &whole, 0, 32);
++        let last = part(OBJ, &whole, 32, 32);
++        // None before it; one left out; another object's; twice.
++        assert_eq!(parts.take(&last), Err(PartRefused::Order));
++        assert_eq!(parts.take(&first), Ok(None));
++        assert_eq!(
++            parts.take(&part(OBJ, &whole, 40, 24)),
++            Err(PartRefused::Order)
++        );
++        assert_eq!(parts.take(&last), Err(PartRefused::Order));
++        assert_eq!(parts.take(&first), Ok(None));
++        assert_eq!(
++            parts.take(&part(OBJ + 1, &whole, 32, 32)),
++            Err(PartRefused::Order)
++        );
++        // One that starts over takes the place of what came.
++        assert_eq!(parts.take(&first), Ok(None));
++        assert_eq!(parts.take(&first), Ok(None));
++        assert_eq!(parts.take(&last), Ok(Some(whole.clone())));
++        // A close and a reset let go of what came.
++        assert_eq!(parts.take(&first), Ok(None));
++        parts.context_closed(3);
++        assert_eq!(parts.take(&last), Err(PartRefused::Order));
++        assert_eq!(parts.take(&first), Ok(None));
++        parts.reset();
++        assert_eq!(parts.take(&last), Err(PartRefused::Order));
++    }
++
++    #[test]
++    fn parts_of_no_pipeline_create_are_refused() {
++        let parts = CreateParts::default();
++        let whole = create(RGFX_CMD_RENDER_PIPELINE_CREATE, OBJ, 64);
++        assert_eq!(parts.take(&whole[..24]), Err(PartRefused::Short));
++        // Another message, another object's create, one that says another length.
++        let destroy = create(RGFX_CMD_OBJECT_DESTROY, OBJ, 64);
++        let theirs = create(RGFX_CMD_RENDER_PIPELINE_CREATE, OBJ + 1, 64);
++        let mut longer = whole.clone();
++        longer[4] = 72;
++        for bytes in [destroy, theirs, longer] {
++            let taken = parts.take(&part(OBJ, &bytes, 0, 64));
++            assert_eq!(taken, Err(PartRefused::NoCreate));
++        }
++        // Past its own end, with no bytes, and longer than any create.
++        let mut past = part(OBJ, &whole, 0, 64);
++        past.extend_from_slice(&[0; 8]);
++        assert_eq!(parts.take(&past), Err(PartRefused::Order));
++        assert_eq!(
++            parts.take(&part(OBJ, &whole, 0, 0)),
++            Err(PartRefused::Order)
++        );
++        let large = vec![0; RGFX_PIPELINE_CREATE_MAX as usize + 8];
++        assert_eq!(
++            parts.take(&part(OBJ, &large, 0, 64)),
++            Err(PartRefused::Length)
++        );
++    }
++}
+diff --git a/crates/reims-vgpu/src/graphics/decode/fuzz.rs b/crates/reims-vgpu/src/graphics/decode/fuzz.rs
+index f9db2fc08837172a1d2c2f551cd4e523d958ab96..fe4fe1aa6ad77ec84ae48ac6f9d8dfcc4c77f5aa 100644
+--- a/crates/reims-vgpu/src/graphics/decode/fuzz.rs
++++ b/crates/reims-vgpu/src/graphics/decode/fuzz.rs
+@@ -63,36 +63,36 @@ use reims_vgpu_graphics::wire::{
+     RGFX_CMD_LIBRARY_FROM_REGION, RGFX_CMD_LIBRARY_LOOKUP, RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER,
+     RGFX_CMD_MANAGED_BUFFER_CREATE, RGFX_CMD_MANAGED_TEXTURE_CREATE,
+     RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, RGFX_CMD_PAGES_BUFFER_ADDRESS, RGFX_CMD_PIPELINE_ANSWERS,
+-    RGFX_CMD_QUEUE_CREATE, RGFX_CMD_RATE_MAP_CREATE, RGFX_CMD_RATE_MAP_QUERY,
+-    RGFX_CMD_RATE_MAP_RESET, RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_SAMPLER_CREATE,
+-    RGFX_CMD_SHARED_EVENT_CREATE, RGFX_CMD_SHARED_EVENT_IMPORT, RGFX_CMD_SHARED_EVENT_NAME,
+-    RGFX_CMD_SHARED_EVENT_SET_VALUE, RGFX_CMD_SHARED_EVENT_UNNAME, RGFX_CMD_SHARED_TEXTURE_IMPORT,
+-    RGFX_CMD_SHARED_TEXTURE_NAME, RGFX_CMD_SHARED_TEXTURE_UNNAME, RGFX_CMD_SURFACE_PAGES,
+-    RGFX_CMD_TEXTURE_CREATE, RGFX_CMD_TEXTURE_FROM_BUFFER, RGFX_CMD_TEXTURE_FROM_IOSURFACE,
+-    RGFX_CMD_TEXTURE_REPLACE_REGION, RGFX_CMD_TEXTURE_VIEW, RGFX_CMD_TILE_RENDER_PIPELINE_CREATE,
+-    RGFX_CMD_VIDEO_SESSION_CREATE, RGFX_CONTEXT_ALLOCATIONS_OFFSET, RGFX_CURSOR_SPAN,
+-    RGFX_EVT_CB_SCHEDULED, RGFX_LIBRARY_FLAG_KEYED, RGFX_LINKED_FUNCTIONS,
+-    RGFX_MANAGED_TEXTURE_LINEAR, RGFX_RATE_MAP_QUERY_COPY_PARAMETER_DATA,
+-    RGFX_RATE_MAP_QUERY_PHYSICAL_SIZE, RGFX_RATE_MAP_QUERY_PHYSICAL_TO_SCREEN,
+-    RGFX_RATE_MAP_QUERY_SCREEN_TO_PHYSICAL, RGFX_STATUS_OK, RGFX_SURFACE_NO_WRITERS,
+-    RGFX_SURFACE_PAGES_CACHED, RGFX_SURFACE_PAGES_PRIVATE, RGFX_TEXTURE_VIEW_SUBRANGE,
+-    RGFX_TEXTURE_VIEW_SWIZZLE, RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_CODEC_VP9,
+-    RGFX_VIDEO_DECODE, RGFX_VIDEO_ENCODE, RGFX_YCBCR_MATRIX_NONE, RgfxArgumentDescriptor,
+-    RgfxArgumentLayoutQuery, RgfxBufferAtOffset, RgfxBufferCreate, RgfxBufferDidModifyRange,
+-    RgfxBufferEscaped, RgfxBufferManagedAtOffset, RgfxBufferOverHostMemory, RgfxBufferOverPages,
+-    RgfxBufferOverSurfacePages, RgfxCbScheduled, RgfxColorAttachmentDesc,
+-    RgfxComputePipelineCreate, RgfxDepthStencilCreate, RgfxDynamicLibraryCreate,
+-    RgfxFunctionHandleCreate, RgfxFunctionTableCreate, RgfxFunctionTableSet, RgfxHeapCreate,
+-    RgfxHeapOverHostMemory, RgfxHeapOverPages, RgfxIcbCreate, RgfxIcbWrite, RgfxLibraryCreate,
+-    RgfxLibraryFromRegion, RgfxLibraryLookup, RgfxLinearTextureFromBuffer, RgfxLinkedFunction,
+-    RgfxManagedBufferCreate, RgfxManagedTextureCreate, RgfxMeshRenderPipelineCreate, RgfxMsgHeader,
+-    RgfxObjectCreate, RgfxPageRun, RgfxPagesBufferAddress, RgfxQueueCreate, RgfxRateMapCreate,
+-    RgfxRateMapLayer, RgfxRateMapQuery, RgfxRenderPipelineCreate, RgfxSamplerCreate,
+-    RgfxSharedEventCreate, RgfxSharedEventImport, RgfxSharedEventName, RgfxSharedEventSetValue,
+-    RgfxStencilDescriptor, RgfxSurfaceFacts, RgfxSurfacePages, RgfxTextureCreate,
+-    RgfxTextureDescriptor, RgfxTextureFromBuffer, RgfxTextureFromIOSurface,
+-    RgfxTextureReplaceRegion, RgfxTextureView, RgfxTileRenderPipelineCreate, RgfxVideoCodecCaps,
+-    RgfxVideoSessionCreate,
++    RGFX_CMD_PIPELINE_CREATE_PART, RGFX_CMD_QUEUE_CREATE, RGFX_CMD_RATE_MAP_CREATE,
++    RGFX_CMD_RATE_MAP_QUERY, RGFX_CMD_RATE_MAP_RESET, RGFX_CMD_RENDER_PIPELINE_CREATE,
++    RGFX_CMD_SAMPLER_CREATE, RGFX_CMD_SHARED_EVENT_CREATE, RGFX_CMD_SHARED_EVENT_IMPORT,
++    RGFX_CMD_SHARED_EVENT_NAME, RGFX_CMD_SHARED_EVENT_SET_VALUE, RGFX_CMD_SHARED_EVENT_UNNAME,
++    RGFX_CMD_SHARED_TEXTURE_IMPORT, RGFX_CMD_SHARED_TEXTURE_NAME, RGFX_CMD_SHARED_TEXTURE_UNNAME,
++    RGFX_CMD_SURFACE_PAGES, RGFX_CMD_TEXTURE_CREATE, RGFX_CMD_TEXTURE_FROM_BUFFER,
++    RGFX_CMD_TEXTURE_FROM_IOSURFACE, RGFX_CMD_TEXTURE_REPLACE_REGION, RGFX_CMD_TEXTURE_VIEW,
++    RGFX_CMD_TILE_RENDER_PIPELINE_CREATE, RGFX_CMD_VIDEO_SESSION_CREATE,
++    RGFX_CONTEXT_ALLOCATIONS_OFFSET, RGFX_CURSOR_SPAN, RGFX_EVT_CB_SCHEDULED,
++    RGFX_LIBRARY_FLAG_KEYED, RGFX_LINKED_FUNCTIONS, RGFX_MANAGED_TEXTURE_LINEAR,
++    RGFX_RATE_MAP_QUERY_COPY_PARAMETER_DATA, RGFX_RATE_MAP_QUERY_PHYSICAL_SIZE,
++    RGFX_RATE_MAP_QUERY_PHYSICAL_TO_SCREEN, RGFX_RATE_MAP_QUERY_SCREEN_TO_PHYSICAL, RGFX_STATUS_OK,
++    RGFX_SURFACE_NO_WRITERS, RGFX_SURFACE_PAGES_CACHED, RGFX_SURFACE_PAGES_PRIVATE,
++    RGFX_TEXTURE_VIEW_SUBRANGE, RGFX_TEXTURE_VIEW_SWIZZLE, RGFX_VIDEO_CODEC_H264,
++    RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_CODEC_VP9, RGFX_VIDEO_DECODE, RGFX_VIDEO_ENCODE,
++    RGFX_YCBCR_MATRIX_NONE, RgfxArgumentDescriptor, RgfxArgumentLayoutQuery, RgfxBufferAtOffset,
++    RgfxBufferCreate, RgfxBufferDidModifyRange, RgfxBufferEscaped, RgfxBufferManagedAtOffset,
++    RgfxBufferOverHostMemory, RgfxBufferOverPages, RgfxBufferOverSurfacePages, RgfxCbScheduled,
++    RgfxColorAttachmentDesc, RgfxComputePipelineCreate, RgfxDepthStencilCreate,
++    RgfxDynamicLibraryCreate, RgfxFunctionHandleCreate, RgfxFunctionTableCreate,
++    RgfxFunctionTableSet, RgfxHeapCreate, RgfxHeapOverHostMemory, RgfxHeapOverPages, RgfxIcbCreate,
++    RgfxIcbWrite, RgfxLibraryCreate, RgfxLibraryFromRegion, RgfxLibraryLookup,
++    RgfxLinearTextureFromBuffer, RgfxLinkedFunction, RgfxManagedBufferCreate,
++    RgfxManagedTextureCreate, RgfxMeshRenderPipelineCreate, RgfxMsgHeader, RgfxObjectCreate,
++    RgfxPageRun, RgfxPagesBufferAddress, RgfxQueueCreate, RgfxRateMapCreate, RgfxRateMapLayer,
++    RgfxRateMapQuery, RgfxRenderPipelineCreate, RgfxSamplerCreate, RgfxSharedEventCreate,
++    RgfxSharedEventImport, RgfxSharedEventName, RgfxSharedEventSetValue, RgfxStencilDescriptor,
++    RgfxSurfaceFacts, RgfxSurfacePages, RgfxTextureCreate, RgfxTextureDescriptor,
++    RgfxTextureFromBuffer, RgfxTextureFromIOSurface, RgfxTextureReplaceRegion, RgfxTextureView,
++    RgfxTileRenderPipelineCreate, RgfxVideoCodecCaps, RgfxVideoSessionCreate,
+ };
+ use reims_vgpu_vulkan::core::memory::descriptor::{GuestPhysicalRange, MemoryMapDescriptor};
+ use reims_vgpu_vulkan::core::memory::map::MemoryMap;
+@@ -1827,9 +1827,10 @@ const ANSWERED: [u32; 18] = [
+     RGFX_CMD_SHARED_TEXTURE_UNNAME,
+ ];
+ 
+-/// The type `GraphicsControl::handle_stage3` routes to no decoder: a `PIPELINE_ANSWERS`, which
+-/// the device's kept pipeline answers reply to.
+-const NO_DECODER_S: [u32; 1] = [RGFX_CMD_PIPELINE_ANSWERS];
++/// The types `GraphicsControl::handle_stage3` routes to no decoder: a `PIPELINE_ANSWERS`, which
++/// the device's kept pipeline answers reply to, and a `PIPELINE_CREATE_PART`, whose create goes
++/// to it once whole (`create_parts`).
++const NO_DECODER_S: [u32; 2] = [RGFX_CMD_PIPELINE_ANSWERS, RGFX_CMD_PIPELINE_CREATE_PART];
+ 
+ /// The types the fuzz's messages take: every one `decode` carries out ([`DECODE_SOURCE`]) and
+ /// every one ring 0 carries out through the decoder outside it ([`ANSWERED`]), read from the
+diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+index dbb48b4bb8c1812d823d42e18078b89f4230a00b..271c728f80d2c83e9713d4779f79f7b5c9655bc3 100644
+--- a/crates/reims-vgpu/src/graphics/tests.rs
++++ b/crates/reims-vgpu/src/graphics/tests.rs
+@@ -1088,9 +1088,10 @@ fn the_blob_carries_whether_the_host_s_gpu_is_integrated() {
+         info.integrated
+     };
+     for guest in [GuestArch::X86_64, GuestArch::Arm64] {
+-        let tiles = reims_vgpu_graphics::wire::RGFX_DEVICE_INFO_TILE_PIPELINES;
+-        assert_eq!(blob(guest, true), 1 | tiles, "{guest:?}");
+-        assert_eq!(blob(guest, false), tiles, "{guest:?}");
++        let every = reims_vgpu_graphics::wire::RGFX_DEVICE_INFO_TILE_PIPELINES
++            | reims_vgpu_graphics::wire::RGFX_DEVICE_INFO_LARGE_CREATES;
++        assert_eq!(blob(guest, true), 1 | every, "{guest:?}");
++        assert_eq!(blob(guest, false), every, "{guest:?}");
+     }
+ }
+ 
+@@ -7383,6 +7384,64 @@ fn a_pipeline_create_refused_at_its_op_is_answered_at_once() {
+     assert_eq!(device.decoder_object_count(), 1);
+ }
+ 
++/// A pipeline create larger than ring 0 comes in parts, whose messages another context's come
++/// between, and is made and answered once, at its last part's seqno, as one that came whole
++#[test]
++fn a_pipeline_create_larger_than_ring_0_comes_in_parts() {
++    let raised = Arc::new(AtomicU32::new(0));
++    let (device, _platform) = headless_on(&raised);
++    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
++    let mut guest = Guest::new(&device);
++    make_library(&device, &mut guest, obj(1, 10));
++    let mut create = compute_pipeline_create(obj(1, 11), obj(1, 10));
++    create.resize(RGFX_PIPELINE_CREATE_MAX as usize, 0);
++    assert!(create.len() as u64 > RING_DATA);
++    let parts: Vec<(usize, usize)> = (0..create.len())
++        .step_by(16_352)
++        .map(|at| (at, (at + 16_352).min(create.len())))
++        .collect();
++    // The guest's `send` counts a message a seqno: the last part's is the create's.
++    let seqno = guest.seqno + 2 * parts.len() as u64 - 1;
++    let header = RgfxMsgHeader {
++        r#type: RGFX_CMD_COMPUTE_PIPELINE_CREATE,
++        size: create.len() as u32,
++        seqno,
++    };
++    create[..size_of::<RgfxMsgHeader>()].copy_from_slice(header.as_bytes());
++    for &(at, end) in &parts {
++        let head = RgfxPipelineCreatePart {
++            header: RgfxMsgHeader {
++                r#type: RGFX_CMD_PIPELINE_CREATE_PART,
++                size: 0,
++                seqno: 0,
++            },
++            obj_id: obj(1, 11),
++            total: create.len() as u32,
++            offset: at as u32,
++        };
++        let mut part = head.as_bytes().to_vec();
++        part.extend_from_slice(&create[at..end]);
++        guest.send(&device, part);
++        if end < create.len() {
++            guest.send(
++                &device,
++                compute_pipeline_create(obj(2, 20 + at as u64), obj(1, 10)),
++            );
++            let bytes = next_event(&mut guest, RGFX_EVT_PIPELINE_REFLECTION);
++            let refused = RgfxPipelineReflection::read_from_bytes(&bytes).unwrap();
++            assert_eq!(refused.obj_id, obj(2, 20 + at as u64));
++        }
++    }
++    assert_eq!(guest.seqno, seqno);
++    let bytes = next_event(&mut guest, RGFX_EVT_PIPELINE_REFLECTION);
++    let reflection = RgfxPipelineReflection::read_from_bytes(&bytes).unwrap();
++    assert_eq!(reflection.header.seqno, seqno);
++    assert_eq!(reflection.obj_id, obj(1, 11));
++    assert_eq!(reflection.status, RGFX_PIPELINE_OK);
++    // The library and the pipeline.
++    assert_eq!(device.decoder_object_count(), 2);
++}
++
+ /// A process's command buffer names only its own objects, and runs only on the queue whose ring
+ /// carried it: one naming another process's pipeline, and one naming another process's queue,
+ /// each fail; a queue's ring carries nothing but command buffers; and the other process's objects
+diff --git a/guest/bundle/src/RgfxCaps.hpp b/guest/bundle/src/RgfxCaps.hpp
+index b3742a246e566e474dc43a328567897e110262ac..14ddb18f3699c5ad19aad783c7915044b99ab370 100644
+--- a/guest/bundle/src/RgfxCaps.hpp
++++ b/guest/bundle/src/RgfxCaps.hpp
+@@ -341,6 +341,13 @@ public:
+ 	{
+ 		return m_valid && (m_info.integrated & RGFX_DEVICE_INFO_TILE_PIPELINES) != 0;
+ 	}
++	/// Whether a pipeline create larger than the control ring is taken, up to
++	/// RGFX_PIPELINE_CREATE_MAX: the device info's `integrated` holds
++	/// RGFX_DEVICE_INFO_LARGE_CREATES; no from an older host, and with no caps.
++	bool hostTakesLargeCreates() const
++	{
++		return m_valid && (m_info.integrated & RGFX_DEVICE_INFO_LARGE_CREATES) != 0;
++	}
+ 	/// Takes the kext's answer to the features call (kRgfxAccelMethodFeatures): `kr` its return,
+ 	/// 0 for success, and the `count` words it gave: the device's feature word, the kext's own and
+ 	/// the kext's selector map. True where it gave all three and the map is this bundle's
+diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+index d799bd29ae2d280d953364083d81a46989254c5c..3881fb9b83dd087c4ffac258d12e26654e5850db 100644
+--- a/guest/bundle/src/RgfxMetalDevice.mm
++++ b/guest/bundle/src/RgfxMetalDevice.mm
+@@ -1428,7 +1428,8 @@ RGFX_LOG_UNRECOGNIZED
+ 	_replyReader = new RgfxReplyReader();
+ 	_link.reader = _replyReader;
+ 	_controlRing = std::make_unique<RgfxRingWriter>(&rgfxKextSubmit, &_link, kLifecycleMessageMax);
+-	_controlRing->setPipelineSize(kPipelineMessageMax);
++	_controlRing->setPipelineSize(_caps.hostTakesLargeCreates() ? RGFX_PIPELINE_CREATE_MAX
++	                                                            : kPipelineMessageMax);
+ 	// The process's destroys, and its creates and writes no one waits for that name no block, go
+ 	// together, where the kext takes them in one call (RgfxRingWriter::postLater).
+ 	if ((_caps.kextFeatures() & kRgfxKextFeatureSubmitBatch) != 0) {
+diff --git a/guest/bundle/tests/serializer_tests.cpp b/guest/bundle/tests/serializer_tests.cpp
+index f8020df2eabf38aaf42b045516725acaecaea045..bc6aafae558e7e90c7c6aca33c41ad5185ad1fb2 100644
+--- a/guest/bundle/tests/serializer_tests.cpp
++++ b/guest/bundle/tests/serializer_tests.cpp
+@@ -1136,6 +1136,10 @@ void test_metal_names()
+ 	RgfxCaps tiles;
+ 	CHECK(tiles.load(info) && !tiles.hostIntegrated() && tiles.hostMakesTilePipelines());
+ 	CHECK(rgfxMetalNameOf(integrated.name()) == "AMD - reims-graphics");
++	CHECK(!tiles.hostTakesLargeCreates());
++	info.integrated = RGFX_DEVICE_INFO_LARGE_CREATES;
++	RgfxCaps large;
++	CHECK(large.load(info) && large.hostTakesLargeCreates() && !large.hostMakesTilePipelines());
+ 	info.version = RGFX_DEVICE_INFO_VERSION + 1;
+ 	RgfxCaps refused;
+ 	CHECK(!refused.load(info) && !refused.hostIntegrated() && !refused.hostMakesTilePipelines());

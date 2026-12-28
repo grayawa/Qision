@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:07:20 +0800
+Subject: [PATCH] Ask the runtime for unretired command buffers at each look
+
+The five-second look reports pending GPU work from the platform's own
+records: the oldest commits, their encoders and pipeline tags. It cannot say
+which pass of a command buffer the GPU is in. The runtime can, for a device
+that watches its samples (M2V_WATCH_PASSES): ask it at each look, after the
+pending report is written, for the command buffers committed two seconds ago
+or longer. It writes their lines itself, once each. A device that does not
+watch has none, and the call costs one empty list.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../src/rt_platform/command.rs                | 56 +++++++++++++++++++
+ .../src/rt_platform/device.rs                 | 13 +++++
+ .../src/rt_platform/gauge_log.rs              |  9 +++
+ 3 files changed, 78 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 41665d9220d6257c5b006994fdc84578d26a9d59..88a080a38bcadac4737ee7e217b1bdfa7e0070ba 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -2494,6 +2494,62 @@ mod tests {
+         );
+     }
+ 
++    /// On the GPU the test holds, with rt's watch asked for (`M2V_WATCH_PASSES`), a command
++    /// buffer held on the GPU by a shared event's wait is named by the look's call
++    /// (`super::super::device::unretired_passes`), once, in two lines: not while it is younger
++    /// than the time asked for, and not once it has completed. The lines themselves are rt's.
++    #[test]
++    #[allow(clippy::disallowed_methods)] // real-time waits for the GPU's work
++    fn a_command_buffer_that_has_not_retired_is_named_once_on_vulkan() {
++        use std::time::{Duration, Instant};
++
++        use crate::rt_platform::device::unretired_passes;
++
++        // SAFETY: the test's process runs this test alone (nextest), and nothing of it has made a
++        // thread or read the environment yet.
++        unsafe { std::env::set_var("M2V_WATCH_PASSES", "1") };
++        let platform = RtPlatform::new();
++        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
++        let on = OnFault::Return;
++        let queue = device.new_command_queue().expect("a command queue");
++        let shared = device.new_shared_event().expect("a shared event");
++        // What the device committed of its own as it was made has retired first.
++        let within = |bound| SettleBounds {
++            quiet: bound,
++            ceiling: bound,
++            notice: Duration::MAX,
++        };
++        let settled = device.settle(within(Duration::from_secs(10)), &mut |_| {});
++        assert!(settled.is_ok());
++        let until = Instant::now() + Duration::from_secs(10);
++        while unretired_passes(Duration::ZERO) != 0 && Instant::now() < until {
++            std::thread::sleep(Duration::from_millis(1));
++        }
++        let buffer = device.new_buffer_of_length(on, 4096, 0);
++        let buffer = buffer.expect("never a raise").expect("a buffer");
++        let held = queue.command_buffer(on).expect("never a raise");
++        let held = held.expect("a command buffer");
++        assert_eq!(held.encode_wait(Some(EventRef::Shared(&shared)), 1), Ok(()));
++        let blit = (held.blit_encoder(on).expect("never a raise")).expect("a blit encoder");
++        let cmd = BlitCmd::FillBuffer {
++            buffer: &buffer,
++            range: NsRange::new(0, 4096),
++            value: 1,
++        };
++        let recorded = Ok(crate::core::platform::Encoded::RECORDED);
++        assert_eq!(blit.encode(on, cmd), recorded);
++        assert_eq!(blit.encode(on, BlitCmd::EndEncoding), recorded);
++        assert_eq!(held.commit(on), Ok(()));
++        let hour = Duration::from_secs(3600);
++        assert_eq!(unretired_passes(hour), 0, "not committed that long ago");
++        assert_eq!(unretired_passes(Duration::ZERO), 2, "its two lines");
++        assert_eq!(unretired_passes(Duration::ZERO), 0, "named once");
++        assert_eq!(shared.set_signaled_value(1), Ok(()));
++        assert_eq!(held.wait_until_completed(on), Ok(()));
++        assert_eq!(held.status(), CommandBufferStatus::COMPLETED);
++        assert_eq!(unretired_passes(Duration::ZERO), 0, "retired since");
++    }
++
+     /// On the GPU the test holds, a command buffer committed and not complete is on its device's
+     /// list of those in flight, by the guest's id and its context, with its encoders' kinds in
+     /// order and the buffers they bind by guest id; once it completes, it is off the list.
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 244a61ca75473210ba03ab8f9dec5df04d1db9a1..317e2eee4681c81c6579e815cfe2571969c75479 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1570,6 +1570,19 @@ pub fn display_handoff(hold_ms: u32, drain_ms: u32) -> bool {
+     })
+ }
+ 
++/// Names the current device's command buffers committed at least `after` ago that have not
++/// retired, each once, by the passes rt's trace sampled of them (rt's `Device::unretired_passes`,
++/// which writes each one's two lines on stderr as it makes them): how many lines. A command buffer
++/// the GPU never finishes has no line of a retirement, and the list of those in flight
++/// (`super::fault`'s `Flights`) names its encoders, not which of them the GPU is in. None unless
++/// rt's environment asks for its watch (`M2V_WATCH_PASSES`): it costs a lock and nothing else
++/// then. rt reads each pass's timestamps from the driver, with no wait, for the second line: a
++/// look calls this after everything it writes of its own, which calls no driver.
++pub(super) fn unretired_passes(after: std::time::Duration) -> usize {
++    let device = DISPLAY.lock().upgrade();
++    device.map_or(0, |device| device.rt().unretired_passes(after).len())
++}
++
+ /// The over-copies' kinds the process logged ([`note_over_copy_kinds`]), over its devices, in the
+ /// order logged: at most rt's 256 of each device.
+ static OVER_COPY_KINDS_LOGGED: crate::core::sync::Mutex<Vec<rt::OverCopyKind>> =
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs b/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs
+index 8e6c9d625bd7c6d8ded60cddbe26142c4ae9bdc4..068775b898030ca3b07ec26410dca969880599a8 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs
+@@ -86,6 +86,11 @@ use std::time::Duration;
+ 
+ use metal2vulkan_runtime as rt;
+ 
++/// How long after its commit a look names a command buffer that has not retired by its passes
++/// (`super::device::unretired_passes`): the time after which the list of those in flight reports
++/// its oldest (`super::fault`'s `Flights::pending_report`).
++const UNRETIRED_AFTER: Duration = Duration::from_secs(2);
++
+ // The system may kill the process before Vulkan reports a device loss. Look at
+ // the latest device alongside its gauges, without keeping the device alive.
+ static WATCH: crate::core::sync::Mutex<Weak<super::fault::Flights>> =
+@@ -303,6 +308,10 @@ impl Looks {
+         {
+             let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+         }
++        // Then what has not retired, by its passes, where rt's environment asks for its watch:
++        // after the report above, which calls no driver, as rt asks the driver for the passes'
++        // timestamps.
++        super::device::unretired_passes(UNRETIRED_AFTER);
+         let gauges = super::device::gauges();
+         if let Some(gauges) = &gauges {
+             super::device::note_gauges(gauges);

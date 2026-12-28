@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:59:28 +0800
+Subject: [PATCH] graphics: size the compile pool by the machine's CPUs on
+ Android
+
+The compile pool and the lanes' budget were sized by the CPUs the process may
+run on as the device is made. On Android that is a cpuset of the moment: the
+activity manager moves an app's processes to a wider one as the app comes to
+the front. On the PICO the host was in a cpuset of two CPUs then, and in one of
+four a moment later, in 20 of the 23 visionOS boots of the app whose logs say
+so; the other three began with six. So the pool mostly had two threads for the
+device's life, and as one thread is always left to the other processes,
+one for backboardd: its pipelines compiled strictly one by one. In a cold
+boot, creates that compile in 90 ms waited 6 s for one that takes 6 s.
+
+os::cpus answers the machine's CPUs on Android, and what it did elsewhere.
+The pool logs its size once.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/reims-vgpu-vulkan/src/os.rs            | 43 +++++++++++
+ crates/reims-vgpu/src/graphics/compile.rs     | 71 +++++++++++--------
+ crates/reims-vgpu/src/graphics/decode/lane.rs |  2 +-
+ 3 files changed, 84 insertions(+), 32 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index 5c18c27f10b760f1170b5d75e31abcaf26f80ca3..261606fd221c83590c90f0dc93e25296fe1de27e 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -95,6 +95,38 @@ pub fn lower_this_thread() {
+         libc::setpriority(libc::PRIO_PROCESS as _, 0, 10);
+     }
+ }
++/// The CPUs to size a device's thread pools by, 1 at the least.
++///
++/// It is what the process may run on now ([`std::thread::available_parallelism`]) but on Android,
++/// whose activity manager moves an app's processes between cpusets as the app comes to the front
++/// and leaves it: a device made while its process is in a narrow one would keep the few threads
++/// of that moment for its life. There it is the CPUs the machine has.
++pub fn cpus() -> usize {
++    cpus_of(cpus_now(), cpus_configured())
++}
++
++/// The CPUs the process may run on now, 1 where the host does not say.
++pub fn cpus_now() -> usize {
++    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
++}
++
++/// The CPUs the machine has, those off now among them, where they say more of the process's life
++/// than the CPUs it may run on now do ([`cpus`]).
++fn cpus_configured() -> Option<usize> {
++    #[cfg(target_os = "android")]
++    {
++        // SAFETY: a sysconf query, which takes no pointer.
++        usize::try_from(unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) }).ok()
++    }
++    #[cfg(not(target_os = "android"))]
++    None
++}
++
++/// [`cpus`], of the CPUs the process may run on `now` and those the machine has, `configured`.
++fn cpus_of(now: usize, configured: Option<usize>) -> usize {
++    now.max(configured.unwrap_or(0)).max(1)
++}
++
+ /// Each live thread of the process, its OS ID, name and CPU time, read at a host's ask for the
+ /// pacing line (`crate::pacing`): from `/proc/self/task` on Linux, with the Mach thread info calls
+ /// on macOS, and from a ToolHelp snapshot with `GetThreadTimes` on Windows
+@@ -233,6 +265,17 @@ pub(crate) mod tests {
+     use super::*;
+     use crate::core::platform::os::vm::HostVm as _;
+ 
++    /// A process in a cpuset of two of the machine's six CPUs counts the six where the machine's
++    /// are asked, and never fewer than it may run on now; where neither says, one
++    #[test]
++    fn a_narrow_cpuset_does_not_size_the_threads() {
++        assert_eq!(cpus_of(2, Some(6)), 6);
++        assert_eq!(cpus_of(8, Some(6)), 8);
++        assert_eq!(cpus_of(2, None), 2);
++        assert_eq!(cpus_of(0, Some(0)), 1);
++        assert!(cpus() >= cpus_now());
++    }
++
+     /// The tests' page is the host's
+     #[test]
+     fn the_tests_page_is_the_hosts() {
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 05f809ba880d638f12018f0b2ad31f9063a83213..b6165da6281325aca5e1a32ac7c0b53df028540c 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -185,17 +185,6 @@ use zerocopy::FromBytes;
+ const MIN_THREADS: usize = 2;
+ const MAX_THREADS: usize = 8;
+ 
+-/// Picks compile pool width from host core count while keeping cores free for render, display,
+-/// audio, and guest threads: unchanged on 1-4 cores, reserves at least 3 cores above 4, capped
+-/// at [`MAX_THREADS`].
+-fn compile_pool_threads(cores: usize) -> usize {
+-    if cores <= 4 {
+-        cores.clamp(MIN_THREADS, 4)
+-    } else {
+-        cores.saturating_sub(3).clamp(4, MAX_THREADS)
+-    }
+-}
+-
+ /// Bounds concurrent speculative pre-pass compiles so synchronous creates always keep dedicated
+ /// threads (1 reserved up to 4 workers, 2 reserved at 5+ workers).
+ fn prepass_limit(started: usize) -> usize {
+@@ -601,14 +590,24 @@ pub(crate) struct CompilePool {
+ }
+ 
+ impl CompilePool {
+-    /// A pool sized by the cores the host offers ([`compile_pool_threads`]): one thread per core
+-    /// on 4 cores or fewer, two at the least; 4 on 5 to 7 cores; and 3 fewer than the cores on 8
+-    /// or more, [`MAX_THREADS`] at the most, so 5 to 8. A thread the host refuses is not started;
+-    /// with none, compiles run where they are handed over. `now` reads the platform's monotonic
+-    /// clock.
++    /// A pool of one thread per CPU of the host's ([`reims_vgpu_vulkan::os::cpus`]), two at the
++    /// least and [`MAX_THREADS`] at the most. A thread the host refuses is not started; with
++    /// none, compiles run where they are handed over. `now` reads the platform's monotonic clock.
++    ///
++    /// Its size is logged once a pool: of a pool of two, one context's compiles hold one thread
++    /// (the module docs, "A thread left to the others"), so all of its creates go one by one.
+     pub(crate) fn new(now: Now) -> CompilePool {
+-        let cores = std::thread::available_parallelism().map_or(MIN_THREADS, |n| n.get());
+-        CompilePool::with_threads(compile_pool_threads(cores), now)
++        let cpus = reims_vgpu_vulkan::os::cpus();
++        let pool = CompilePool::with_threads(cpus.clamp(MIN_THREADS, MAX_THREADS), now);
++        let held_most = pool.shared.state.lock().held_most;
++        log::warn!(
++            target: "reims_vgpu::graphics",
++            "pipelines compile on {} threads, one process's on {held_most} of them at the most \
++             ({cpus} CPUs, {} of them the process's now)",
++            pool.threads,
++            reims_vgpu_vulkan::os::cpus_now()
++        );
++        pool
+     }
+ 
+     /// The platform's monotonic clock, as the pool reads it.
+@@ -1799,6 +1798,25 @@ mod tests {
+         pool.wait_idle();
+     }
+ 
++    /// A pool of two threads runs one context's compiles one by one, one of four three at once:
++    /// what a pool sized by a cpuset of two CPUs cost visionOS's shell, whose creates each waited
++    /// for the whole of the one before
++    #[test]
++    fn a_pool_of_two_threads_is_one_for_a_context() {
++        for (threads, at_once) in [(2, 1), (4, 3)] {
++            let pool = pool(threads);
++            let gate = Arc::new(Gate::default());
++            gate.set(false);
++            let _open = OpensOnDrop(Arc::clone(&gate));
++            for _ in 0..5 {
++                endless(&pool, &gate, CompileKind::Pipeline, 1);
++            }
++            assert_eq!(took(&pool, at_once).len(), at_once);
++            let state = pool.shared.state.lock();
++            assert_eq!(state.next_of(CompileKind::Pipeline, false), None, "of {threads}");
++        }
++    }
++
+     /// A pool of one thread runs every context's compiles on it, as none is left to leave
+     #[test]
+     fn one_thread_is_every_context_s() {
+@@ -2093,18 +2111,9 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn adaptive_pool_sizing_reserves_cores_for_rendering() {
+-        assert_eq!(compile_pool_threads(1), 2);
+-        assert_eq!(compile_pool_threads(2), 2);
+-        assert_eq!(compile_pool_threads(4), 4);
+-        assert_eq!(compile_pool_threads(6), 4);
+-        assert_eq!(compile_pool_threads(8), 5);
+-        assert_eq!(compile_pool_threads(10), 7);
+-        assert_eq!(compile_pool_threads(16), 8);
+-        assert_eq!(prepass_limit(1), 1);
+-        assert_eq!(prepass_limit(2), 1);
+-        assert_eq!(prepass_limit(4), 3);
+-        assert_eq!(prepass_limit(5), 3);
+-        assert_eq!(prepass_limit(8), 6);
++    fn a_pre_pass_leaves_a_thread_or_two_to_the_creates() {
++        for (started, most) in [(1, 1), (2, 1), (4, 3), (5, 3), (8, 6)] {
++            assert_eq!(prepass_limit(started), most, "of {started} threads");
++        }
+     }
+ }
+diff --git a/crates/reims-vgpu/src/graphics/decode/lane.rs b/crates/reims-vgpu/src/graphics/decode/lane.rs
+index b459fb7eaf62ab4f23214382059a293e64acb2f0..f7f78fb7158c55af5d54cc17e13bd2dd938a224d 100644
+--- a/crates/reims-vgpu/src/graphics/decode/lane.rs
++++ b/crates/reims-vgpu/src/graphics/decode/lane.rs
+@@ -158,7 +158,7 @@ impl Budget {
+     /// walk hints. So a device holds a thread of each lane with work and the budget's at most,
+     /// whatever its processes do.
+     pub(crate) fn of_host(threads: Arc<dyn Threads>) -> Arc<Budget> {
+-        let cores = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
++        let cores = reims_vgpu_vulkan::os::cpus();
+         Budget::with_hints(2 * cores + DEFAULT_LANE_MOST, Some(threads))
+     }
+ 

@@ -1,0 +1,466 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:23:40 +0800
+Subject: [PATCH] A replay with no guest beside it makes several creates at
+ once
+
+The kept creates (precompile.rs) are made again one at a time, on one thread at nice 10, as their
+guest runs beside them. An app that has not started its guest can have them made before it does:
+a `force` file that reads `alone` makes them on eight threads, of which as many take entries as the
+process may use CPUs at the moment, but one. Android moves an app that is not seen onto a few CPUs
+and back, so a thread asks before each entry. Each has a context of its own (0xffffff and down), so
+that each lets go of what it made.
+
+`current` names every entry being made, a line each. An interruption makes each suspect,
+even if there was just one. A second interruption excludes it from replay. Keep its record
+so a driver or compiler update can give it another chance.
+
+An entry that takes three seconds or longer is logged at info (`REIMS_VGPU_LOG`).
+
+Upstream-Status: Inappropriate [iDroid's app data directory and replay trigger]
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/reims-vgpu/src/graphics.rs            | 164 +++++++++++++------
+ crates/reims-vgpu/src/graphics/precompile.rs | 147 +++++++++++++----
+ 2 files changed, 229 insertions(+), 82 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index bc50af45430620eb8a4df4be02ac66d2681d70fe..714364fe0bc34b2affa766fcf3af8b09a11a8e92 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -252,6 +252,18 @@ enum Replayed {
+     Unmade,
+ }
+ 
++/// A replay of the kept creates ([`GraphicsControl::precompile`]), which its threads share.
++struct Replay {
++    entries: Vec<precompile::Entry>,
++    /// The next entry to make.
++    next: AtomicUsize,
++    made: AtomicUsize,
++    skipped: AtomicUsize,
++    stopped: AtomicBool,
++    /// When `progress` was last written.
++    told: Mutex<Instant>,
++}
++
+ /// Keeps a pipeline create's form (taken when it was prepared) for the precompile replay, once
+ /// every library it names has a key; a create one of whose libraries was refused or has no key
+ /// is not kept.
+@@ -5782,92 +5794,140 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                     if weak.strong_count() == 0 {
+                         return;
+                     }
+-                    if let Some(precompile::Request::Force) = precompile::take_request() {
+-                        Self::precompile(&weak);
++                    if let Some(precompile::Request::Force { alone }) = precompile::take_request() {
++                        Self::precompile(&weak, alone);
+                     }
+                 }
+             });
+     }
+ 
+-    /// Makes every kept create again, one at a time, in the context no guest process has, while
+-    /// no compile of the guest's waits; then lets go of what it made. What stays is the store's
+-    /// lowerings and the driver's cache.
+-    fn precompile(weak: &Weak<Self>) {
+-        const BATCH: usize = 32;
++    /// Makes every kept create again, in contexts no guest process has, while no compile of the
++    /// guest's waits; then lets go of what it made. What stays is the store's lowerings and the
++    /// driver's cache. One at a time, but where `alone` (no guest runs) on all the CPUs the
++    /// process may use at the moment but one ([`precompile::may_take`]).
++    fn precompile(weak: &Weak<Self>, alone: bool) {
+         let entries = precompile::entries();
++        let threads = if alone { precompile::THREADS_MOST } else { 1 };
+         let total = entries.len();
+-        log::warn!(target: "reims_vgpu::graphics", "precompile: {total} entries");
++        log::warn!(target: "reims_vgpu::graphics", "precompile: {total} entries, up to {threads} at once");
+         let started = Instant::now();
+-        let (mut done, mut made, mut skipped, mut last) = (0, 0, 0, Instant::now());
++        let replay = Replay {
++            entries,
++            next: AtomicUsize::new(0),
++            made: AtomicUsize::new(0),
++            skipped: AtomicUsize::new(0),
++            stopped: AtomicBool::new(false),
++            told: Mutex::new(Instant::now()),
++        };
++        precompile::progress("running", 0, total, 0);
++        std::thread::scope(|scope| {
++            for n in 1..threads {
++                let replay = &replay;
++                let _ = std::thread::Builder::new()
++                    .name(format!("reims-vgpu.precompile-{n}"))
++                    .spawn_scoped(scope, move || {
++                        reims_vgpu_vulkan::pacing::name_this_thread();
++                        Self::precompile_some(weak, replay, n);
++                    });
++            }
++            Self::precompile_some(weak, &replay, 0);
++        });
++        let (made, skipped) = (replay.made.into_inner(), replay.skipped.into_inner());
++        let (done, stopped) = (made + skipped, replay.stopped.into_inner());
++        precompile::progress(
++            if stopped { "stopped" } else { "done" },
++            done,
++            total,
++            skipped,
++        );
++        log::warn!(
++            target: "reims_vgpu::graphics",
++            "precompile: {done} of {total} done in {:.1} s: {made} made, {skipped} skipped{}",
++            started.elapsed().as_secs_f64(),
++            if stopped { ", stopped" } else { "" }
++        );
++        precompile::prune_now();
++    }
++
++    /// Thread `n`'s share of [`Self::precompile`]: the next entry until there is none, its objects
++    /// in a context of its own.
++    fn precompile_some(weak: &Weak<Self>, replay: &Replay, n: usize) {
++        const BATCH: usize = 32;
++        const LONG: Duration = Duration::from_secs(3);
++        const PAUSE: Duration = Duration::from_millis(500);
++        let context = precompile::CONTEXT - n as u32;
++        let total = replay.entries.len();
+         let mut libraries: HashMap<decode::LibraryKey, u64> = HashMap::new();
+         let mut next_id: u64 = 1;
+-        let base = u64::from(precompile::CONTEXT) << RGFX_CONTEXT_OBJ_ID_SHIFT;
+-        let mut stopped = false;
+-        precompile::progress("running", 0, total, 0);
+-        for kept in &entries {
++        let base = u64::from(context) << RGFX_CONTEXT_OBJ_ID_SHIFT;
++        let mut mine = 0;
++        while !replay.stopped.load(Ordering::Relaxed) {
+             if matches!(precompile::take_request(), Some(precompile::Request::Stop)) {
+-                stopped = true;
++                replay.stopped.store(true, Ordering::Relaxed);
+                 break;
+             }
++            if !precompile::may_take(n) && replay.next.load(Ordering::Relaxed) < total {
++                std::thread::sleep(PAUSE);
++                continue;
++            }
+             let Some(me) = weak.upgrade() else { return };
+             while me.pool.busy() {
+                 std::thread::sleep(Duration::from_millis(50));
+             }
++            let Some(kept) = replay
++                .entries
++                .get(replay.next.fetch_add(1, Ordering::Relaxed))
++            else {
++                break;
++            };
++            let begun = Instant::now();
+             // The marker is written and cleared inside the admitted entry: a host that is
+             // quiescing for its exit waits for both, and one that refuses the entry writes none.
+             let outcome = entry::run(|_| {
+-                precompile::making(Some(&kept.hash));
+-                let decoder = me
+-                    .decoders
+-                    .sender(Some(precompile::CONTEXT), Sinks::default());
++                precompile::making(&kept.hash, true);
++                let decoder = me.decoders.sender(Some(context), Sinks::default());
+                 let outcome = me.precompile_one(&decoder, kept, &mut libraries, base, &mut next_id);
+-                precompile::making(None);
++                precompile::making(&kept.hash, false);
+                 outcome
+             });
+-            match outcome {
+-                Ok(Replayed::Made) => made += 1,
+-                // The driver's finish failed: kept, as a later replay may make it.
+-                Ok(Replayed::Unfinished) => skipped += 1,
+-                Ok(Replayed::Unmade) | Err(_) => {
+-                    skipped += 1;
+-                    precompile::remove(&kept.hash);
+-                }
++            let made = matches!(outcome, Ok(Replayed::Made));
++            // One whose driver finish failed is kept, as a later replay may make it.
++            if matches!(outcome, Ok(Replayed::Unmade) | Err(_)) {
++                precompile::remove(&kept.hash);
++            }
++            if begun.elapsed() >= LONG {
++                log::info!(
++                    target: "reims_vgpu::graphics",
++                    "precompile: an entry took {:.1} s",
++                    begun.elapsed().as_secs_f64()
++                );
+             }
+-            done += 1;
+-            if done % BATCH == 0 {
+-                me.precompile_let_go();
++            let count = if made { &replay.made } else { &replay.skipped };
++            count.fetch_add(1, Ordering::Relaxed);
++            mine += 1;
++            if mine % BATCH == 0 {
++                me.precompile_let_go(context);
+                 libraries.clear();
+             }
+-            if last.elapsed() >= Duration::from_secs(1) {
++            let mut told = replay.told.lock();
++            if told.elapsed() >= Duration::from_secs(1) {
++                let skipped = replay.skipped.load(Ordering::Relaxed);
++                let done = replay.made.load(Ordering::Relaxed) + skipped;
+                 precompile::progress("running", done, total, skipped);
+-                last = Instant::now();
++                *told = Instant::now();
+             }
+         }
+         if let Some(me) = weak.upgrade() {
+-            me.precompile_let_go();
++            me.precompile_let_go(context);
+         }
+-        precompile::progress(
+-            if stopped { "stopped" } else { "done" },
+-            done,
+-            total,
+-            skipped,
+-        );
+-        log::warn!(
+-            target: "reims_vgpu::graphics",
+-            "precompile: {done} of {total} done in {:.1} s: {made} made, {skipped} skipped{}",
+-            started.elapsed().as_secs_f64(),
+-            if stopped { ", stopped" } else { "" }
+-        );
+-        precompile::prune_now();
+     }
+ 
+-    /// Lets go of everything the replay made: its pipelines, and its libraries into the cache.
+-    fn precompile_let_go(&self) {
++    /// Lets go of everything the replay made in `context`: its pipelines, and its libraries into
++    /// the cache.
++    fn precompile_let_go(&self, context: u32) {
+         entry::run(|_| {
+-            let decoder = self
+-                .decoders
+-                .sender(Some(precompile::CONTEXT), Sinks::default());
+-            decoder.drop_context(&self.device, precompile::CONTEXT);
++            let decoder = self.decoders.sender(Some(context), Sinks::default());
++            decoder.drop_context(&self.device, context);
+         });
+     }
+ 
+diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
+index 6df4b8cf2a0c3cf2fd04f3df8022f90a4d53b58d..559c4bbcd144583d5a07a4afe36aef61a2198485 100644
+--- a/crates/reims-vgpu/src/graphics/precompile.rs
++++ b/crates/reims-vgpu/src/graphics/precompile.rs
+@@ -5,7 +5,12 @@
+ //! ids zeroed and its libraries' content keys) and each library's bytes once, by key. A `force`
+ //! file there makes the host make every entry again in the background
+ //! (`GraphicsControl::precompile`), so the store and the driver's cache are warm before the guest
+-//! asks; `stop` ends that early. `progress` says how far it got.
++//! asks; `stop` ends that early. `progress` says how far it got. A `force` that reads `alone` is of
++//! an app whose guest has not started: the entries are then made on several threads at once.
++//!
++//! `current` names the entries being made. One interruption makes an entry suspect, two
++//! exclude it from replay. Keep its bytes so a new driver or compiler can try again when
++//! the app clears the exclusions on a GPU cache key change.
+ //!
+ //! An entry is `MAGIC`, the form's length (u32), the form, the library count (u32), each library's
+ //! offset (u32) and key, then the first time it was seen (u64, milliseconds since the host
+@@ -32,9 +37,21 @@ use super::decode::LibraryKey;
+ 
+ pub(crate) const ENV_VAR: &str = "REIMS_VGPU_PRECOMPILE";
+ 
+-/// The context the replay's objects live in, which no guest process is given.
++/// The context the replay's objects live in, which no guest process is given: its first thread's.
++/// Each further thread has the one below ([`THREADS_MOST`]).
+ pub(crate) const CONTEXT: u32 = (1 << (64 - RGFX_CONTEXT_OBJ_ID_SHIFT)) - 1;
+ 
++/// The most threads a replay with no guest beside it has.
++pub(crate) const THREADS_MOST: usize = 8;
++
++/// Whether the replay's thread `n` may take an entry now: the first always, each further one while
++/// the process may use more CPUs than `n + 1`. Android moves an app that is not seen onto a few
++/// CPUs (two of eight on a PICO Space Pro that nobody wears) and back, so this is asked before each
++/// entry and not once.
++pub(crate) fn may_take(n: usize) -> bool {
++    n == 0 || std::thread::available_parallelism().is_ok_and(|cpus| n + 1 < cpus.get())
++}
++
+ const MAGIC: &[u8; 8] = b"RVGPC001";
+ const CAP_BYTES: u64 = 128 << 20;
+ const KEEP_BYTES: u64 = 96 << 20;
+@@ -69,7 +86,10 @@ pub(crate) struct Entry {
+ }
+ 
+ pub(crate) enum Request {
+-    Force,
++    /// `alone`: no guest runs, nor will until the replay is done.
++    Force {
++        alone: bool,
++    },
+     Stop,
+ }
+ 
+@@ -88,6 +108,7 @@ struct Store {
+     dir: PathBuf,
+     started: Instant,
+     quarantined: HashSet<Hash>,
++    making: Mutex<HashSet<Hash>>,
+     index: Arc<Mutex<Index>>,
+     writes: Sender<Write>,
+ }
+@@ -136,24 +157,7 @@ pub(crate) fn on() -> bool {
+ fn open(dir: PathBuf) -> Option<Store> {
+     fs::create_dir_all(dir.join("entries")).ok()?;
+     fs::create_dir_all(dir.join("blobs")).ok()?;
+-    let mut quarantined: HashSet<Hash> = fs::read_to_string(dir.join("quarantine"))
+-        .unwrap_or_default()
+-        .lines()
+-        .filter_map(unhex)
+-        .collect();
+-    // A replay that ended the process inside an entry left its name: never make it again.
+-    if let Some(hash) = fs::read_to_string(dir.join("current"))
+-        .ok()
+-        .as_deref()
+-        .and_then(unhex)
+-    {
+-        quarantined.insert(hash);
+-        let _ = fs::remove_file(entry_path(&dir, &hash));
+-        let list: String = quarantined.iter().map(|h| hex(h) + "\n").collect();
+-        let _ = write_whole(&dir.join("quarantine"), list.as_bytes());
+-        let _ = fs::remove_file(dir.join("current"));
+-        log::warn!(target: "reims_vgpu::graphics", "precompile: entry {} ended the host, quarantined", hex(&hash));
+-    }
++    let quarantined = quarantine(&dir);
+     let index = Arc::new(Mutex::new(Index {
+         seen: HashSet::new(),
+         blobs: names(&dir.join("blobs")),
+@@ -168,11 +172,48 @@ fn open(dir: PathBuf) -> Option<Store> {
+         dir,
+         started: Instant::now(),
+         quarantined,
++        making: Mutex::default(),
+         index,
+         writes,
+     })
+ }
+ 
++/// The hashes file `name` lists, a line each.
++fn listed(dir: &Path, name: &str) -> HashSet<Hash> {
++    fs::read_to_string(dir.join(name))
++        .unwrap_or_default()
++        .lines()
++        .filter_map(unhex)
++        .collect()
++}
++
++fn write_list<'a>(dir: &Path, name: &str, hashes: impl IntoIterator<Item = &'a Hash>) {
++    let list: String = hashes.into_iter().map(|h| hex(h) + "\n").collect();
++    let _ = write_whole(&dir.join(name), list.as_bytes());
++}
++
++/// Entries left in progress twice with this GPU cache key.
++fn quarantine(dir: &Path) -> HashSet<Hash> {
++    let mut quarantined = listed(dir, "quarantine");
++    let left = listed(dir, "current");
++    if left.is_empty() {
++        return quarantined;
++    }
++    let mut suspects = listed(dir, "suspects");
++    for hash in &left {
++        if suspects.insert(*hash) {
++            continue;
++        }
++        suspects.remove(hash);
++        quarantined.insert(*hash);
++        log::warn!(target: "reims_vgpu::graphics", "precompile: entry {} interrupted twice, quarantined", hex(hash));
++    }
++    write_list(dir, "quarantine", &quarantined);
++    write_list(dir, "suspects", &suspects);
++    let _ = fs::remove_file(dir.join("current"));
++    quarantined
++}
++
+ /// The writer: prunes, then carries out each write, counting what the directory holds and
+ /// pruning again whenever a write takes it past [`CAP_BYTES`].
+ fn write_all(
+@@ -301,14 +342,20 @@ pub(crate) fn blob(key: &LibraryKey) -> Option<Vec<u8>> {
+     fs::read(store()?.dir.join("blobs").join(hex(key))).ok()
+ }
+ 
+-/// Marks `hash` as being made, or nothing (`None`) as being made.
+-pub(crate) fn making(hash: Option<&Hash>) {
++/// Marks `hash` as being made, or as made (`false`).
++pub(crate) fn making(hash: &Hash, now: bool) {
+     let Some(store) = store() else { return };
+-    let path = store.dir.join("current");
+-    let _ = match hash {
+-        Some(hash) => write_whole(&path, hex(hash).as_bytes()),
+-        None => fs::remove_file(path),
+-    };
++    let mut making = store.making.lock().unwrap_or_else(|p| p.into_inner());
++    if now {
++        making.insert(*hash);
++    } else {
++        making.remove(hash);
++    }
++    if making.is_empty() {
++        let _ = fs::remove_file(store.dir.join("current"));
++    } else {
++        write_list(&store.dir, "current", making.iter());
++    }
+ }
+ 
+ pub(crate) fn remove(hash: &Hash) {
+@@ -323,9 +370,11 @@ pub(crate) fn take_request() -> Option<Request> {
+     if fs::remove_file(dir.join("stop")).is_ok() {
+         return Some(Request::Stop);
+     }
+-    fs::remove_file(dir.join("force"))
++    let force = dir.join("force");
++    let alone = fs::read_to_string(&force).is_ok_and(|text| text.trim() == "alone");
++    fs::remove_file(force)
+         .ok()
+-        .map(|_| Request::Force)
++        .map(|_| Request::Force { alone })
+ }
+ 
+ pub(crate) fn progress(state: &str, done: usize, total: usize, skipped: usize) {
+@@ -692,6 +741,44 @@ mod tests {
+         let _ = fs::remove_dir_all(&dir);
+     }
+ 
++    #[test]
++    fn one_interruption_alone_does_not_condemn_a_pipeline() {
++        let dir = scratch("interrupted");
++        fs::create_dir_all(dir.join("entries")).unwrap();
++        let hash = [1; 32];
++        let entry = entry_path(&dir, &hash);
++        fs::write(&entry, b"kept").unwrap();
++        write_list(&dir, "current", [&hash]);
++        assert!(quarantine(&dir).is_empty());
++        write_list(&dir, "current", [&hash]);
++        assert!(quarantine(&dir).contains(&hash));
++        assert_eq!(fs::read(entry).unwrap(), b"kept");
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn of_several_entries_a_dead_host_left_the_one_left_twice_is_made_no_more() {
++        let dir = scratch("quarantine");
++        fs::create_dir_all(dir.join("entries")).unwrap();
++        let [a, b, c] = [[1; 32], [2; 32], [3; 32]];
++        for hash in [a, b, c] {
++            fs::write(entry_path(&dir, &hash), b"entry").unwrap();
++        }
++        write_list(&dir, "current", [&a, &b]);
++        assert!(quarantine(&dir).is_empty());
++        assert_eq!(names(&dir.join("entries")).len(), 3);
++        // Nothing was left this time.
++        assert!(quarantine(&dir).is_empty());
++        write_list(&dir, "current", [&b, &c]);
++        assert_eq!(quarantine(&dir), HashSet::from([b]));
++        assert_eq!(names(&dir.join("entries")), HashSet::from([a, b, c]));
++        // The last entry was also in the previous interrupted batch.
++        write_list(&dir, "current", [&c]);
++        assert_eq!(quarantine(&dir), HashSet::from([b, c]));
++        assert_eq!(quarantine(&dir), HashSet::from([b, c]));
++        let _ = fs::remove_dir_all(&dir);
++    }
++
+     #[test]
+     fn hex_round_trips() {
+         let hash = [0xab; 32];

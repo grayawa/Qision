@@ -1,0 +1,780 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:13:19 +0800
+Subject: [PATCH] Hold no command buffer for the driver's compile of a render
+ pipeline, where asked
+
+A pipeline create answers before the driver's compile (its finish), and from
+the answer to the finish's end the pipeline is pending: a command buffer
+that names it waits on its lane. A draw that needs another form of a state
+than its create made has the driver compile that one at the draw, on the
+lane too. With nothing of them in the driver's cache each is seconds. A
+compositor whose every frame is one such command buffer then makes no
+picture: on a headset, while a window with new materials opened, 57 creates
+came in 8 groups over 41 s, the driver took up to 5.5 s for one pipeline,
+and the picture stood still for every process.
+
+REIMS_VGPU_LATE_PIPELINES=1 asks for the other order, for a host whose
+picture has to follow a head:
+
+- rt leaves out a draw for several views without shader stores
+  while its VkPipeline is made
+  (Device::make_late_pipelines_with), and two threads of the platform's,
+  reims-vgpu.graphics-late-*, make what was left out: inside the exit gate's
+  making step, at a background thread's priority.
+- A render pipeline is stored as its create is answered, for one view as
+  for several. Its finish runs on the pool as before and stores nothing, so
+  no command buffer waits on its lane for it; a keyed create's answer is
+  still kept after the finish. A draw for one view makes the form its pass
+  takes at its encode, or waits there for that form's make in flight.
+- rt makes one form of a pipeline in a make and hands the other's to the
+  same threads (LateMake::Form), which make it after everything a draw was
+  left out for. The queues hold up to 128 missing draws and 32 alternate
+  forms. Overflow never waits for room and a later draw can retry.
+
+The first trial on the headset stored only the pipelines for several views
+at their reply. Its longest stand-still, 11.5 s, was one pipeline for one
+view of the compositor's: 6.8 s until a compile thread took its create,
+then its command buffer 4.5 s on the lane for the finish, 4.0 s of them
+again for a thread. The finish of a pending pipeline also makes the form
+the create's descriptor names, which need not be the one the pass takes: a
+draw then waits for both.
+
+A compute pipeline is stored after its finish, and every draw but one for
+several views waits for its pipeline, as before: only a draw for several
+views is one that is drawn again each frame. Unset, nothing changes.
+
+The counts line carries the draws left out (rt-draws-left-out), the makes
+(rt-late-pipelines) and their time (rt-late-pipeline-ns).
+
+Tested with the fake platform: a render pipeline for two views and one for
+a single view are in the table with their finish held, a compute pipeline
+and a render pipeline of a host that did not ask stay pending; and the
+threads' queue, with its order, and the counts' fold by themselves.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform.rs   |   1 +
+ .../src/rt_platform/device.rs                 |  54 ++-
+ .../reims-vgpu-vulkan/src/rt_platform/late.rs | 330 ++++++++++++++++++
+ crates/reims-vgpu/src/graphics.rs             |  58 ++-
+ crates/reims-vgpu/src/graphics/compile.rs     |  13 +
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |  20 ++
+ .../reims-vgpu/src/graphics/tests/settle.rs   |  60 ++++
+ docs/degradation-codes.md                     |   3 +
+ 8 files changed, 529 insertions(+), 10 deletions(-)
+ create mode 100644 crates/reims-vgpu-vulkan/src/rt_platform/late.rs
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform.rs b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+index 32c09591582ebe5004c24126579828b0da2f3663..3fa1cf8df72481fa738fed2a9b4082920ebca135 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+@@ -62,6 +62,7 @@ pub mod gauge_log;
+ pub mod handler_times;
+ pub mod heap;
+ pub mod icb;
++pub mod late;
+ pub mod library;
+ pub mod overlap;
+ pub mod pipeline;
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 7b60426e34da2de73bde76d9fbe8089a6ad91c02..244a61ca75473210ba03ab8f9dec5df04d1db9a1 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -920,6 +920,17 @@ pub const UNFINISHED_WAIT_NS_CODE: &str = "rt-first-use-unfinished-wait-ns";
+ /// ([`note_highest_metrics`]).
+ pub const UNFINISHED_WAIT_MAX_NS_CODE: &str = "rt-first-use-unfinished-wait-max-ns";
+ 
++/// The code of the draws for several views left out while their pipeline was made
++/// (`Metrics::left_out_draws`; `super::late`), an amount on the counts line ([`fold_metrics`]).
++pub const DRAWS_LEFT_OUT_CODE: &str = "rt-draws-left-out";
++
++/// The code of the pipelines made apart from the draws left out for them
++/// (`Metrics::late_pipelines`), an amount on the counts line ([`fold_metrics`]).
++pub const LATE_PIPELINES_CODE: &str = "rt-late-pipelines";
++
++/// The code of those makes' nanoseconds in all (`Metrics::late_pipeline_nanos`).
++pub const LATE_PIPELINE_NS_CODE: &str = "rt-late-pipeline-ns";
++
+ /// The code of the longest a command buffer stayed committed and not yet scheduled, in
+ /// nanoseconds (`Metrics::longest_unsubmitted_nanos`), an amount risen to it
+ /// ([`note_highest_metrics`]).
+@@ -1506,7 +1517,8 @@ const UNKEPT_KIND_METRICS: usize = 16;
+ /// and by moment, the draws of stencil
+ /// output by bits, the executions of indirect command buffers and the commands their ranges
+ /// named, the main pipelines the states' finishes made and their nanoseconds, the
+-/// first-use waits for an unfinished main pipeline and their nanoseconds, the over-copies of a
++/// first-use waits for an unfinished main pipeline and their nanoseconds, the draws for several
++/// views left out, the pipelines made apart from them and their nanoseconds, the over-copies of a
+ /// kind rt kept none of, the flushes and invalidates of Shared memory, their bytes and the calls
+ /// that failed, the restoring makes, their two waits' nanoseconds, the submissions their
+ /// waits began behind, and those of them whose restore rode uploads of shared memory and their
+@@ -1523,7 +1535,7 @@ const UNKEPT_KIND_METRICS: usize = 16;
+ /// during frees and their time, the tiled textures' fills and their bytes, the over-copies of the
+ /// copy-ins and those draws took for rows, and the rows' contents, their time, those no dispatch
+ /// runs and the dispatches that reached rows, and the coherence calls' wall time.
+-const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 139;
++const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 142;
+ 
+ /// The metrics the counts line carries at their highest ([`highest_metrics`]): rt's maxima since
+ /// a device was made.
+@@ -2064,7 +2076,10 @@ fn over_copy_kind_line(
+ /// ([`INDIRECT_EXECUTION_COMMANDS_CODE`]), the main pipelines the states' finishes made
+ /// ([`FINISHED_PIPELINES_CODE`]) and their nanoseconds ([`FINISHED_PIPELINE_NS_CODE`]), the
+ /// first-use waits for an unfinished main pipeline ([`UNFINISHED_WAITS_CODE`]) and their
+-/// nanoseconds ([`UNFINISHED_WAIT_NS_CODE`]), the over-copies of a kind rt kept none of
++/// nanoseconds ([`UNFINISHED_WAIT_NS_CODE`]), the draws for several views left out while their
++/// pipeline was made ([`DRAWS_LEFT_OUT_CODE`]), the pipelines made apart from them
++/// ([`LATE_PIPELINES_CODE`]) and their nanoseconds ([`LATE_PIPELINE_NS_CODE`]), the over-copies
++/// of a kind rt kept none of
+ /// ([`OVER_COPIES_UNKEPT_KIND_CODE`]), and the flushes of Shared memory ([`SHARED_FLUSHES_CODE`])
+ /// and their bytes ([`SHARED_FLUSHED_BYTES_CODE`]), its invalidates ([`SHARED_INVALIDATES_CODE`])
+ /// and their bytes ([`SHARED_INVALIDATED_BYTES_CODE`]), and those calls that failed
+@@ -2199,6 +2214,9 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
+         (FINISHED_PIPELINE_NS_CODE, m.finished_pipeline_nanos),
+         (UNFINISHED_WAITS_CODE, m.first_use_unfinished_waits),
+         (UNFINISHED_WAIT_NS_CODE, m.first_use_unfinished_wait_nanos),
++        (DRAWS_LEFT_OUT_CODE, m.left_out_draws),
++        (LATE_PIPELINES_CODE, m.late_pipelines),
++        (LATE_PIPELINE_NS_CODE, m.late_pipeline_nanos),
+         (OVER_COPIES_UNKEPT_KIND_CODE, m.over_copies_unkept_kind),
+         (SHARED_FLUSHES_CODE, m.shared_flushes),
+         (SHARED_FLUSHED_BYTES_CODE, m.shared_flushed_bytes),
+@@ -2800,6 +2818,8 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+     // helper's device takes too, leaves it out.
+     options.host_memory_limit = host_memory_limit;
+     let device = rt::Device::new(physical, options)?;
++    // Its draws for several views leave out what is not made, where the host asks (`super::late`).
++    super::late::begin(&device);
+     // Where it binds no several dma-bufs behind one buffer, a view more than one holds is mapped
+     // from its files from the first (`buffer`'s docs, "Pages no pin takes").
+     #[cfg(any(target_os = "linux", target_os = "android"))]
+@@ -5378,6 +5398,34 @@ mod tests {
+         assert_eq!(rose, [5, 50_500_000]);
+     }
+ 
++    /// rt's draws left out, the pipelines made apart from them and their nanoseconds go to the
++    /// counts by their rise ([`folded_counts`]; `super::super::late`).
++    #[test]
++    fn the_draws_left_out_and_the_late_pipelines_fold_by_their_rise() {
++        let codes = [
++            DRAWS_LEFT_OUT_CODE,
++            LATE_PIPELINES_CODE,
++            LATE_PIPELINE_NS_CODE,
++        ];
++        let counts = || {
++            let all = crate::answer::degradation_counts();
++            codes.map(|code| (all.iter()).find(|(c, _)| c == code).map_or(0, |&(_, n)| n))
++        };
++        let before = counts();
++        let mut m = rt::Metrics::default();
++        m.left_out_draws = 40;
++        m.late_pipelines = 2;
++        m.late_pipeline_nanos = 900_000_000;
++        let mut folded = [0; FOLDED_METRICS];
++        fold(&mut folded, folded_counts(&m));
++        m.left_out_draws += 2;
++        m.late_pipelines += 1;
++        m.late_pipeline_nanos += 4_000_000_000;
++        fold(&mut folded, folded_counts(&m));
++        let rose: Vec<u64> = (counts().iter().zip(before)).map(|(a, b)| a - b).collect();
++        assert_eq!(rose, [42, 3, 4_900_000_000]);
++    }
++
+     /// rt's tiled fills and their bytes go to the counts by their rise ([`folded_counts`]).
+     #[test]
+     fn the_tiled_fills_fold_by_their_rise() {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/late.rs b/crates/reims-vgpu-vulkan/src/rt_platform/late.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c05e08ff0859a9560da46b28bc3df7b0e16f9ce0
+--- /dev/null
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/late.rs
+@@ -0,0 +1,330 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Pipelines made late: where the host asks for it ([`ENV_VAR`]), a draw for several views does
++//! not wait for the driver's compiler.
++//!
++//! Metal's creators answer once the pipeline is compiled, so a Metal draw never waits for a
++//! compile. Here a state's `VkPipeline` can still be owed as a draw first needs it: the state's
++//! own, whose create answered before the driver's compile (rt's `finish_pipeline`), or the one of
++//! a form only the draw knows (rt's `DrawForm`: the pass's formats, the vertex amplification).
++//! Such a draw makes the pipeline on its command buffer's thread or waits there for the make in
++//! flight, rt's first-use wait. On a driver with nothing of it in its cache that is seconds for
++//! one pipeline, and a compositor that draws every display frame makes none meanwhile: the
++//! picture stands still for every process.
++//!
++//! - **What is left out.** With the variable set to `1`, a draw of an encoder whose vertex
++//!   amplification count is above one and whose shaders do not write memory records
++//!   nothing while its pipeline is not made (rt's
++//!   `Device::make_late_pipelines_with`), and the make is handed to the threads here, once per
++//!   pipeline until it ends. The draws of the frames after its end record as ever. A draw for
++//!   several views is one of a picture for the eyes, drawn again each frame: what a frame lacks,
++//!   a later one has. Every other draw waits as before: a pass for one view may be drawn once and
++//!   kept (a glyph cache, a filter's result), and a draw left out of it would stay missing.
++//! - **Its store.** A render pipeline is then stored as its create is answered, its finish still
++//!   owed (`reims-vgpu`'s `GraphicsControl::settle`), so a command buffer that names it is not
++//!   held on its lane for a thread of the compile pool's and the driver's compile: its draws for
++//!   several views are left out meanwhile, and a draw for one view makes the form its pass takes
++//!   at its encode, or waits there for that form's make in flight.
++//! - **One form a make.** On a device without the attachment feedback loop a pipeline has two
++//!   render pass object forms, and rt otherwise makes both in one make, the second on a helper
++//!   thread, the caller waiting for the longer. With the makes handed here, rt makes the form
++//!   asked for alone and hands the other's here too (rt's `LateMake::Form`): a draw, or a
++//!   finish, waits for no form it does not take, and the driver compiles as many pipelines at
++//!   once as the threads here and the compile pool's are, not twice as many.
++//! - **The threads.** [`THREADS`] threads, `reims-vgpu.graphics-late-*`, started at the first
++//!   device's open and kept for the process: each make inside the exit gate's making step, as a
++//!   compile of the pool's is (`crate::exit_gate`), and at a background thread's priority
++//!   (`crate::os::lower_this_thread`), so the makes take no CPU a command buffer's thread asks
++//!   for. A make a draw was left out for goes before every other form's, oldest first among its
++//!   kind: what a frame lacks comes before what nothing has drawn with yet. Another form's make
++//!   is taken [`FORM_AFTER`] after it was handed over at the earliest: a draw for one view that
++//!   takes that form comes within frames of the pipeline's create and makes it itself, at its
++//!   own thread's priority, where no make of it is in flight; begun here at once, the make would
++//!   be in flight at a background priority, and the draw's thread would wait for it behind every
++//!   thread that runs. Where no thread starts, nothing is asked of rt, and every draw waits as
++//!   before.
++//! - **What it changes for the guest.** A frame can lack what a Mac's would have drawn: Metal
++//!   never drops a draw. It is a host's choice for a guest whose picture has to follow its
++//!   viewer's head, off by default. The draws left out and the makes are counted
++//!   (`super::device`: [`DRAWS_LEFT_OUT_CODE`](super::device::DRAWS_LEFT_OUT_CODE),
++//!   [`LATE_PIPELINES_CODE`](super::device::LATE_PIPELINES_CODE) and its times).
++
++use std::collections::VecDeque;
++use std::sync::{Arc, OnceLock};
++use std::time::{Duration, Instant};
++
++use metal2vulkan_runtime as rt;
++
++use crate::core::sync::{Condvar, Mutex};
++
++/// The variable that asks for it: `1`, and anything else is the default, every draw waiting.
++pub const ENV_VAR: &str = "REIMS_VGPU_LATE_PIPELINES";
++
++/// The threads that make the pipelines: two, so one pipeline the driver takes seconds over holds
++/// up no other, and the makes take no more of the CPUs than that beside the compile pool's.
++const THREADS: usize = 2;
++
++/// How long another form's make waits before a thread takes it (the module docs, "The threads").
++const FORM_AFTER: Duration = Duration::from_secs(2);
++
++/// Independent limits so alternate forms cannot crowd out missing draws. Keep the
++/// oldest requests. A later frame can retry a dropped draw without waiting for room.
++const DRAW_LIMIT: usize = 128;
++const FORM_LIMIT: usize = 32;
++
++/// The threads' names, each with its number after it.
++const THREAD_PREFIX: &str = "reims-vgpu.graphics-late-";
++
++/// A make rt handed over.
++type Job = Box<dyn FnOnce() + Send>;
++
++/// The makes handed over and not yet taken by a thread: those a draw was left out for, and the
++/// other forms' (rt's `LateMake`), each with the time a thread may take it from, each oldest
++/// first.
++struct Makes {
++    queue: Mutex<(VecDeque<Job>, VecDeque<(Instant, Job)>)>,
++    handed: Condvar,
++    /// How long another form's make waits ([`FORM_AFTER`]; the tests' own).
++    form_after: Duration,
++}
++
++impl Default for Makes {
++    fn default() -> Makes {
++        Makes::with_forms_after(FORM_AFTER)
++    }
++}
++
++impl Makes {
++    /// No makes, another form's taken `form_after` after it is handed over at the earliest.
++    fn with_forms_after(form_after: Duration) -> Makes {
++        Makes {
++            queue: Mutex::default(),
++            handed: Condvar::new(),
++            form_after,
++        }
++    }
++
++    /// Hands `job`, a make for `why`, to the threads.
++    fn hand(&self, why: rt::LateMake, job: Job) {
++        let mut queue = self.queue.lock();
++        match why {
++            rt::LateMake::Draw if queue.0.len() < DRAW_LIMIT => queue.0.push_back(job),
++            rt::LateMake::Form if queue.1.len() < FORM_LIMIT => {
++                queue.1.push_back((Instant::now() + self.form_after, job));
++            }
++            rt::LateMake::Draw => {
++                drop(queue);
++                crate::answer::count_kind("rt-draw-queue-full");
++                return;
++            }
++            rt::LateMake::Form => return,
++        }
++        drop(queue);
++        self.handed.notify_one();
++    }
++
++    /// The next make, waited for: the oldest a draw was left out for, else the oldest of another
++    /// form once its time has come.
++    fn next(&self) -> Job {
++        let mut queue = self.queue.lock();
++        loop {
++            if let Some(job) = queue.0.pop_front() {
++                return job;
++            }
++            let due = queue.1.front().map(|(from, _)| *from);
++            match due.map(|from| from.saturating_duration_since(Instant::now())) {
++                Some(Duration::ZERO) => {
++                    if let Some((_, job)) = queue.1.pop_front() {
++                        return job;
++                    }
++                }
++                Some(left) => {
++                    self.handed.wait_for(&mut queue, left);
++                }
++                None => self.handed.wait(&mut queue),
++            }
++        }
++    }
++}
++
++/// Whether the host asked for it ([`ENV_VAR`]), read once per process.
++pub fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| asked(std::env::var_os(ENV_VAR).as_deref()))
++}
++
++/// Whether `value`, the variable's, asks for it.
++fn asked(value: Option<&std::ffi::OsStr>) -> bool {
++    value.is_some_and(|value| value == "1")
++}
++
++/// The process's makes and whether a thread serves them, the threads started at the first ask.
++fn makes() -> Option<&'static Arc<Makes>> {
++    static MAKES: OnceLock<Option<Arc<Makes>>> = OnceLock::new();
++    MAKES
++        .get_or_init(|| {
++            let makes = Arc::new(Makes::default());
++            let started = (0..THREADS)
++                .filter(|i| start(Arc::clone(&makes), *i))
++                .count();
++            (started > 0).then_some(makes)
++        })
++        .as_ref()
++}
++
++/// Starts thread `i` of `makes`: whether it started.
++fn start(makes: Arc<Makes>, i: usize) -> bool {
++    std::thread::Builder::new()
++        .name(format!("{THREAD_PREFIX}{i}"))
++        .spawn(move || {
++            crate::pacing::name_this_thread();
++            // Long work, off the guest's wake path, and behind every thread that draws.
++            crate::os::keep_kernel_slice();
++            crate::os::lower_this_thread();
++            loop {
++                let job = makes.next();
++                // A making of the exit gate's, as a compile of the pool's: the exit waits for
++                // it, and one taken after the exit began parks the thread, its make not run.
++                let Some(_making) = crate::exit_gate::making() else {
++                    crate::exit_gate::stay()
++                };
++                job();
++            }
++        })
++        .is_ok()
++}
++
++/// Has `device`'s draws for several views leave out what is not made, where the host asked for it
++/// and a thread makes it meanwhile (the module docs); nothing otherwise. Says so once, at warn.
++pub(super) fn begin(device: &rt::Device) {
++    if !on() {
++        return;
++    }
++    let Some(makes) = makes() else {
++        log::warn!(
++            target: "reims_vgpu::graphics",
++            "{ENV_VAR}: no thread could be started: every draw waits for its pipeline"
++        );
++        return;
++    };
++    let makes = Arc::clone(makes);
++    device.make_late_pipelines_with(move |why, job| makes.hand(why, job));
++    log::warn!(
++        target: "reims_vgpu::graphics",
++        "{ENV_VAR}: a draw for several views without shader stores is left out while its pipeline is made, on \
++         {THREADS} threads, which make a pipeline's other form too; a render pipeline is stored \
++         at its reply"
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    #[test]
++    fn only_a_one_asks_for_it() {
++        let asks = |value: &str| asked(Some(std::ffi::OsStr::new(value)));
++        assert!(asks("1"));
++        assert!(!asks("0") && !asks("") && !asks("yes") && !asked(None));
++    }
++
++    #[test]
++    fn a_burst_of_distinct_pipelines_keeps_both_queues_bounded() {
++        use rt::LateMake::{Draw, Form};
++        let makes = Makes::with_forms_after(Duration::ZERO);
++        let dropped = || {
++            crate::answer::degradation_counts()
++                .into_iter()
++                .find(|(code, _)| code == "rt-draw-queue-full")
++                .map_or(0, |(_, n)| n)
++        };
++        let before = dropped();
++        let kept = Arc::new(());
++        for _ in 0..4096 {
++            for why in [Form, Draw] {
++                let hold = Arc::clone(&kept);
++                makes.hand(why, Box::new(move || drop(hold)));
++            }
++        }
++        assert_eq!(dropped() - before, (4096 - DRAW_LIMIT) as u64);
++        let total = DRAW_LIMIT + FORM_LIMIT;
++        assert_eq!(Arc::strong_count(&kept), 1 + total);
++        for _ in 0..total {
++            makes.next()();
++        }
++        assert_eq!(Arc::strong_count(&kept), 1);
++    }
++
++    #[test]
++    fn the_makes_are_taken_oldest_first() {
++        let makes = Makes::with_forms_after(Duration::ZERO);
++        let order = Arc::new(Mutex::new(Vec::new()));
++        for i in 0..3 {
++            let order = Arc::clone(&order);
++            makes.hand(rt::LateMake::Draw, Box::new(move || order.lock().push(i)));
++        }
++        for _ in 0..3 {
++            makes.next()();
++        }
++        assert_eq!(*order.lock(), [0, 1, 2]);
++    }
++
++    #[test]
++    fn a_make_a_draw_was_left_out_for_goes_before_another_form_s() {
++        use rt::LateMake::{Draw, Form};
++        let makes = Makes::with_forms_after(Duration::ZERO);
++        let order = Arc::new(Mutex::new(Vec::new()));
++        for (i, why) in [Form, Draw, Form, Draw].into_iter().enumerate() {
++            let order = Arc::clone(&order);
++            makes.hand(why, Box::new(move || order.lock().push(i)));
++        }
++        for _ in 0..4 {
++            makes.next()();
++        }
++        assert_eq!(*order.lock(), [1, 3, 0, 2]);
++    }
++
++    #[test]
++    fn another_form_s_make_is_taken_once_its_time_has_come() {
++        const AFTER: Duration = Duration::from_millis(150);
++        let makes = Arc::new(Makes::with_forms_after(AFTER));
++        let order = Arc::new(Mutex::new(Vec::new()));
++        let note = |name: &'static str| -> Job {
++            let order = Arc::clone(&order);
++            Box::new(move || order.lock().push((name, Instant::now())))
++        };
++        let handed = Instant::now();
++        makes.hand(rt::LateMake::Form, note("form"));
++        let taker = {
++            let makes = Arc::clone(&makes);
++            std::thread::spawn(move || (0..2).for_each(|_| makes.next()()))
++        };
++        // A make a draw was left out for, handed over while the thread waits for the form's time.
++        std::thread::sleep(Duration::from_millis(30));
++        makes.hand(rt::LateMake::Draw, note("draw"));
++        taker.join().expect("the taker");
++        let order = order.lock();
++        assert_eq!([order[0].0, order[1].0], ["draw", "form"]);
++        assert!(order[0].1.duration_since(handed) < AFTER, "the draw's make waited");
++        assert!(order[1].1.duration_since(handed) >= AFTER, "the form's came early");
++    }
++
++    #[test]
++    fn a_thread_waits_for_a_make_and_runs_it() {
++        let makes = Arc::new(Makes::default());
++        let ran = Arc::new(AtomicUsize::new(0));
++        let taker = {
++            let (makes, ran) = (Arc::clone(&makes), Arc::clone(&ran));
++            std::thread::spawn(move || {
++                makes.next()();
++                ran.load(Ordering::SeqCst)
++            })
++        };
++        let job = Arc::clone(&ran);
++        let job: Job = Box::new(move || {
++            job.fetch_add(1, Ordering::SeqCst);
++        });
++        makes.hand(rt::LateMake::Draw, job);
++        assert_eq!(taker.join().expect("the taker"), 1);
++    }
++}
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 7582a262508164a66f51b81219b96b6c739274a6..bb70896ac3bd62167212ac73eb138d342f55922b 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -1556,6 +1556,9 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                 sessions_left: Mutex::default(),
+                 inline_walk_max: AtomicUsize::new(INLINE_WALK_MAX),
+                 inline_walk_alone_max: AtomicUsize::new(INLINE_WALK_ALONE_MAX),
++                renders_stored_at_reply: AtomicBool::new(
++                    reims_vgpu_vulkan::rt_platform::late::on(),
++                ),
+                 shared_pool: pool_ledger,
+                 private_blocks,
+                 create_waits: {
+@@ -2776,6 +2779,11 @@ struct GraphicsControl<P: ApiPlatform> {
+     /// ([`Self::carry_out`]): [`INLINE_WALK_ALONE_MAX`]; set to 0 with [`Self::inline_walk_max`]
+     /// by the tests whose buffers go to their lanes.
+     inline_walk_alone_max: AtomicUsize,
++    /// Whether a render pipeline is stored as its create is answered, its finish run after the
++    /// store ([`Self::settle`]): the host's ask to have the draws for several views left out
++    /// while a pipeline is made (`reims_vgpu_vulkan::rt_platform::late::on`), read as the device
++    /// is made; set by the tests of that store.
++    renders_stored_at_reply: AtomicBool,
+     /// The ledger of the contexts' blocks of the guest's Shared pool, where the device offers it
+     /// (`POOL_TAKE`, `POOL_GIVE`, [`Self::take_pool_block`]).
+     shared_pool: Option<PoolLedger>,
+@@ -6129,6 +6137,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+     /// current thread ([`Self::post_reply`]) so ring 0 unblocks immediately, then submitting
+     /// [`Self::store_made`] (driver `finish` + table insert) as a lower-priority [`CompileKind::Finish`]
+     /// job so synchronous pipeline replies never wait behind unreferenced `vkCreate*Pipelines` work.
++    /// A render pipeline is stored on the current thread, before that job, which then only
++    /// finishes it ([`Self::finish_stored`]), where the host has the draws for several views
++    /// left out while a pipeline is made (the `compile` module's docs, "Stored at its reply").
+     /// The store lets what waits for the pipeline go on: the command buffers that name it, the
+     /// `ICB_WRITE`s, `ICB_SLOTS` and `ICB_SLOTS_IN_PAGES` that set it, and the
+     /// `FUNCTION_HANDLE_CREATE`s, `RENDER_FUNCTION_HANDLE_CREATE`s and `FUNCTION_TABLE_CREATE`s
+@@ -6146,8 +6157,21 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         }
+         let of = CompileOf::new(CompileKind::Finish, creating.obj_id);
+         let me = Arc::clone(self);
+-        let store: crate::graphics::compile::CompileJob =
+-            Box::new(move || entry::run(|_| me.store_made(compiled, creating)));
++        // A render pipeline is stored now, where the host has the draws for several views left
++        // out while a pipeline is made (`CompiledPipeline::finish_after_store`): the command
++        // buffers that name it wait on their lanes for no finish. A draw of it for one view makes
++        // the form its pass takes, at once and on its own thread, or waits for that form's make
++        // in flight; the finish makes what the create's descriptor names, whenever its turn comes.
++        let owed = (self.renders_stored_at_reply.load(Ordering::Relaxed))
++            .then(|| compiled.finish_after_store())
++            .flatten();
++        let store: crate::graphics::compile::CompileJob = match owed {
++            Some(owed) => {
++                self.store(compiled, creating);
++                Box::new(move || entry::run(|_| me.finish_stored(&owed, creating)))
++            }
++            None => Box::new(move || entry::run(|_| me.store_made(compiled, creating))),
++        };
+         if let Err(store) = self.pool.submit(of, store) {
+             store();
+         }
+@@ -6188,11 +6212,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+     /// keyed one's answer kept as its make answered it.
+     fn store_made(&self, compiled: CompiledPipeline<P>, creating: Creating) {
+         let Creating {
+-            seqno,
+-            key,
+-            seen_from,
+-            ticket,
+-            ..
++            seqno, key, ticket, ..
+         } = creating;
+         let live = || self.pending.live(ticket);
+         let failed = live() && !compiled.finish(seqno);
+@@ -6200,14 +6220,38 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             let made = (!compiled.is_refused() && !failed).then_some(&compiled.reflection);
+             self.answers.observe(&key, made);
+         }
++        self.store(compiled, creating);
++    }
++
++    /// Stores `compiled`, the create `creating`'s pipeline, where it is still live, and ends its
++    /// pending ([`Self::store_made`], after its finish; [`Self::settle`], before the finish of a
++    /// render pipeline stored at its reply).
++    fn store(&self, compiled: CompiledPipeline<P>, creating: Creating) {
++        let Creating {
++            seen_from, ticket, ..
++        } = creating;
+         // Stored where no destroy, close or reset cancelled it and its ticket is its id's newest,
+         // under the lock of its table, which its destroy removes from after cancelling it; a reset
+         // waits for the store.
+         let _carried = self.reset_gate.read();
++        let live = || self.pending.live(ticket);
+         (self.decoder()).finish_pipeline_if(compiled, Some(seen_from), live);
+         self.pending.finish(ticket);
+     }
+ 
++    /// The finish of a render pipeline that [`Self::settle`] stored at its reply: `owed` is the
++    /// stored state taken again
++    /// ([`CompiledPipeline::finish_after_store`]). A keyed create's answer is kept or dropped as
++    /// [`Self::store_made`] does. The pipeline's ticket ended at its store, so a destroy, a close
++    /// or a reset since does not skip the finish: the driver's compile then makes a pipeline
++    /// nothing draws with, kept in the driver's cache, and the state goes with `owed`.
++    fn finish_stored(&self, owed: &CompiledPipeline<P>, creating: Creating) {
++        let failed = !owed.finish(creating.seqno);
++        if let Some(key) = creating.key {
++            self.answers.observe(&key, (!failed).then_some(&owed.reflection));
++        }
++    }
++
+     /// A library lookup from ring 0, answered at once: a hit binds the library's new id to the
+     /// library the device keeps under its key, and no bytes cross.
+     fn lookup_library(&self, poster: &CompletionPoster, message: &[u8]) {
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index b6165da6281325aca5e1a32ac7c0b53df028540c..60c87b12339e3c863a26c211767f47fdab4df7f6 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -117,6 +117,19 @@
+ //! reset ends every buffer's wait as it begins ([`Pending::resetting`]), and no compile begun
+ //! before it is stored, nor finished where its finish had not begun.
+ //!
++//! **Stored at its reply.** Where the host has the draws for several views left out while their
++//! pipeline is made (`reims_vgpu_vulkan::rt_platform::late`), a render pipeline is stored on the
++//! compile's thread as its reply is posted, and its finish, handed to the pool as before, stores
++//! nothing: no command buffer waits on its lane for that finish, which is a wait for a thread of
++//! the pool's and then for the driver's compile of the form the create's descriptor names, not
++//! always the one the buffer's pass takes. A draw for several views that meets the pipeline
++//! unmade is left out and its make handed to the platform's threads; any other draw of it makes
++//! the form its pass takes at its encode, or waits there for that form's make in flight, as
++//! after a finish that failed. A destroy, a close or a reset after the store cancels nothing of
++//! the finish, whose state is its own reference: the driver then compiles a pipeline nothing
++//! draws with. The keyed create's answer is kept after the finish, as ever. A compute pipeline
++//! is stored after its finish, as on every other host.
++//!
+ //! Each create's begin takes a ticket ([`Ticket`]), a number no other create of the device's life
+ //! takes, and its store asks for that ticket: an id's pending entry is its newest create's. So a
+ //! compile whose pipeline was destroyed or whose context closed, and whose id a later create
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 7ff846ca13c5dd50caa2170d09dae86a15718f7b..bd39fe8cc173e06f91cd72e15854a97ca2e7f93e 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -7945,6 +7945,26 @@ impl<P: Platform> CompiledPipeline<P> {
+         }
+     }
+ 
++    /// Another of a made render pipeline, the same state taken again; `None` for every other
++    /// pipeline. It is the one the finish is run on once the first is stored, where the host has
++    /// no command buffer wait for a render pipeline's finish (`GraphicsControl::settle`;
++    /// `reims_vgpu_vulkan::rt_platform::late`): a render pipeline is then stored at its reply,
++    /// so no command buffer that names it waits on its lane for a compile thread and for the
++    /// driver's compile of a form its draws may not take.
++    pub(crate) fn finish_after_store(&self) -> Option<CompiledPipeline<P>> {
++        let Some(ObjHandle::RenderPipeline(pipeline)) = &self.handle else {
++            return None;
++        };
++        Some(CompiledPipeline {
++            obj_id: self.obj_id,
++            handle: Some(ObjHandle::RenderPipeline(pipeline.clone_ref())),
++            reflection: self.reflection,
++            mesh: self.mesh,
++            key: self.key,
++            refusal: None,
++        })
++    }
++
+     /// The reply the create owes: its reflection, with a made mesh pipeline's limits or a made
+     /// pipeline's key after it.
+     pub(crate) fn reply(&self) -> PipelineReply {
+diff --git a/crates/reims-vgpu/src/graphics/tests/settle.rs b/crates/reims-vgpu/src/graphics/tests/settle.rs
+index ee3f43d197e6b057a086e828d345ee1503043b91..831fd61b3a95e050ba090d86cffc6506da9aabcf 100644
+--- a/crates/reims-vgpu/src/graphics/tests/settle.rs
++++ b/crates/reims-vgpu/src/graphics/tests/settle.rs
+@@ -617,3 +617,63 @@ fn a_store_after_a_reset_and_a_create_of_its_id_again_leaves_the_new_create() {
+     let mut guest = Guest::new(&device);
+     an_old_store_crosses_no_new_create(&device, &platform, &mut guest, (&first, &second));
+ }
++
++/// A `RENDER_PIPELINE_CREATE` of pipeline `obj_id` over library `library` whose descriptor's
++/// `maxVertexAmplificationCount` is `views`.
++fn render_create_for(obj_id: u64, library: u64, views: u8) -> Vec<u8> {
++    let mut bytes = render_pipeline_create(obj_id, library);
++    let (m, _) = RgfxRenderPipelineCreate::read_from_prefix(&bytes).unwrap();
++    let m = RgfxRenderPipelineCreate {
++        max_vertex_amplification_count: views.into(),
++        ..m
++    };
++    bytes[..size_of::<RgfxRenderPipelineCreate>()].copy_from_slice(m.as_bytes());
++    bytes
++}
++
++/// Whether the pipeline `id`, a render one of `views` views or, with none, a compute one, created
++/// on a device that stores the render pipelines at their reply where `asked`, is pending while
++/// its finish is held, and how many objects the decoder then holds: the queue, the library, and
++/// the pipeline where it is stored. The finish runs once on a compile thread either way.
++fn pending_while_finished(asked: bool, views: Option<u8>) -> (bool, usize) {
++    let (device, platform, mut guest, _ring) = with_states(&[]);
++    (device.control.renders_stored_at_reply).store(asked, Ordering::Relaxed);
++    let world = platform.world();
++    let held = hold_finish(world);
++    let id = obj(CONTEXT, 11);
++    let library = obj(CONTEXT, 10);
++    guest.send(
++        &device,
++        match views {
++            Some(views) => render_create_for(id, library, views),
++            None => compute_pipeline_create(id, library),
++        },
++    );
++    reply_unstored(&mut guest, id, RGFX_PIPELINE_OK);
++    assert!(held.reached(REACHED), "the make was never finished");
++    let seen = (pending(&device, id), device.decoder_object_count());
++    held.open();
++    assert!(eventually(|| !pending(&device, id)), "the store never came");
++    assert_eq!(device.decoder_object_count(), 3);
++    let finished = world.finished();
++    assert_eq!(finished.len(), 1, "{finished:?}");
++    let thread = finished[0].thread.as_deref().unwrap_or("");
++    assert!(
++        thread.starts_with("reims-vgpu.graphics-compile-"),
++        "the finish ran on {thread:?}"
++    );
++    seen
++}
++
++/// Where the host has the draws for several views left out while a pipeline is made, a render
++/// pipeline is stored as its create is answered, for one view as for several: with its finish
++/// held it is in the table and pending no more, so no command buffer that names it waits for a
++/// compile thread or the driver's compile (`compile`, "Stored at its reply"). A compute pipeline,
++/// and every pipeline of a host that did not ask, is stored after its finish, as ever.
++#[test]
++fn a_render_pipeline_is_stored_at_its_reply_where_the_host_asks() {
++    assert_eq!(pending_while_finished(true, Some(2)), (false, 3));
++    assert_eq!(pending_while_finished(true, Some(1)), (false, 3));
++    assert_eq!(pending_while_finished(true, None), (true, 2));
++    assert_eq!(pending_while_finished(false, Some(2)), (true, 2));
++}
+diff --git a/docs/degradation-codes.md b/docs/degradation-codes.md
+index 5561a3bbda7075e76d02c2aac3ebea77ca93f0e4..d61965cd803ceaedcd5ceebfdcf114da28d5a7ca 100644
+--- a/docs/degradation-codes.md
++++ b/docs/degradation-codes.md
+@@ -266,6 +266,7 @@ and are not listed here.
+ | `rt-downloads-cache-view-kib` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | The staged downloads: the GPU copies the cache into a Shared buffer the host's CPU then writes into the pages. |
+ | `rt-downloads-cache-view-unwritten` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | The staged downloads that moved nothing: no copy of the host's wrote the cache since. |
+ | `rt-downloads-cache-view-unwritten-kib` | `crates/reims-vgpu/src/graphics/decode/surface_cache.rs` | The KiB of texels the staged downloads left as the pages hold them, as no copy of the host's into the cache wrote them since its last copy out or fill (the module doc, "Written ranges"). |
++| `rt-draws-left-out` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The code of the draws for several views left out while their pipeline was made (`Metrics::left_out_draws`; `super::late`), an amount on the counts line (`fold_metrics`). |
+ | `rt-emulated-simdgroup-dispatches` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The code of the dispatches that ran a kernel's emulated-SIMD-group module (`Metrics::emulated_simdgroup_dispatches`), an amount on the counts line (`fold_metrics`). |
+ | `rt-event-holds-1049-2097ms` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The codes of the segments rt's submit thread held for an event's value that neither the host had set nor a submitted signal promised, by the span of each hold (`Metrics::event_holds`), in `COMMIT_TO_SCHEDULED_CODES`' buckets (`long_waits`); amounts on the counts line (`fold_metrics`; the module's docs, "Its command buffers' waits to their scheduling"). |
+ | `rt-event-holds-131-262ms` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The codes of the segments rt's submit thread held for an event's value that neither the host had set nor a submitted signal promised, by the span of each hold (`Metrics::event_holds`), in `COMMIT_TO_SCHEDULED_CODES`' buckets (`long_waits`); amounts on the counts line (`fold_metrics`; the module's docs, "Its command buffers' waits to their scheduling"). |
+@@ -374,6 +375,8 @@ and are not listed here.
+ | `rt-kernel-makes-dropped` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The code of the compiled contents a state's make dropped because an equal one landed in the device's map of contents first (`Metrics::kernel_makes_dropped`), an amount on the counts line (`fold_metrics`). |
+ | `rt-kernel-variants-most` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The code of the most `VkPipeline`s of compiled kernels' modules at a look (`Gauges::kernel_variants`, `note_gauges`): those each module keeps for later dispatches and those past them that work not yet retired held. |
+ | `rt-kernels-most` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The code of the most compiled kernels alive at a look (`Gauges::kernels`, `note_gauges`): those a state holds and those only the device's map of compiled contents holds. |
++| `rt-late-pipeline-ns` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The code of those makes' nanoseconds in all (`Metrics::late_pipeline_nanos`). |
++| `rt-late-pipelines` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The code of the pipelines made apart from the draws left out for them (`Metrics::late_pipelines`), an amount on the counts line (`fold_metrics`). |
+ | `rt-level-elements-most` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The code of the most runs of level elements textures held, each a texture's single-level storage views, at a look (`Gauges::level_elements`, `note_gauges`). |
+ | `rt-level-field-commands` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The code of the dispatches and draws whose push carried a storage texture's level count or the first of its level elements (`Metrics::level_field_commands`), an amount on the counts line (`fold_metrics`). |
+ | `rt-libraries-made` | `crates/reims-vgpu-vulkan/src/rt_platform/device.rs` | The code of the graphics pipeline libraries rt made, each a render content's front or back, which count apart from the `VkPipeline`s made (`Metrics::libraries_made`), an amount on the counts line (`fold_metrics`; the module's docs, "Its pipeline libraries"). |

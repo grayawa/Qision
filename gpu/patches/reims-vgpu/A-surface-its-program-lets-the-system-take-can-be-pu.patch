@@ -1,0 +1,405 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:39:21 +0800
+Subject: [PATCH] A surface its program lets the system take can be purged
+
+IOSurfaceSetPurgeable lets the system take a surface's memory while memory
+is short. The pages are the host's to give back, but the device has a copy
+of its own, the images of the surface's device cache, which is as large
+again on a GPU that shares the CPU's memory.
+
+rvg_graphics_device_purge_surface has the cache forget what the GPU wrote,
+as if a copy into the pages had moved it there, and lets go of the images
+no guest's texture references, as the bound does. The host empties the
+pages and moves the surface's CPU generation, so the next use reads them.
+A surface a command buffer uses, or one being copied, is left alone, and so
+are those the host's video writes and those in place over their pages.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h      | 18 ++++
+ crates/reims-vgpu-c/src/graphics.rs           | 63 ++++++++++++++
+ crates/reims-vgpu-c/src/graphics/tests.rs     | 24 ++++++
+ crates/reims-vgpu/src/graphics.rs             | 15 ++++
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |  9 ++
+ .../src/graphics/decode/surface_cache.rs      |  1 +
+ .../graphics/decode/surface_cache/purged.rs   | 86 +++++++++++++++++++
+ .../graphics/decode/surface_cache/shapes.rs   |  5 ++
+ .../src/graphics/decode/surface_shapes.rs     | 61 +++++++++++++
+ 9 files changed, 282 insertions(+)
+ create mode 100644 crates/reims-vgpu/src/graphics/decode/surface_cache/purged.rs
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 04cb4a653dc246308992f047dbd0ff6af2d756b1..46e407632ade1f032de46e112f3db2d969bb889a 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -1591,6 +1591,24 @@ RvgStatus rvg_graphics_device_heap_texture_size(const RvgGraphicsDevice *device,
+                                                 uint8_t *answer_out,
+                                                 size_t answer_cap);
+ 
++// Throws away what the device holds of the contents of the IOSurface whose cached block is at
++// `block_offset` in the region, a surface its program lets the system take, and lets go of its
++// images that no guest's texture references. `RVG_OK` with their bytes in `*bytes`, the bytes the
++// device holds still for the surface in `*held`, and `*why` NULL, or, where it did nothing, the
++// reason, a static string. `RVG_ERR_INVALID_ARGUMENT` for a NULL pointer,
++// `RVG_ERR_HOST_RESOURCES` if the device has shut down. The caller empties the surface's pages
++// after it and moves the CPU generation in the block's header, and keeps every CPU lock of the
++// surface waiting meanwhile. On any thread: waits for no ring or worker. Calls back: never.
++//
++// # Safety
++// `device` is NULL or a live graphics device handle; `bytes`, `held` and `why` are each NULL or
++// writable.
++RvgStatus rvg_graphics_device_purge_surface(const RvgGraphicsDevice *device,
++                                            uint64_t block_offset,
++                                            uint64_t *bytes,
++                                            uint64_t *held,
++                                            const char **why);
++
+ // A new Wi-Fi device, as the chip comes out of reset. Its config and table are read before the
+ // table is the library's: a struct_size refusal runs no destroy, and a later refusal runs it.
+ // Refusals: RVG_ERR_INVALID_ARGUMENT (no config or out-pointer, no dma_read or dma_write, a
+diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
+index 1924767ec669c3fb784576c7b1523b4a9fa978c9..bb38faf2582e24feabd9a99e9d672d720f228f1b 100644
+--- a/crates/reims-vgpu-c/src/graphics.rs
++++ b/crates/reims-vgpu-c/src/graphics.rs
+@@ -1738,5 +1738,68 @@ pub unsafe extern "C" fn rvg_graphics_device_heap_texture_size(
+     })
+ }
+ 
++/// Throws away what the device holds of the contents of the IOSurface whose cached block is at
++/// `block_offset` in the region, a surface its program lets the system take, and lets go of its
++/// images that no guest's texture references. `RVG_OK` with their bytes in `*bytes`, the bytes the
++/// device holds still for the surface in `*held`, and `*why` NULL, or, where it did nothing, the
++/// reason, a static string. `RVG_ERR_INVALID_ARGUMENT` for a NULL pointer,
++/// `RVG_ERR_HOST_RESOURCES` if the device has shut down. The caller empties the surface's pages
++/// after it and moves the CPU generation in the block's header, and keeps every CPU lock of the
++/// surface waiting meanwhile. On any thread: waits for no ring or worker. Calls back: never.
++///
++/// # Safety
++/// `device` is NULL or a live graphics device handle; `bytes`, `held` and `why` are each NULL or
++/// writable.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_graphics_device_purge_surface(
++    device: *const RvgGraphicsDevice,
++    block_offset: u64,
++    bytes: *mut u64,
++    held: *mut u64,
++    why: *mut *const std::ffi::c_char,
++) -> RvgStatus {
++    ffi::export(|| {
++        if bytes.is_null() || held.is_null() || why.is_null() {
++            return RVG_ERR_INVALID_ARGUMENT;
++        }
++        // SAFETY: the caller's contract.
++        let Some(d) = (unsafe { handle::get(device) }) else {
++            return RVG_ERR_INVALID_ARGUMENT;
++        };
++        match (d.device).purge_surface(block_offset) {
++            Ok(done) => {
++                let (gone, stays, reason) = match done {
++                    Ok((gone, stays)) => (gone, stays, std::ptr::null()),
++                    Err(reason) => (0, 0, reason_of(reason).as_ptr()),
++                };
++                // SAFETY: none is NULL, and the caller's contract.
++                unsafe {
++                    bytes.write(gone);
++                    held.write(stays);
++                    why.write(reason);
++                }
++                RVG_OK
++            }
++            Err(e) => status(e),
++        }
++    })
++}
++
++/// The C string of a reason `GraphicsDevice::purge_surface` gives.
++fn reason_of(reason: &str) -> &'static std::ffi::CStr {
++    const ALL: [&std::ffi::CStr; 7] = [
++        c"busy",
++        c"no-cache",
++        c"read-back",
++        c"video",
++        c"in-place",
++        c"no-pages",
++        c"other",
++    ];
++    (ALL.into_iter())
++        .find(|known| known.to_bytes() == reason.as_bytes())
++        .unwrap_or(c"other")
++}
++
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/reims-vgpu-c/src/graphics/tests.rs b/crates/reims-vgpu-c/src/graphics/tests.rs
+index 0e9ae8d4eabc602e2f4a9d0d6578033d90d2c679..363c1f876f9c742d3de90a7c8a17213c9db14901 100644
+--- a/crates/reims-vgpu-c/src/graphics/tests.rs
++++ b/crates/reims-vgpu-c/src/graphics/tests.rs
+@@ -1291,3 +1291,27 @@ fn heap_texture_size_answers_directly_without_ring_0() {
+         rvg_graphics_device_release(device);
+     }
+ }
++
++/// Purging a surface refuses NULL pointers, and says why it did nothing for a block the device has
++/// no copy of
++#[test]
++fn purge_surface_checks_its_arguments_and_says_why() {
++    let cb = callbacks();
++    let c = config(&cb);
++    let mut device = std::ptr::null_mut();
++    let (mut bytes, mut held, mut why) = (7u64, 7u64, std::ptr::null());
++    // SAFETY: live config and out-pointers; then live device, released at end.
++    unsafe {
++        assert_eq!(rvg_graphics_device_create(&c, &mut device), RVG_OK);
++        let mut ask = |d: *const RvgGraphicsDevice, bytes: *mut u64| {
++            rvg_graphics_device_purge_surface(d, 0x4000, bytes, &mut held, &mut why)
++        };
++        assert_eq!(ask(std::ptr::null(), &mut bytes), RVG_ERR_INVALID_ARGUMENT);
++        assert_eq!(ask(device, std::ptr::null_mut()), RVG_ERR_INVALID_ARGUMENT);
++        assert_eq!(bytes, 7, "nothing written");
++        assert_eq!(ask(device, &mut bytes), RVG_OK);
++        assert_eq!((bytes, held), (0, 0));
++        assert_eq!(std::ffi::CStr::from_ptr(why), c"no-cache");
++        rvg_graphics_device_release(device);
++    }
++}
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 3d4d0d889342aea38ddb599ebc6509705546b8dc..7582a262508164a66f51b81219b96b6c739274a6 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -1823,6 +1823,21 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+         })
+     }
+ 
++    /// Throws away what the device holds of the contents of the IOSurface whose cached block is at
++    /// `block`, a surface its program lets the system take, and lets go of its images that no
++    /// guest's texture references: their bytes, and the bytes the cache holds still; or why it did
++    /// nothing. The caller empties the pages after it and moves the surface's CPU generation, and
++    /// keeps every CPU lock of the surface waiting meanwhile. Any thread; waits for no ring and no
++    /// work of the GPU's, and calls back never. [`Error::HostResources`] if the device has shut
++    /// down.
++    pub fn purge_surface(&self, block: u64) -> Result<Result<(u64, u64), &'static str>, Error> {
++        entry::run(|_| {
++            let control = self.ending.upgrade().ok_or(Error::HostResources)?;
++            let done = control.decoder().purge_surface(block);
++            Ok(done.map(|done| (done.bytes, done.held)))
++        })
++    }
++
+     /// Asks for at least `length` more bytes of the guest's Shared pool now, as the guest's own
+     /// ask does: the pool's taker takes a block, and the pool's thread asks the host to map it
+     /// ([`GraphicsCallbacks::pool_add`]). Waits for nothing and calls back never.
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 66c86a399bb3a9f7872a78ae8f30159ee1c0b3c6..a1d4c20ff2711bd29b744c94eb9d5e5f6cc5f878 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -4546,6 +4546,15 @@ impl<P: Platform> GraphicsDecoder<P> {
+         ids
+     }
+ 
++    /// Throws away what the device cache of the block at `block` holds of its surface
++    /// ([`surface_cache::purged`]).
++    pub(crate) fn purge_surface(
++        &self,
++        block: u64,
++    ) -> Result<surface_cache::purged::Purged, &'static str> {
++        self.surface_caches.purge(block)
++    }
++
+     /// The device caches, locked (for the tests).
+     #[cfg(test)]
+     pub(crate) fn caches(&self) -> surface_cache::Locked<'_, P> {
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index ac3c31555c3f33aafdbb60f99e2fdcae82fab01f..f3ff9f22aef996de68de18e41e4da24a728c29db 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -669,6 +669,7 @@ use crate::device_writes::{self, Watcher};
+ use crate::platform::InPlaceRefused;
+ 
+ mod exported;
++pub(crate) mod purged;
+ pub(crate) mod shapes;
+ #[cfg(any(windows, test))]
+ mod spares;
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache/purged.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache/purged.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..514620d5aac59f448c1a8aa87a20f2f44282494d
+--- /dev/null
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache/purged.rs
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! A surface's contents thrown away, its images' memory given back ([`Caches::purge`]).
++//!
++//! A program may say of an IOSurface that the system can take its memory when memory is short
++//! (`IOSurfaceSetPurgeable`, volatile), and is told at its next change of that state that it did
++//! (empty). The host takes the pages; the device's part is here: the cache forgets what the GPU
++//! wrote of the surface, as if a copy into the pages had moved it there, and lets go of the images
++//! that no guest's texture references, as the bound does. It stays a cache of the block: the host
++//! moves the surface's CPU generation, as a lock to write does, so the next use fills it from the
++//! pages, which read zero.
++//!
++//! An image a guest's texture still references keeps its memory, and so does the buffer, once made:
++//! both hold what they held until that fill. What a program finds in a surface taken from it is
++//! nobody's promise. Nothing is purged while a copy or a read of the pages is asked, owed or in
++//! flight, nor a cache the host's video writes.
++
++use reims_vgpu_vulkan::core::platform::Platform;
++
++use super::{Caches, SurfaceCaches, shapes};
++
++/// What [`Caches::purge`] did: the bytes of the images it let go of, and those the cache holds
++/// still.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct Purged {
++    pub(crate) bytes: u64,
++    pub(crate) held: u64,
++}
++
++impl<P: Platform> SurfaceCaches<P> {
++    /// Whether a command buffer that uses the block at `block`'s cache is not finished, or a copy
++    /// of it or a read of its pages is asked, owed or in flight.
++    pub(super) fn busy(&mut self, block: u64) -> bool {
++        self.pending(block, false) > 0
++            || self.deferring(block)
++            || self.answering.contains(&block)
++            || self.making.contains(&block)
++            || self.out_copy(block).is_some()
++            || !self.owed_reads.of(block).is_empty()
++    }
++
++    /// [`Caches::purge`], under the lock; the images go once it is let go of.
++    fn purge(&mut self, block: u64) -> Result<Purged, &'static str> {
++        if self.busy(block) {
++            return Err("busy");
++        }
++        let Some(cache) = self.by_block.get_mut(&block) else {
++            return Err("no-cache");
++        };
++        if (cache.read_back.copy.as_ref()).is_some_and(|copy| !copy.landing.landed()) {
++            return Err("read-back");
++        }
++        if cache.raw || cache.life.is_some() || cache.zeros {
++            return Err("video");
++        }
++        if cache.in_place.import.is_some() || cache.shapes.any_in_place() {
++            return Err("in-place");
++        }
++        if cache.pages.is_none() {
++            return Err("no-pages");
++        }
++        // (A copy out that landed short would have its shapes dirty again.)
++        cache.out = None;
++        cache.written = false;
++        cache.read_back.writes = 0;
++        cache.shapes.iter_mut().for_each(shapes::Shape::clean);
++        let gone = cache.shapes.take_unreferenced();
++        let bytes = gone.iter().map(|shape| shape.bytes).sum();
++        let held = cache.held();
++        self.cache_bytes = self.cache_bytes.saturating_sub(bytes);
++        self.counts.shapes.dropped += gone.len() as u64;
++        self.counts.shapes.dropped_bytes += bytes;
++        self.aged
++            .extend(gone.into_iter().flat_map(shapes::Shape::into_images));
++        Ok(Purged { bytes, held })
++    }
++}
++
++impl<P: Platform> Caches<P> {
++    /// Throws away what the cache of the block at `block` holds of its surface, and lets go of the
++    /// images no texture references (the module doc); why it did nothing otherwise. The caller
++    /// moves the surface's CPU generation after it, and keeps every CPU lock of the surface waiting
++    /// until then.
++    pub(crate) fn purge(&self, block: u64) -> Result<Purged, &'static str> {
++        self.lock().purge(block)
++    }
++}
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
+index ea8a9fcb0cdd339fb9d76354f83fb4201d1e8320..ef37db85fc78258c075d479f27ef7b1ea421851a 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
+@@ -1840,6 +1840,11 @@ impl<T> ShapeTable<T> {
+         gone
+     }
+ 
++    /// Every unreferenced shape that is not dirty, taken out: never a plane shape.
++    pub(crate) fn take_unreferenced(&mut self) -> Vec<Shape<T>> {
++        self.take(|s| !s.referenced() && !s.dirty, false)
++    }
++
+     /// The least recently used unreferenced shape that is not dirty, with its clock, where one is
+     /// held: the next the budget trims ([`Self::take_id`]).
+     pub(crate) fn oldest_unreferenced(&self) -> Option<(u64, u64)> {
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+index 772755ee140cb375b411e6e86e7a06191a40362d..d4cc0ecaac105b42026e5a2469c05186a6f2ad5f 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+@@ -5684,6 +5684,67 @@ mod tests {
+         assert_eq!((shapes.written_back, shapes.downloaded), (0, 1));
+     }
+ 
++    /// A surface its program lets the system take is thrown away: not while a command buffer writes
++    /// it; then its write is forgotten, so a download copies nothing over the pages; the image a
++    /// texture references stays, one none does gives its bytes back; and the next use, of the newer
++    /// generation the host moves the surface to, reads the pages into a new image
++    /// (`surface_cache::purged`)
++    #[test]
++    fn a_purged_surface_forgets_its_write_and_lets_its_images_go() {
++        let mut r = shaped_staged();
++        let length = 2 * r.page;
++        writable_at(&mut r, 25, 2048);
++        let before = ram_bytes(&r, 1, length, None);
++        shader_writes(&mut r, 0x100, 25);
++        let purge = |r: &Rig| {
++            let done = r.dec.surface_caches.purge(BLOCK);
++            done.map(|done| (done.bytes, done.held))
++        };
++        complete_staged(&r);
++        let image = r.dec.caches().live().cache_bytes;
++        assert!(image > 0);
++        assert_eq!(purge(&r), Ok((0, image)), "a texture references the image");
++        let mark = r.p.call_log().mark();
++        let done = download(&r, BLOCK);
++        assert!(done.load(Ordering::SeqCst), "answered at once");
++        assert_eq!(written_back(&r.p.call_log().since(mark)), [], "no copy");
++        assert_eq!(ram_bytes(&r, 1, length, None), before, "the pages stay");
++
++        shader_writes(&mut r, 0x101, 25);
++        complete_staged(&r);
++        destroy(&mut r, 25);
++        assert_eq!(r.dec.caches().live().cache_bytes, image, "a write is kept");
++        assert_eq!(purge(&r), Ok((image, 0)), "and goes with the surface");
++        assert_eq!(r.dec.caches().live().cache_bytes, 0);
++        assert_eq!(purge(&r), Ok((0, 0)), "nothing left");
++
++        let fills = |r: &Rig| {
++            let counts = r.dec.caches().counts().shapes;
++            counts.fills + counts.straight_fills
++        };
++        let filled = fills(&r);
++        writable_at(&mut r, 26, 2048);
++        use_surfaces(&mut r, 1, 0x102, &[(BLOCK, 1, false)]);
++        complete_staged(&r);
++        assert!(fills(&r) > filled, "from the pages");
++        assert_eq!(r.dec.surface_caches.purge(BLOCK + 0x100), Err("no-cache"));
++    }
++
++    /// A surface whose copy into its pages is in flight is not purged, and is once it landed
++    /// (`surface_cache::purged`)
++    #[test]
++    fn a_surface_being_copied_out_is_not_purged() {
++        let mut r = shaped_staged();
++        writable_at(&mut r, 25, 0);
++        shader_writes(&mut r, 0x100, 25);
++        complete_staged(&r);
++        let done = download(&r, BLOCK);
++        assert_eq!(r.dec.surface_caches.purge(BLOCK), Err("busy"));
++        complete_staged(&r);
++        assert!(done.load(Ordering::SeqCst), "answered");
++        assert!(r.dec.surface_caches.purge(BLOCK).is_ok());
++    }
++
+     /// Where the caches' copies are staged and no piece holds the dirty shape, as none of 16 MiB
+     /// holds a screen's picture, its download still goes straight from the shape, into two pieces
+     /// of whole rows each, and the buffer's memory is never made; where the rows would take a

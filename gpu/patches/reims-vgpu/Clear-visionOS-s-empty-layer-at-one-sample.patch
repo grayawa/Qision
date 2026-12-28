@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:14:10 +0800
+Subject: [PATCH] Clear visionOS's empty layer at one sample
+
+visionOS gives the windows a layer of their own and clears it in every frame,
+also with no window open: a quad over each eye, whose colour the fragment
+function reads from a buffer, into four samples that are then resolved.
+
+A pass that draws with such pipelines alone is now told to the platform as
+one of whole pixels, which renders into the resolve texture at one sample
+(metal2vulkan's RenderPassDescriptor::whole_pixels). The pass's ops are read
+ahead up to the first draw that is another; a late store action or resolve
+texture, a tile function or indirect commands keep the pass as it is. The
+pipeline is known by its two functions' names.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../src/core/platform/descriptor.rs           |  4 ++
+ .../src/core/platform/resource.rs             |  6 ++
+ .../src/rt_platform/descriptor.rs             |  8 +++
+ .../reims-vgpu-vulkan/src/rt_platform/diag.rs |  5 ++
+ .../src/rt_platform/render_pipeline.rs        | 19 ++++++
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 65 +++++++++++++++++++
+ 6 files changed, 107 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
+index b366dded24e4df56f17dbbb2cf07373dd9509709..b85f1c39bcca811472ceecb6c7454c53648e24fb 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
+@@ -89,6 +89,10 @@ pub trait RenderPassDescriptor<P: Platform>: Handle {
+     /// (`[[color(n)]]`), so a Vulkan backend that defers two-subpass own-inputs setup can open
+     /// directly in its own-inputs form without a mid-pass upgrade.
+     fn set_prefer_own_inputs(&self, _prefer: bool) {}
++    /// Vulkan hint: every draw of the pass clears whole pixels
++    /// ([`RenderPipeline::clears`](super::resource::RenderPipeline::clears)), so a Vulkan backend
++    /// may render a pass of several samples at one, into its resolve textures.
++    fn set_whole_pixels(&self, _whole: bool) {}
+     /// No Metal counterpart: the pass is layer `n` of a layered one of `count` layers (`[n,
+     /// count]`), its attachments naming that layer's own slices: it draws the vertex
+     /// amplifications of layer `n` alone.
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index 0775590cee54b6c6b7844e42ae994f3f837941a2..31aa2006d21be873e022e5b0bdb7453f4986b081 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -711,6 +711,12 @@ pub trait RenderPipeline<P: Platform>: Handle {
+     fn uses_own_inputs(&self) -> bool {
+         false
+     }
++    /// No Metal counterpart: whether the pipeline is one whose draws clear: each covers its whole
++    /// target, gives every sample of it one colour and one depth, and passes its depth and stencil
++    /// tests. `false` where the platform does not know.
++    fn clears(&self) -> bool {
++        false
++    }
+     /// No Metal counterpart: whether the layer each draw with this pipeline renders is the one its
+     /// vertex amplification names, or the first: no function of it chooses one. `false` where the
+     /// platform does not know.
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+index 3c769abe9753833493730b128ac98df0436d3189..0e0da647c94fcdf8593bafaeebb0d15eab6df5a1 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+@@ -417,6 +417,8 @@ struct Pass {
+     render_area_hint: Option<[u32; 4]>,
+     /// Optional Vulkan hint that a draw in this pass reads a colour attachment in place.
+     prefer_own_inputs: bool,
++    /// Vulkan hint that every draw of the pass clears whole pixels.
++    whole_pixels: bool,
+     /// The one layer of a layered pass this one draws, and that pass's layers.
+     drawn_layer: Option<[u32; 2]>,
+ }
+@@ -449,6 +451,7 @@ impl Default for Pass {
+             visibility_result_type: VISIBILITY_RESET,
+             render_area_hint: None,
+             prefer_own_inputs: false,
++            whole_pixels: false,
+             drawn_layer: None,
+         }
+     }
+@@ -545,6 +548,7 @@ impl PassFields {
+         };
+         out.render_area_hint = pass.render_area_hint;
+         out.prefer_own_inputs = pass.prefer_own_inputs;
++        out.whole_pixels = pass.whole_pixels;
+         out.drawn_layer = pass.drawn_layer;
+         Ok(out)
+     }
+@@ -814,6 +818,10 @@ impl RenderPassDescriptor<RtPlatform> for RtObj<PassFields> {
+         self.lock().prefer_own_inputs = prefer;
+     }
+ 
++    fn set_whole_pixels(&self, whole: bool) {
++        self.lock().whole_pixels = whole;
++    }
++
+     fn set_drawn_layer(&self, layer: [u32; 2]) {
+         self.lock().drawn_layer = Some(layer);
+     }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs b/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
+index 9a03f555090639f857126fdc90cb99b982e59d89..789d8287578112c09e9446530f61f8e2713f0952 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
+@@ -2179,6 +2179,11 @@ impl FunctionName {
+             name: f.info().name.into(),
+         }
+     }
++
++    /// Its name in its library.
++    pub fn name(&self) -> &str {
++        &self.name
++    }
+ }
+ 
+ impl std::fmt::Display for FunctionName {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index 5259d60518da7fc18198d26d35a2cd7c7f6d87ca..d9c1024fd19ae43180a5cc61bbae4b3d7465a33f 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -135,6 +135,19 @@ pub struct RtRenderPipeline {
+     /// kind of rt's refusals of a draw of it names (`super::render`): the names alone, which keep
+     /// none of a library the guest released.
+     functions: Named,
++    /// Whether its draws clear ([`clears`]).
++    clears: bool,
++}
++
++/// Whether a pipeline of `functions` is the one visionOS clears its attachments with: a quad over
++/// the whole target, whose fragment function reads each colour from a buffer, and whose depth and
++/// stencil tests always pass.
++///
++/// SHORTCUT: known by the functions' names. Known by what they do, any pass of this kind would be
++/// found: that takes the quad's corners from the buffer the draw binds, at each such draw.
++fn clears(functions: &Named) -> bool {
++    let is = |role, name| (functions.iter()).any(|(r, f)| *r == role && f.name() == name);
++    is("vertex", "vertexShaderClearAll") && is("fragment", "fragmentShaderClearAll")
+ }
+ 
+ /// A render pipeline state's rasterization fields as its descriptor set them, for the first line
+@@ -420,6 +433,7 @@ pub fn of_tile_descriptor(
+             samples,
+         },
+         functions,
++        clears: false,
+     }))
+ }
+ 
+@@ -641,6 +655,7 @@ fn make(
+         colors,
+         raster: Raster::of(descriptor),
+         formats: Formats::of(descriptor),
++        clears: clears(&functions),
+         functions,
+     }))
+ }
+@@ -791,6 +806,10 @@ impl RenderPipeline<RtPlatform> for RtObj<RtRenderPipeline> {
+         (self.rt()).is_some_and(|state| state.uses_own_inputs())
+     }
+ 
++    fn clears(&self) -> bool {
++        self.clears
++    }
++
+     fn leaves_the_layer_to_its_draws(&self) -> bool {
+         (self.rt()).is_some_and(|state| state.leaves_the_layer_to_its_draws())
+     }
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index a0e227314b2b6de1e307afcf92db19b302764059..2846581d9f5a7d4a6fd00fb2ae1543321416674b 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -4629,6 +4629,13 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 if hints.prefer_own_inputs {
+                     pass.set_prefer_own_inputs(true);
+                 }
++                let clears = |id| {
++                    use reims_vgpu_vulkan::core::platform::resource::RenderPipeline as _;
++                    (self.get_render_pipeline(id).ok().flatten()).is_some_and(|p| p.clears())
++                };
++                if clears_alone(rest, clears) {
++                    pass.set_whole_pixels(true);
++                }
+                 // A pass the platform makes no encoder of is skipped whole ([`unmade`]).
+                 *encoder = Some(match cb.render_encoder(ON, &pass)? {
+                     Some(enc) => {
+@@ -5090,6 +5097,31 @@ struct RenderPassHints {
+     prefer_own_inputs: bool,
+ }
+ 
++/// Whether the pass whose ops `ops` begins with (what follows its `ENCODER_BEGIN_RENDER`) draws
++/// with pipelines alone whose draws clear (`pipeline_clears`), and at least once: visionOS gives
++/// the windows a layer of their own, and draws nothing else into it while no window is open.
++/// `false` where anything else may write its attachments, or a store action comes late. The scan
++/// stops at the first draw that is none, in most passes the second.
++fn clears_alone(mut ops: &[u8], mut pipeline_clears: impl FnMut(u64) -> bool) -> bool {
++    let (mut clears, mut drawn) = (false, false);
++    while let Some((tag, body, len)) = next_op(ops) {
++        match op_group(tag) {
++            _ if tag == RGFX_OP_ENCODER_END => return drawn,
++            RGFX_OP_GROUP_RENDER => match render::classify_pass_op(tag, body) {
++                render::PassOp::SetPipeline(id) => clears = pipeline_clears(id),
++                render::PassOp::Draw if clears => drawn = true,
++                render::PassOp::Draw
++                | render::PassOp::UnboundedDraw
++                | render::PassOp::Unbounded => return false,
++                render::PassOp::SetScissor(_) | render::PassOp::Other => {}
++            },
++            _ => {}
++        }
++        ops = &ops[len..];
++    }
++    false
++}
++
+ /// Pre-scans the render ops of one pass (`ops`, immediately after `ENCODER_BEGIN_RENDER`) up to
+ /// `ENCODER_END` in a single linear pass, returning:
+ /// - `render_area`: `[x, y, width, height]` covering the union of every draw's explicit scissor
+@@ -17480,6 +17512,39 @@ mod tests {
+                 prefer_own_inputs: true,
+             }
+         );
++        // clears_alone: pipeline 2 clears.
++        let clears = |ops: &[Vec<u8>]| clears_alone(&ops.concat(), |id| id == 2);
++        let (clear, other) = (set_pipe(2), set_pipe(1));
++        assert!(clears(&[clear.clone(), draw(), draw(), end.clone()]));
++        assert!(clears(&[
++            other.clone(),
++            clear.clone(),
++            scissor(10, 20, 30, 40),
++            op(RGFX_OP_SURFACE_USE, &[0; 16]),
++            draw(),
++            end.clone(),
++            other.clone(),
++            draw(),
++        ]));
++        assert!(!clears(&[clear.clone(), end.clone()]), "no draw");
++        assert!(!clears(&[clear.clone(), draw()]), "no end");
++        assert!(!clears(&[draw(), clear.clone(), draw(), end.clone()]));
++        assert!(!clears(&[
++            clear.clone(),
++            draw(),
++            other,
++            draw(),
++            end.clone()
++        ]));
++        for tag in [
++            RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE,
++            RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER,
++            RGFX_OP_RENDER_SET_COLOR_STORE_ACTION,
++        ] {
++            let ops = [clear.clone(), draw(), op(tag, &[0; 24]), end.clone()];
++            assert!(!clears(&ops), "tag {tag:#x}");
++        }
++
+         let bound_without_draw = [set_pipe(1), draw(), set_pipe(2), end.clone()].concat();
+         assert_eq!(
+             render_pass_hints(&bound_without_draw, |id| id == 2),

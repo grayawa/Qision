@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:59:06 +0800
+Subject: [PATCH] Keep the forms of a pipeline that draws need, and make them
+ ahead too
+
+The precompile replay made each kept create's main pipelines, and the first draw
+still waited for the others: with the driver's cache empty but for a replay, 37
+waits of 39.6 s in all in a first start with two eyes. metal2vulkan now tells of
+the forms a state's draws make (on_draw_form). Each is an entry of its own, under
+another magic: the create, and the form's bytes. The replay makes the create
+again and then that form.
+
+A create is kept once it is made and not when it was prepared, so that the forms
+can be told of before its store, and a refused one is not kept.
+
+Upstream-Status: Inappropriate [iDroid's app data directory and replay trigger]
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../src/core/platform/resource.rs             | 10 +++
+ .../src/rt_platform/render_pipeline.rs        | 13 ++++
+ crates/reims-vgpu/src/graphics.rs             | 43 ++++++++----
+ crates/reims-vgpu/src/graphics/decode/mod.rs  | 24 +++++++
+ crates/reims-vgpu/src/graphics/precompile.rs  | 68 +++++++++++++++++--
+ 5 files changed, 137 insertions(+), 21 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index 6b26f1880732e6bb9f2d9abf2f56b098092bd185..0775590cee54b6c6b7844e42ae994f3f837941a2 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -726,6 +726,16 @@ pub trait RenderPipeline<P: Platform>: Handle {
+     ///
+     /// [`DisplayPipelineCache`]: crate::core::display::pipeline::DisplayPipelineCache
+     fn finish(&self) -> Result<(), String>;
++    /// No Metal counterpart: has `tell` hear, from now on and once each, of the forms of the state
++    /// that its draws make beside what [`finish`](Self::finish) made (for a pass that lacks some of
++    /// its colours, for one amplification a draw), in the platform's own bytes, at least 16 and
++    /// a multiple of 4, which mean the same in every run of one build. Nothing for a platform whose draws make none, the default.
++    fn on_draw_form(&self, _tell: Box<dyn Fn(&[u8]) + Send + Sync>) {}
++    /// No Metal counterpart: makes one of those forms of the state, on this thread, so that a draw
++    /// that needs it finds it in the driver's cache. `Err` is why it was not made.
++    fn finish_draw_form(&self, _device: &P::Device, _form: &[u8]) -> Result<(), String> {
++        Err("the platform has no such form".into())
++    }
+ }
+ 
+ /// One function-constant value, keyed by its index (`setConstantValue:type:atIndex:`).
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index faa8d98b092c58723910c8b736b88b291fd4a8da..5259d60518da7fc18198d26d35a2cd7c7f6d87ca 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -810,6 +810,19 @@ impl RenderPipeline<RtPlatform> for RtObj<RtRenderPipeline> {
+             State::Tile(state) => state.finish_pipeline(),
+         })
+     }
++
++    fn on_draw_form(&self, tell: Box<dyn Fn(&[u8]) + Send + Sync>) {
++        if let Some(state) = self.rt() {
++            state.on_draw_form(move |form| tell(&form.to_bytes()));
++        }
++    }
++
++    fn finish_draw_form(&self, device: &RtObj<RtDevice>, form: &[u8]) -> Result<(), String> {
++        let (Some(state), Some(form)) = (self.rt(), rt::DrawForm::from_bytes(form)) else {
++            return Err("no such form".into());
++        };
++        (state.finish_draw_form(device.rt(), &form)).map_err(|error| error.to_string())
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 714364fe0bc34b2affa766fcf3af8b09a11a8e92..8661e1cfc9ca6252e462d34751faae3c9812f4b6 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -264,16 +264,22 @@ struct Replay {
+     told: Mutex<Instant>,
+ }
+ 
+-/// Keeps a pipeline create's form (taken when it was prepared) for the precompile replay, once
+-/// every library it names has a key; a create one of whose libraries was refused or has no key
+-/// is not kept.
+-fn keep_for_precompile<P: Platform>(form: &[u8], libraries: &[(u32, decode::KeptLibrary<P>)]) {
++/// A pipeline create's form and libraries, taken when it was prepared, for the precompile replay.
++type ToKeep<P> = (Vec<u8>, Vec<(u32, decode::KeptLibrary<P>)>);
++
++/// Keeps a pipeline create for the precompile replay, now that it is `compiled` and every library
++/// it names has a key, and each other form of it that a draw makes from now on. One that was
++/// refused, or one of whose libraries has no key, is not kept.
++fn keep_for_precompile<P: Platform>((form, libraries): &ToKeep<P>, compiled: &CompiledPipeline<P>) {
++    if !compiled.is_made() {
++        return;
++    }
+     let keys: Option<Vec<(u32, decode::LibraryKey)>> = libraries
+         .iter()
+         .map(|(at, library)| Some((*at, library.key()?)))
+         .collect();
+-    if let Some(keys) = keys {
+-        precompile::note_pipeline(form, &keys);
++    if let Some(kept) = keys.and_then(|keys| precompile::note_pipeline(form, &keys)) {
++        compiled.on_draw_form(move |drawn| kept.drawn(drawn));
+     }
+ }
+ 
+@@ -5766,10 +5772,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             of,
+             what,
+             Box::new(move || {
+-                me.compile(job, ticket, poster, false);
+-                if let Some((form, libraries)) = kept {
+-                    keep_for_precompile(&form, &libraries);
+-                }
++                me.compile(job, ticket, poster, false, kept);
+             }),
+         ) {
+             compile();
+@@ -5974,7 +5977,12 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         let (compiled, _) = stage::making(|| compile_refusing::<P>(&self.device, job));
+         // As `store_made`: a handle whose finish failed is kept, and its draws make what it left
+         // at their encode, so it is no warm pipeline.
+-        let outcome = match (compiled.is_made(), compiled.is_made() && compiled.finish(0)) {
++        let finished = compiled.is_made()
++            && match &entry.drawn {
++                None => compiled.finish(0),
++                Some(drawn) => compiled.finish_draw_form(&self.device, drawn),
++            };
++        let outcome = match (compiled.is_made(), finished) {
+             (false, _) => Replayed::Unmade,
+             (true, false) => Replayed::Unfinished,
+             (true, true) => Replayed::Made,
+@@ -5998,6 +6006,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         ticket: Ticket,
+         poster: CompletionPoster,
+         remade: bool,
++        kept: Option<ToKeep<P>>,
+     ) {
+         entry::run(|_| {
+             let creating = Creating::of(&job, ticket);
+@@ -6012,12 +6021,18 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                         creating.obj_id
+                     );
+                     let me = Arc::clone(self);
+-                    fill.on_end(move |end| me.held_end(end, again, creating, poster, compiled));
++                    fill.on_end(move |end| {
++                        me.held_end(end, (again, kept), creating, poster, compiled)
++                    });
+                 }
+                 _ => {
+                     if remade && compiled.is_refused() {
+                         reims_vgpu_vulkan::answer::count_kind(compile::HELD_CREATE_REFUSED);
+                     }
++                    // Before the store, from which on a draw may name it.
++                    if let Some(kept) = kept {
++                        keep_for_precompile(&kept, &compiled);
++                    }
+                     self.settle(compiled, creating, &poster)
+                 }
+             }
+@@ -6035,7 +6050,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+     fn held_end(
+         self: &Arc<Self>,
+         end: FillEnd,
+-        again: PipelineJob<P>,
++        (again, kept): (PipelineJob<P>, Option<ToKeep<P>>),
+         creating: Creating,
+         poster: CompletionPoster,
+         first: CompiledPipeline<P>,
+@@ -6065,7 +6080,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         let settle = move || {
+             if end == FillEnd::Filled && me.pending.live(creating.ticket) {
+                 drop(first);
+-                me.compile(again, creating.ticket, poster, true);
++                me.compile(again, creating.ticket, poster, true, kept);
+             } else {
+                 entry::run(|_| {
+                     drop(again);
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 449dac2b4c59172d85884c315a16b5e6cfaf508b..66c86a399bb3a9f7872a78ae8f30159ee1c0b3c6 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -7900,6 +7900,30 @@ impl<P: Platform> CompiledPipeline<P> {
+         self.handle.is_some()
+     }
+ 
++    /// Has `tell` hear of each form a draw makes of the render pipeline beside its own
++    /// ([`RenderPipeline::on_draw_form`]).
++    pub(crate) fn on_draw_form(&self, tell: impl Fn(&[u8]) + Send + Sync + 'static) {
++        if let Some(ObjHandle::RenderPipeline(pipeline)) = &self.handle {
++            pipeline.on_draw_form(Box::new(tell));
++        }
++    }
++
++    /// Makes the form `drawn` of the render pipeline, as a draw makes it: whether it was made.
++    pub(crate) fn finish_draw_form(&self, device: &P::Device, drawn: &[u8]) -> bool {
++        let Some(ObjHandle::RenderPipeline(pipeline)) = &self.handle else {
++            return false;
++        };
++        let made = refusing(|| Ok(pipeline.finish_draw_form(device, drawn)));
++        let Err(error) = made.unwrap_or_else(|raise| Err(raise.to_string())) else {
++            return true;
++        };
++        log::info!(
++            target: "reims_vgpu::graphics",
++            "precompile: a form a draw needed was not made: {error}"
++        );
++        false
++    }
++
+     /// A made pipeline and its reflection.
+     fn made(obj_id: u64, handle: ObjHandle<P>, reflection: RgfxPipelineReflection) -> Self {
+         CompiledPipeline {
+diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
+index 559c4bbcd144583d5a07a4afe36aef61a2198485..092ca682ff519727386388a6537297fde3dfb075 100644
+--- a/crates/reims-vgpu/src/graphics/precompile.rs
++++ b/crates/reims-vgpu/src/graphics/precompile.rs
+@@ -16,6 +16,12 @@
+ //! offset (u32) and key, then the first time it was seen (u64, milliseconds since the host
+ //! started), which its name, the SHA-256 of the bytes before it, leaves out.
+ //!
++//! A draw may need another form of a render pipeline than its create makes: for a pass that lacks
++//! some of its colours, or for one eye of two (`RenderPipeline::on_draw_form`). Each such form is an
++//! entry of its own, under `MAGIC_DRAWN` and with the form's bytes (16 and
++//! 4 for each texture slot it is made for) after the libraries: the
++//! replay makes the create again and then that form of it.
++//!
+ //! One writer thread owns the directory's contents: it writes what the host keeps, counts the
+ //! bytes, and prunes ([`prune`]) at its start, whenever a write takes the directory past
+ //! [`CAP_BYTES`], and when the replay asks. Each file a prune removes leaves the index the
+@@ -53,6 +59,7 @@ pub(crate) fn may_take(n: usize) -> bool {
+ }
+ 
+ const MAGIC: &[u8; 8] = b"RVGPC001";
++const MAGIC_DRAWN: &[u8; 8] = b"RVGPC002";
+ const CAP_BYTES: u64 = 128 << 20;
+ const KEEP_BYTES: u64 = 96 << 20;
+ const LIMITS: Limits = Limits {
+@@ -82,6 +89,8 @@ pub(crate) struct Entry {
+     pub(crate) hash: Hash,
+     pub(crate) form: Vec<u8>,
+     pub(crate) libraries: Vec<(u32, LibraryKey)>,
++    /// The form of the pipeline a draw needed, where it is not the create's own.
++    pub(crate) drawn: Option<Vec<u8>>,
+     first_seen: u64,
+ }
+ 
+@@ -271,9 +280,26 @@ pub(crate) fn note_library(key: LibraryKey, bytes: &[u8]) {
+     }
+ }
+ 
++/// A create that is kept, for the forms its draws need ([`Kept::drawn`]).
++pub(crate) struct Kept {
++    /// Its entry's bytes but for the time.
++    bytes: Vec<u8>,
++    keys: Vec<LibraryKey>,
++}
++
++impl Kept {
++    /// Keeps the form `drawn` of the create, which a draw needed.
++    pub(crate) fn drawn(&self, drawn: &[u8]) {
++        if let Some(store) = store() {
++            let bytes = [MAGIC_DRAWN, &self.bytes[MAGIC.len()..], drawn].concat();
++            keep(store, bytes, self.keys.clone());
++        }
++    }
++}
++
+ /// Keeps a create's form and libraries ([`super::decode::precompile_form`]).
+-pub(crate) fn note_pipeline(form: &[u8], libraries: &[(u32, LibraryKey)]) {
+-    let Some(store) = store() else { return };
++pub(crate) fn note_pipeline(form: &[u8], libraries: &[(u32, LibraryKey)]) -> Option<Kept> {
++    let store = store()?;
+     let mut bytes = Vec::with_capacity(form.len() + 48 + libraries.len() * 36);
+     bytes.extend_from_slice(MAGIC);
+     bytes.extend_from_slice(&(form.len() as u32).to_le_bytes());
+@@ -283,6 +309,13 @@ pub(crate) fn note_pipeline(form: &[u8], libraries: &[(u32, LibraryKey)]) {
+         bytes.extend_from_slice(&at.to_le_bytes());
+         bytes.extend_from_slice(key);
+     }
++    let keys: Vec<LibraryKey> = libraries.iter().map(|(_, key)| *key).collect();
++    keep(store, bytes.clone(), keys.clone());
++    Some(Kept { bytes, keys })
++}
++
++/// Keeps the entry of `bytes`, which lack the time, once a run.
++fn keep(store: &Store, mut bytes: Vec<u8>, keys: Vec<LibraryKey>) {
+     let hash: Hash = Sha256::digest(&bytes).into();
+     if store.quarantined.contains(&hash) {
+         return;
+@@ -292,7 +325,6 @@ pub(crate) fn note_pipeline(form: &[u8], libraries: &[(u32, LibraryKey)]) {
+     }
+     let ms = store.started.elapsed().as_millis() as u64;
+     bytes.extend_from_slice(&ms.to_le_bytes());
+-    let keys = libraries.iter().map(|(_, key)| *key).collect();
+     let _ = store.writes.send(Write::Entry { hash, bytes, keys });
+ }
+ 
+@@ -312,7 +344,8 @@ pub(crate) fn entries() -> Vec<Entry> {
+ 
+ fn parse(hash: Hash, bytes: &[u8]) -> Option<Entry> {
+     let body = bytes.get(..bytes.len().checked_sub(8)?)?;
+-    if body.get(..8)? != MAGIC || <Hash>::from(Sha256::digest(body)) != hash {
++    let has_drawn = body.get(..8)? == MAGIC_DRAWN;
++    if !has_drawn && &body[..8] != MAGIC || <Hash>::from(Sha256::digest(body)) != hash {
+         return None;
+     }
+     let u32_at = |at: usize| Some(u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?));
+@@ -326,14 +359,23 @@ fn parse(hash: Hash, bytes: &[u8]) -> Option<Entry> {
+         libraries.push((u32_at(at)?, body.get(at + 4..at + 36)?.try_into().ok()?));
+         at += 36;
+     }
+-    if at != body.len() {
+-        return None;
+-    }
++    let drawn = match has_drawn {
++        true => {
++            let drawn = body.get(at..)?;
++            if drawn.len() < 16 || !drawn.len().is_multiple_of(4) {
++                return None;
++            }
++            Some(drawn.to_vec())
++        }
++        false if at != body.len() => return None,
++        false => None,
++    };
+     let first_seen = u64::from_le_bytes(bytes[body.len()..].try_into().ok()?);
+     Some(Entry {
+         hash,
+         form,
+         libraries,
++        drawn,
+         first_seen,
+     })
+ }
+@@ -549,8 +591,20 @@ mod tests {
+         assert_eq!(entry.form, [1, 2, 3]);
+         assert_eq!(entry.libraries, libraries);
+         assert_eq!(entry.first_seen, 42);
++        assert_eq!(entry.drawn, None);
+         bytes[9] ^= 1;
+         assert!(parse(hash, &bytes).is_none());
++
++        // A form of the same create.
++        let mut drawn = [MAGIC_DRAWN, &body[8..], &[5; 16]].concat();
++        let hash: Hash = Sha256::digest(&drawn).into();
++        drawn.extend_from_slice(&43u64.to_le_bytes());
++        let entry = parse(hash, &drawn).expect("an entry of a form");
++        assert_eq!((entry.form, entry.libraries), (vec![1, 2, 3], libraries));
++        assert_eq!((entry.drawn, entry.first_seen), (Some(vec![5; 16]), 43));
++        let short = [MAGIC_DRAWN, &body[8..], &[5; 15]].concat();
++        let hash: Hash = Sha256::digest(&short).into();
++        assert!(parse(hash, &[&short[..], &[0; 8]].concat()).is_none());
+     }
+ 
+     /// A fresh directory with `entries` and `blobs`, removed by the caller.

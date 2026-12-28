@@ -1,0 +1,567 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:05:50 +0800
+Subject: [PATCH] Say what the largest clients' memory is made of
+
+The clients' line gives a guest client's textures as one sum, and windows
+that open on a headset add 600 to 800 MiB to the compositor's within ten
+seconds. The new lines, "rt shapes: client N NAME: ...", group the images
+of the three largest clients by size, type, format, levels, samples,
+slices, usage and storage, the most bytes first, with the memoryless ones
+as a sum of their own, since the driver backs few of them. The largest
+blocks follow by the guest's object id, a heap told from a buffer.
+
+The gauges' thread looked every 5 s, too seldom for that. Where its lines
+are written it now reads the gauges every 50 ms and looks at once where
+the memory held moved by 64 MiB since the last look, and a second after
+the last look where it moved by 16 MiB: the last 400 MiB before a system
+ended came in 0.7 s. With the lines off nothing changes.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform.rs   |   1 +
+ .../src/rt_platform/clients.rs                |  29 +-
+ .../src/rt_platform/device.rs                 |   9 +
+ .../src/rt_platform/gauge_log.rs              |  94 ++++++-
+ .../src/rt_platform/shapes.rs                 | 264 ++++++++++++++++++
+ 5 files changed, 383 insertions(+), 14 deletions(-)
+ create mode 100644 crates/reims-vgpu-vulkan/src/rt_platform/shapes.rs
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform.rs b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+index 11a177d07b716050613246dac9fe21879121d9e3..32c09591582ebe5004c24126579828b0da2f3663 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+@@ -69,6 +69,7 @@ pub mod precision;
+ pub mod queue;
+ pub mod render;
+ pub mod render_pipeline;
++mod shapes;
+ pub mod stage;
+ pub mod state;
+ pub mod summary;
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/clients.rs b/crates/reims-vgpu-vulkan/src/rt_platform/clients.rs
+index 4cd35754401fddd977836d3ce8096db8baf5cace..f06f1aab67f1d730a2b5846956f726dd8b993ed5 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/clients.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/clients.rs
+@@ -44,7 +44,11 @@ use super::texture::RtTexture;
+ use crate::core::sync::Mutex;
+ 
+ /// rt's note of a memory that is an IOSurface's.
+-const SURFACE: u8 = 1;
++pub(super) const SURFACE: u8 = 1;
++
++/// rt's note of a block a heap named: the lines of what a client holds (`super::shapes`) tell it
++/// from a buffer's.
++pub(super) const HEAP: u8 = 2;
+ 
+ /// How long after a context's close its lines are written: once its objects are let go of, and
+ /// once the guest had time to let go of what it shared.
+@@ -76,7 +80,7 @@ pub fn charge_texture(texture: &RtObj<RtTexture>, id: u64, surface: bool) {
+ 
+ /// As [`charge_buffer`], of a heap: its block.
+ pub fn charge_heap(heap: &RtObj<RtHeap>, id: u64) {
+-    heap.block().charge(id, note(false));
++    heap.block().charge(id, HEAP);
+ }
+ 
+ /// The number of the memory under `buffer`, where it is made.
+@@ -154,20 +158,20 @@ pub(super) fn watch(tables: &Arc<dyn LiveObjects>) {
+ 
+ /// Bytes of a kind and how many they are.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+-struct Sum {
+-    bytes: u64,
+-    count: u64,
++pub(super) struct Sum {
++    pub(super) bytes: u64,
++    pub(super) count: u64,
+ }
+ 
+ impl Sum {
+-    fn add(&mut self, bytes: u64) {
++    pub(super) fn add(&mut self, bytes: u64) {
+         self.bytes += bytes;
+         self.count += 1;
+     }
+ }
+ 
+ /// `bytes` as the lines give them.
+-fn mib(bytes: u64) -> String {
++pub(super) fn mib(bytes: u64) -> String {
+     format!("{:.1}", bytes as f64 / f64::from(1u32 << 20))
+ }
+ 
+@@ -217,7 +221,7 @@ impl Sums {
+ }
+ 
+ /// `client N NAME`, with ` (closed)` where it is.
+-fn client(context: u32, names: &BTreeMap<u32, String>, closed: bool) -> String {
++pub(super) fn client(context: u32, names: &BTreeMap<u32, String>, closed: bool) -> String {
+     let mut text = format!("client {context}");
+     if let Some(name) = names.get(&context) {
+         let _ = write!(text, " {name}");
+@@ -373,12 +377,15 @@ pub fn referring() -> HashMap<usize, Vec<u32>> {
+ #[derive(Default)]
+ pub(super) struct Looks {
+     last: String,
++    /// What the largest clients' memory is made of (`super::shapes`), at the look before.
++    shapes: Vec<String>,
+     /// The contexts closed with memory left, whose names are kept.
+     closed: Vec<u32>,
+ }
+ 
+ impl Looks {
+-    /// The lines of a look: a close's where one is due, then the clients', where it changed.
++    /// The lines of a look: a close's where one is due, then the clients', where it changed, and
++    /// those of what the largest hold (`super::shapes`), each where it changed.
+     pub(super) fn next(&mut self, gauges: &rt::Gauges) -> Vec<String> {
+         let charges = super::device::charged().unwrap_or_default();
+         let mut lines = self.closes(&charges, Instant::now());
+@@ -394,11 +401,15 @@ impl Looks {
+             kept
+         });
+         let now = line(&charges, gauges, &names, &self.closed);
++        let textures = super::device::charged_textures();
++        let shapes = super::shapes::lines(&charges, &textures, &names, &self.closed);
+         drop(names);
+         if now != self.last {
+             lines.push(now.clone());
+             self.last = now;
+         }
++        lines.extend(shapes.iter().filter(|s| !self.shapes.contains(s)).cloned());
++        self.shapes = shapes;
+         lines
+     }
+ 
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index ddc7e14dbcfa4d616d6f8479910a98a53a2d7dfb..7b60426e34da2de73bde76d9fbe8089a6ad91c02 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -2495,6 +2495,15 @@ pub(super) fn charged() -> Option<Vec<rt::Charge>> {
+     Some(counters.charged())
+ }
+ 
++/// What the textures were made of that named the images among [`charged`], by the charge's key;
++/// empty before the device is made.
++pub(super) fn charged_textures() -> std::collections::HashMap<usize, rt::TextureDescriptor> {
++    let Some(counters) = COUNTERS.lock().as_ref().map(|c| c.0.clone()) else {
++        return std::collections::HashMap::new();
++    };
++    counters.charged_textures().into_iter().collect()
++}
++
+ /// The process's device's live `VkDeviceMemory` allocations now (rt's `Gauges::blocks`): a
+ /// diagnostic's read, by reims-vgpu's trip line; `None` before the device is made.
+ pub fn live_blocks_now() -> Option<u64> {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs b/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs
+index 5103e9f6803c3e0d1a1a71dd4388fff6568d3cd0..8e6c9d625bd7c6d8ded60cddbe26142c4ae9bdc4 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs
+@@ -19,6 +19,12 @@
+ //!   as reims-vgpu's work lines (`reims_vgpu::work`) are, and the log writes them ([`logs`]). A
+ //!   lone level, such as a bug report's `debug`, writes none, nor does a test's capture of the
+ //!   log, so no line comes between the lines a test reads.
++//! - **Sooner while the memory moves.** Where the lines are written, the thread reads the gauges
++//!   every [`TICK`], and looks before [`PERIOD`] is over where the memory the device holds moved
++//!   since its last look ([`Pace`]): by [`MOVED`], once a second has passed since, and by
++//!   [`LEAPT`], at once. The few seconds in which windows open are too short for looks 5 s apart,
++//!   and the few hundred milliseconds in which hundreds of MiB come before the system ends the
++//!   process are too short for looks 1 s apart.
+ //! - **One thread a process.** It reads the latest device's gauges at each look, so a device made
+ //!   after a let-go is read with no thread of its own, and a device torn down reads as zeros, which
+ //!   leave the highest as it was.
+@@ -59,7 +65,8 @@
+ //!   docs, "Its idle frees and the Private memory made again").
+ //! - **The guest clients' lines.** Each look that writes lines also writes whose memory it is
+ //!   (`super::clients`): `rt clients: client CONTEXT NAME: ...; ...`, where it changed, and a
+-//!   line of what a closed client left.
++//!   line of what a closed client left; and for each of the largest clients what its memory is
++//!   made of (`super::shapes`), `rt shapes: client CONTEXT NAME: ...`, where it changed.
+ //! - **The Private peak's line.** Each look that writes lines also writes `rt private peak: NAME
+ //!   VALUE, ...` ([`peak_line`]) where it rose since the line before: the read of rt's
+ //!   gauges that saw the most bytes of the pool's Private allocations over the process's devices
+@@ -100,6 +107,50 @@ pub(crate) const PERIOD: Duration = Duration::from_secs(5);
+ #[cfg(test)]
+ pub(crate) const PERIOD: Duration = Duration::from_millis(50);
+ 
++/// How often the thread reads the gauges where the lines are written, for a look before
++/// [`PERIOD`] is over.
++const TICK: Duration = Duration::from_nanos(PERIOD.as_nanos() as u64 / TICKS as u64);
++
++/// The ticks of a [`PERIOD`]: one each 50 ms.
++const TICKS: u32 = 100;
++
++/// The ticks from a look to the first that [`MOVED`] brings: a second.
++const MOVED_TICKS: u32 = TICKS / 5;
++
++/// How many bytes the memory the device holds moves by for a look [`MOVED_TICKS`] after the last.
++const MOVED: u64 = 16 << 20;
++
++/// How many bytes the memory the device holds moves by for a look at the next [`TICK`].
++const LEAPT: u64 = 64 << 20;
++
++/// When a look is due where the lines are written (the module docs).
++#[derive(Default)]
++struct Pace {
++    /// The ticks since the last look.
++    ticks: u32,
++    /// The bytes the device held then.
++    held: u64,
++}
++
++impl Pace {
++    /// Whether a look is due at this tick, with the device holding `held` bytes.
++    fn due(&mut self, held: u64) -> bool {
++        self.ticks += 1;
++        let moved = held.abs_diff(self.held);
++        let due =
++            self.ticks >= TICKS || (self.ticks >= MOVED_TICKS && moved >= MOVED) || moved >= LEAPT;
++        if due {
++            *self = Pace { ticks: 0, held };
++        }
++        due
++    }
++}
++
++/// The bytes of the device's memory that move as a guest's windows open, in the pools and out.
++fn held(gauges: &rt::Gauges) -> u64 {
++    gauges.private_allocation_bytes + gauges.shared_allocation_bytes + gauges.texture_own_bytes
++}
++
+ /// The gauges a line holds, in its order, each by its field's name.
+ macro_rules! named {
+     ($gauges:expr; $($field:ident),* $(,)?) => {
+@@ -291,17 +342,21 @@ impl Looks {
+ }
+ 
+ /// Starts the thread that looks at the gauges (the module docs), once a process, whatever the
+-/// log. Each [`PERIOD`] check for pending work and write gauges only where [`logs`].
++/// log. Each [`PERIOD`], and where [`logs`] sooner while the memory moves ([`Pace`]), check for
++/// pending work and write gauges only where [`logs`].
+ pub(super) fn start() {
+     static STARTED: Once = Once::new();
+     STARTED.call_once(|| {
+         let spawned = std::thread::Builder::new()
+             .name("reims-vgpu-gauges".into())
+             .spawn(|| {
+-                let mut looks = Looks::default();
++                let (mut looks, mut pace) = (Looks::default(), Pace::default());
+                 loop {
+-                    std::thread::sleep(PERIOD);
+-                    looks.look(logs());
++                    let paced = logs();
++                    std::thread::sleep(if paced { TICK } else { PERIOD });
++                    if !paced || pace.due(super::device::gauges().as_ref().map_or(0, held)) {
++                        looks.look(logs());
++                    }
+                 }
+             });
+         if let Err(error) = spawned {
+@@ -435,6 +490,35 @@ mod tests {
+         );
+     }
+ 
++    /// How many ticks pass from a look to the next with the device holding `held` at each.
++    fn ticks_to_a_look(pace: &mut Pace, held: u64) -> u32 {
++        (1..).find(|_| pace.due(held)).expect("a look")
++    }
++
++    /// A look once a [`PERIOD`] at rest, a second after the last where the memory moved, and at
++    /// the next tick where it leapt, up or down; the ticks begin again after each look.
++    #[test]
++    fn a_look_comes_sooner_where_the_memory_moved_and_at_once_where_it_leapt() {
++        let mut pace = Pace::default();
++        let mut after = |held| ticks_to_a_look(&mut pace, held);
++        assert_eq!([0, MOVED - 1].map(&mut after), [TICKS, TICKS]);
++        assert_eq!(
++            [2 * MOVED - 1, MOVED - 1].map(&mut after),
++            [MOVED_TICKS, MOVED_TICKS]
++        );
++        assert_eq!([LEAPT + MOVED, MOVED, MOVED].map(&mut after), [1, 1, TICKS]);
++        assert_eq!(after(LEAPT + MOVED - 1), MOVED_TICKS);
++    }
++
++    /// Memory that grows a little at each tick brings a look once it leapt since the last look,
++    /// not since the last tick.
++    #[test]
++    fn a_look_comes_at_each_leap_of_memory_that_grows_by_the_tick() {
++        let mut pace = Pace::default();
++        let looks = (1..=16).filter(|n| pace.due(n * (LEAPT / 4)));
++        assert_eq!(looks.collect::<Vec<_>>(), [4, 8, 12, 16]);
++    }
++
+     /// The idle frees' line names each bucket of rt's idle frees by its counts line code, in
+     /// rt's order, then the Private allocations made again, then the same frees by each cause,
+     /// named for its counts line code, in the order of rt's fields (the module docs).
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/shapes.rs b/crates/reims-vgpu-vulkan/src/rt_platform/shapes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d6d89bcc40230e062202091d0ac6c24a852f50a
+--- /dev/null
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/shapes.rs
+@@ -0,0 +1,264 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++
++//! What the largest guest clients' GPU memory is made of: the clients' lines (`super::clients`)
++//! say how many bytes of textures and buffers a client holds, and these which ones. A diagnostic,
++//! written with the gauges' lines (`super::gauge_log`).
++//!
++//! - **The line** is, of a client that holds at least [`LEAST`], the [`CLIENTS`] largest of them:
++//!   `rt shapes: client 4 backboardd: images 1165.0 MiB in 300, 41 shapes (memoryless 211.0 in
++//!   2): 2048x2048 BGRA8Unorm 12 levels usage 0x5 private 341.3 in 16; 4032x1712 RGBA16Float 4
++//!   samples usage 0x4 memoryless 211.0 in 2; ...; other 29 shapes 12.0 in 120; blocks 297.3 MiB
++//!   in 3: heap 0x4000000000a 257.0 (holders 3); ...`, written at each look where it changed.
++//! - **An image's shape** is what the texture that named it was made of: its size, its type where
++//!   that is not 2D, its pixel format, and its levels, samples and slices where there is more than
++//!   one; then Metal's usage bits and its storage mode, or `surface` for an image over an
++//!   IOSurface's device cache or a copy of it. The [`SHAPES`] shapes of the most bytes are named,
++//!   the rest counted.
++//! - **Memoryless images are counted whole**, as the clients' line and the gauges count them. The
++//!   driver backs them only where it must, and textures of frames in flight can share one
++//!   (`metal2vulkan-runtime`'s `transient`), so theirs is a sum the memory can be far below.
++//! - **A block** is what lies under a heap or a buffer, the [`BLOCKS`] largest by the guest's
++//!   object id: `heap`, with whatever is placed in it, `buffer`, or `surface` for an IOSurface's
++//!   device cache. How much of a large heap is used is in lines of its own (`super::heap`).
++
++use std::collections::{BTreeMap, HashMap};
++
++use metal2vulkan_runtime as rt;
++
++use super::clients::{HEAP, SURFACE, Sum, client, mib};
++use super::fault::context_of;
++
++/// The least Private bytes a client holds to have a line.
++const LEAST: u64 = 64 << 20;
++
++/// How many clients have a line at most.
++const CLIENTS: usize = 3;
++
++/// How many shapes of images a line names.
++const SHAPES: usize = 12;
++
++/// How many blocks a line names.
++const BLOCKS: usize = 4;
++
++/// `name`, one of Metal's enumerators, without its type's `prefix`.
++fn short<'a>(name: &'a str, prefix: &str) -> &'a str {
++    name.strip_prefix(prefix).unwrap_or(name)
++}
++
++/// The shape of an image (the module docs), `d` what the texture that named it was made of.
++fn shape(d: &rt::TextureDescriptor, surface: bool) -> String {
++    let mut text = format!("{}x{}", d.width, d.height);
++    if d.depth > 1 {
++        text.push_str(&format!("x{}", d.depth));
++    }
++    let kind = short(d.texture_type.name(), rt::TextureType::METAL_NAME);
++    if kind != "2D" {
++        text.push_str(&format!(" {kind}"));
++    }
++    let format = short(d.pixel_format.name(), rt::PixelFormat::METAL_NAME);
++    text.push_str(&format!(" {format}"));
++    let many = [
++        (d.mipmap_level_count, "levels"),
++        (d.sample_count, "samples"),
++        (d.array_length, "slices"),
++    ];
++    for (count, what) in many {
++        if count > 1 {
++            text.push_str(&format!(" {count} {what}"));
++        }
++    }
++    let storage = match (surface, d.storage_mode) {
++        (true, _) => "surface",
++        (_, rt::StorageMode::Shared) => "shared",
++        (_, rt::StorageMode::Managed) => "managed",
++        (_, rt::StorageMode::Memoryless) => "memoryless",
++        _ => "private",
++    };
++    text.push_str(&format!(" usage {:#x} {storage}", d.usage.as_raw()));
++    text
++}
++
++/// The lines of `charges`, of which `textures` made the images, by the charge's key.
++pub(super) fn lines(
++    charges: &[rt::Charge],
++    textures: &HashMap<usize, rt::TextureDescriptor>,
++    names: &BTreeMap<u32, String>,
++    closed: &[u32],
++) -> Vec<String> {
++    let mut by: BTreeMap<u32, (u64, Vec<&rt::Charge>)> = BTreeMap::new();
++    for charge in charges {
++        if charge.class == rt::ChargeClass::Private {
++            let (bytes, held) = by.entry(context_of(charge.tag)).or_default();
++            *bytes += charge.bytes;
++            held.push(charge);
++        }
++    }
++    let mut by: Vec<_> = by.into_iter().filter(|(_, held)| held.0 >= LEAST).collect();
++    by.sort_by_key(|(context, held)| (std::cmp::Reverse(held.0), *context));
++    (by.iter().take(CLIENTS))
++        .map(|(context, (_, held))| {
++            let who = client(*context, names, closed.contains(context));
++            line(&who, held, textures)
++        })
++        .collect()
++}
++
++/// The line of client `who`, which holds `held`.
++fn line(
++    who: &str,
++    held: &[&rt::Charge],
++    textures: &HashMap<usize, rt::TextureDescriptor>,
++) -> String {
++    let (mut images, mut memoryless, mut under) = (Sum::default(), Sum::default(), Sum::default());
++    let mut shapes: HashMap<String, Sum> = HashMap::new();
++    let mut blocks: Vec<&rt::Charge> = Vec::new();
++    for &charge in held {
++        if !charge.image {
++            under.add(charge.bytes);
++            blocks.push(charge);
++            continue;
++        }
++        images.add(charge.bytes);
++        // An image named between the two reads has no shape yet.
++        let texture = textures.get(&charge.key);
++        if texture.is_some_and(|d| d.storage_mode == rt::StorageMode::Memoryless) {
++            memoryless.add(charge.bytes);
++        }
++        let shape = texture.map_or_else(
++            || "unknown".to_owned(),
++            |d| shape(d, charge.note == SURFACE),
++        );
++        shapes.entry(shape).or_default().add(charge.bytes);
++    }
++    let mut shapes: Vec<(String, Sum)> = shapes.into_iter().collect();
++    shapes.sort_by(|(a, x), (b, y)| (y.bytes, a).cmp(&(x.bytes, b)));
++    let text = |sum: &Sum| format!("{} in {}", mib(sum.bytes), sum.count);
++    let mut parts: Vec<String> = (shapes.iter().take(SHAPES))
++        .map(|(shape, sum)| format!("{shape} {}", text(sum)))
++        .collect();
++    if let Some(rest @ [_, ..]) = shapes.get(SHAPES..) {
++        let sum = rest.iter().fold(Sum::default(), |all, (_, sum)| Sum {
++            bytes: all.bytes + sum.bytes,
++            count: all.count + sum.count,
++        });
++        parts.push(format!("other {} shapes {}", rest.len(), text(&sum)));
++    }
++    let mut line = format!(
++        "rt shapes: {who}: images {} MiB in {}, {} shapes (memoryless {}): {}",
++        mib(images.bytes),
++        images.count,
++        shapes.len(),
++        text(&memoryless),
++        parts.join("; ")
++    );
++    blocks.sort_by_key(|charge| (std::cmp::Reverse(charge.bytes), charge.tag));
++    let largest: Vec<String> = (blocks.iter().take(BLOCKS))
++        .map(|charge| {
++            let kind = match charge.note {
++                SURFACE => "surface",
++                HEAP => "heap",
++                _ => "buffer",
++            };
++            let (tag, holders) = (charge.tag, charge.holders);
++            format!("{kind} {tag:#x} {} (holders {holders})", mib(charge.bytes))
++        })
++        .collect();
++    line.push_str(&format!(
++        "; blocks {} MiB in {}: {}",
++        mib(under.bytes),
++        under.count,
++        largest.join("; ")
++    ));
++    line
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const MIB: u64 = 1 << 20;
++
++    fn charge(key: usize, tag: u64, note: u8, image: bool, bytes: u64) -> rt::Charge {
++        rt::Charge {
++            key,
++            tag,
++            note,
++            image,
++            class: rt::ChargeClass::Private,
++            bytes,
++            holders: 2,
++        }
++    }
++
++    fn texture(width: u32, height: u32, format: rt::PixelFormat) -> rt::TextureDescriptor {
++        let mut d = rt::TextureDescriptor::new(rt::TextureType::Type2D, format, width, height);
++        d.storage_mode = rt::StorageMode::Private;
++        d
++    }
++
++    fn names() -> BTreeMap<u32, String> {
++        [(4, "backboardd"), (9, "MobileSafari")]
++            .map(|(context, name)| (context, name.to_owned()))
++            .into()
++    }
++
++    /// Images of one shape are one part, the most bytes first, a memoryless one and a surface's
++    /// told apart, and the largest blocks follow by what they are.
++    #[test]
++    fn a_client_s_line_groups_its_images_by_shape_and_names_its_largest_blocks() {
++        let mut mapped = texture(2048, 1024, rt::PixelFormat::BGRA8Unorm);
++        mapped.mipmap_level_count = 12;
++        mapped.usage = rt::TextureUsage::SHADER_READ | rt::TextureUsage::RENDER_TARGET;
++        let mut target = texture(4032, 1712, rt::PixelFormat::RGBA16Float);
++        target.texture_type = rt::TextureType::Type2DMultisample;
++        target.sample_count = 4;
++        target.usage = rt::TextureUsage::RENDER_TARGET;
++        target.storage_mode = rt::StorageMode::Memoryless;
++        let textures = HashMap::from([(1, mapped), (2, mapped), (3, target), (4, mapped)]);
++        let mut charges = vec![
++            charge(1, 0x400_0000_0001, 0, true, 60 * MIB),
++            charge(2, 0x400_0000_0002, 0, true, 60 * MIB),
++            charge(3, 0x400_0000_0003, 0, true, 106 * MIB),
++            charge(4, 0x400_0000_0004, SURFACE, true, 8 * MIB),
++            charge(5, 0x400_0000_0005, 0, true, MIB),
++            charge(6, 0x400_0000_0006, 0, false, 32 * MIB),
++            charge(7, 0x400_0000_0007, HEAP, false, 257 * MIB),
++            charge(8, 0x400_0000_0008, 0, false, 999 * MIB),
++        ];
++        charges[7].class = rt::ChargeClass::Shared;
++        assert_eq!(
++            lines(&charges, &textures, &names(), &[]),
++            [
++                "rt shapes: client 4 backboardd: images 235.0 MiB in 5, 4 shapes (memoryless 106.0 \
++              in 1): 2048x1024 BGRA8Unorm 12 levels usage 0x5 private 120.0 in 2; 4032x1712 \
++              2DMultisample RGBA16Float 4 samples usage 0x4 memoryless 106.0 in 1; 2048x1024 \
++              BGRA8Unorm 12 levels usage 0x5 surface 8.0 in 1; unknown 1.0 in 1; blocks 289.0 MiB \
++              in 2: heap 0x40000000007 257.0 (holders 2); buffer 0x40000000006 32.0 (holders 2)"
++            ]
++        );
++    }
++
++    /// Past the shapes named the rest is one sum, and a small client has no line.
++    #[test]
++    fn the_smaller_shapes_are_one_sum_and_a_small_client_has_no_line() {
++        let count = SHAPES + 3;
++        let textures: HashMap<usize, rt::TextureDescriptor> = (0..count)
++            .map(|i| (i, texture(64 + i as u32, 64, rt::PixelFormat::R8Unorm)))
++            .collect();
++        let mut charges: Vec<rt::Charge> = (0..count)
++            .map(|i| charge(i, 0x900_0000_0001, 0, true, (i as u64 + 10) * MIB))
++            .collect();
++        charges.push(charge(99, 0x400_0000_0001, 0, false, LEAST - 1));
++        let lines = lines(&charges, &textures, &names(), &[9]);
++        assert_eq!(lines.len(), 1, "{lines:?}");
++        assert!(
++            lines[0].starts_with("rt shapes: client 9 MobileSafari (closed): images "),
++            "{lines:?}"
++        );
++        // The three smallest, of 10, 11 and 12 MiB.
++        assert!(
++            lines[0].ends_with("; other 3 shapes 33.0 in 3; blocks 0.0 MiB in 0: "),
++            "{lines:?}"
++        );
++    }
++}

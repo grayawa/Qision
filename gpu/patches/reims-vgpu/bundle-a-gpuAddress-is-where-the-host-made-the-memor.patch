@@ -1,0 +1,618 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:31:30 +0800
+Subject: [PATCH] bundle: a gpuAddress is where the host made the memory
+
+A buffer or heap whose create named an address the process picked asks
+the host where its memory lies at the first read of its gpuAddress, and
+keeps the answer. The buffers of one heap, the device's small ones in a
+slab's among them, share the heap's one ask. The pick goes back at the
+drop as before. Where the host answers none (one older than the bundle),
+the pick stays the answer, logged once.
+
+visionOS's RealityKit keeps its layers' constants in Shared heaps and
+reaches them through an argument buffer of gpuAddresses, so every layer
+was black.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxBuffer.h        |   6 ++
+ guest/bundle/src/RgfxBuffer.mm       |  25 ++++-
+ guest/bundle/src/RgfxHeap.mm         |   9 +-
+ guest/bundle/src/RgfxHostAddress.hpp |  72 ++++++++++++++
+ guest/bundle/src/RgfxSerializer.cpp  |  16 +++
+ guest/bundle/src/RgfxSerializer.hpp  |   5 +
+ guest/bundle/src/RgfxSlabs.cpp       |  12 ++-
+ guest/bundle/src/RgfxSlabs.hpp       |   6 ++
+ guest/bundle/tests/shell_tests.mm    | 144 ++++++++++++++++++++++++++-
+ 9 files changed, 288 insertions(+), 7 deletions(-)
+ create mode 100644 guest/bundle/src/RgfxHostAddress.hpp
+
+diff --git a/guest/bundle/src/RgfxBuffer.h b/guest/bundle/src/RgfxBuffer.h
+index dc6eef99cedd3021c2b6257ce2d1bd990818ca45..7259d584e4117f4ae1728520e6b5c09f1bfc07ed 100644
+--- a/guest/bundle/src/RgfxBuffer.h
++++ b/guest/bundle/src/RgfxBuffer.h
+@@ -25,6 +25,7 @@
+ #ifdef __cplusplus
+ #include <memory>
+ 
++class RgfxHostAddress;
+ class RgfxMemoryShadow;
+ class RgfxRegion;
+ class RgfxSerializer;
+@@ -165,6 +166,11 @@ static inline BOOL RgfxMakesNoResourceOf(MTLResourceOptions options)
+ /// The GPU's copy of app memory the buffer lies over (a no-copy buffer's outside the device
+ /// region), null for any other.
+ - (std::shared_ptr<RgfxMemoryShadow>)rgfxShadow;
++
++/// Tells the buffer where its memory lies: `offset` bytes past `host`, which its gpuAddress then
++/// answers; null for an address the host gave, which the buffer was made with. Before any other
++/// thread sees the buffer.
++- (void)rgfxLiesAt:(std::shared_ptr<RgfxHostAddress>)host offset:(uint64_t)offset;
+ #endif
+ 
+ /// Whether the buffer lies over the caller's bytes (bufferWithBytesNoCopy), whose memory past
+diff --git a/guest/bundle/src/RgfxBuffer.mm b/guest/bundle/src/RgfxBuffer.mm
+index 3956d744386f9c43f779dc55b1a3f7aa9f47627a..1398cb2b559148d016a468cbbc89483175d69af1 100644
+--- a/guest/bundle/src/RgfxBuffer.mm
++++ b/guest/bundle/src/RgfxBuffer.mm
+@@ -18,6 +18,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ 
++#include "RgfxHostAddress.hpp"
+ #include "RgfxLog.hpp"
+ #include "RgfxManagedLayout.hpp"
+ #include "RgfxMemoryShadow.hpp"
+@@ -279,6 +280,11 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
+ 	// (RGFX_FEATURE_IMPORT_ADDRESSES_LATER): `_gpuAddress` is 0 until its first read asks the
+ 	// host (RgfxSerializer::pagesBufferAddress), and holds the answer from then on.
+ 	BOOL _asksAddress;
++	// Where the buffer's memory lies, `_hostOffset` bytes past it, where its create or its heap's
++	// named an address the process picked (rgfxLiesAt:offset:); null where `_gpuAddress` is the
++	// host's.
++	std::shared_ptr<RgfxHostAddress> _host;
++	uint64_t _hostOffset;
+ 	// Held while the buffer's escape note is posted (rgfxNoteEscape:), so a thread whose act
+ 	// comes while another's posts it returns only once it has gone. No post path takes it.
+ 	os_unfair_lock _escapeLock;
+@@ -306,8 +312,10 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
+ 	                                            serializer:serializer];
+ 	// One whose contents could not be made keeps its address from use: its destroy may wait
+ 	// behind command buffers in flight, and nothing here follows it.
+-	if (buffer != nil)
++	if (buffer != nil) {
+ 		buffer->_ownsAddress = YES;
++		buffer->_host = RgfxHostAddress::of(serializer, created.obj_id, created.gpu_address);
++	}
+ 	return buffer;
+ }
+ 
+@@ -337,8 +345,10 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
+ 	                                           deallocator:deallocator
+ 	                                                device:device
+ 	                                            serializer:serializer];
+-	if (buffer != nil)
++	if (buffer != nil) {
+ 		buffer->_ownsAddress = YES;
++		buffer->_host = RgfxHostAddress::of(serializer, created.obj_id, created.gpu_address);
++	}
+ 	return buffer;
+ }
+ 
+@@ -439,6 +449,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
+ 	                                            serializer:serializer];
+ 	if (buffer != nil) {
+ 		buffer->_ownsAddress = made.ownsAddress;
++		[buffer rgfxLiesAt:made.host offset:made.hostOffset];
+ 		buffer->_allocatedSize = range.size;
+ 		if (made.ownsAddress)
+ 			rgfxOwesEscapeNote(buffer, options, serializer);
+@@ -579,6 +590,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
+ 	if (buffer == nil)
+ 		return nil;
+ 	buffer->_ownsAddress = made.ownsAddress;
++	[buffer rgfxLiesAt:made.host offset:made.hostOffset];
+ 	buffer->_shadow = std::move(shadow);
+ 	if (made.ownsAddress)
+ 		rgfxOwesEscapeNote(buffer, options, serializer);
+@@ -725,6 +737,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
+ 	buffer->_ownsAddress = managed ? !created.sharesAddress : !hostAddress;
+ 	buffer->_addressPick = created.gpu_address;
+ 	buffer->_asksAddress = asksAddress;
++	buffer->_host = RgfxHostAddress::of(serializer, created.obj_id, address);
+ 	buffer->_pagesRegion = region;
+ 	buffer->_pagesBlock = at;
+ 	buffer->_overPagesItself = !managed;
+@@ -832,6 +845,8 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
+ - (uint64_t)gpuAddress
+ {
+ 	RgfxEscapes(self, RGFX_BUFFER_ESCAPED_GPU_ADDRESS);
++	if (_host != nullptr)
++		return _host->get() + _hostOffset;
+ 	uint64_t at = __atomic_load_n(&_gpuAddress, __ATOMIC_RELAXED);
+ 	// Where the host placed it, asked of the host at the first read, which answers once the
+ 	// buffer lies there; a read on another thread meanwhile asks too, and is answered the same.
+@@ -844,6 +859,12 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
+ 	return at;
+ }
+ 
++- (void)rgfxLiesAt:(std::shared_ptr<RgfxHostAddress>)host offset:(uint64_t)offset
++{
++	_host = std::move(host);
++	_hostOffset = offset;
++}
++
+ // The note goes once for the buffer's life: the first act posts it under the buffer's lock, and
+ // clears the flag with a release store only once it is posted or held to go before the next
+ // command buffer (RgfxSerializer::bufferEscaped), so an act on another thread meanwhile waits on
+diff --git a/guest/bundle/src/RgfxHeap.mm b/guest/bundle/src/RgfxHeap.mm
+index de63b109249b79ea7d35aa2ca4d910ac3df636f4..3298781d9648a533628f05e496866d03acbdd992 100644
+--- a/guest/bundle/src/RgfxHeap.mm
++++ b/guest/bundle/src/RgfxHeap.mm
+@@ -20,6 +20,7 @@
+ 
+ #include "RgfxHeapRanges.hpp"
+ #include "RgfxHeapSizes.hpp"
++#include "RgfxHostAddress.hpp"
+ #include "RgfxLog.hpp" // rgfxNoteNil
+ #include "RgfxRegion.hpp"
+ #include "RgfxSerializer.hpp" // RgfxSerializer
+@@ -72,6 +73,8 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
+ 	void (^_deallocator)(void); // gives a Shared heap's region or pool block back
+ 	uint64_t _gpuAddress;       // the GPU address its create picked, given back after its destroy
+ 	BOOL _hostAddress;          // its address is the host's for its pool block: none to give back
++	// Where its memory lies, which its buffers share; null where `_gpuAddress` is the host's.
++	std::shared_ptr<RgfxHostAddress> _host;
+ 	uint8_t *_contents;         // a Shared heap's bytes, its region or pool block's; null for any other
+ 	// An Automatic heap's placements, under _rangesLock; null for a heap of another type.
+ 	std::unique_ptr<RgfxHeapRanges> _ranges;
+@@ -269,6 +272,7 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
+ 	_options = descriptor.resourceOptions;
+ 	_type = descriptor.type;
+ 	_gpuAddress = gpuAddress;
++	_host = RgfxHostAddress::of(_serializer, [self rgfxObjId], gpuAddress);
+ 	if (_type == MTLHeapTypeAutomatic) {
+ 		_ranges = std::make_unique<RgfxHeapRanges>(_size);
+ 	}
+@@ -304,7 +308,7 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
+ // under macOS 27, a Placement and an Automatic heap alike).
+ - (uint64_t)gpuAddress
+ {
+-	return _gpuAddress;
++	return _host != nullptr ? _host->get() : _gpuAddress;
+ }
+ 
+ - (MTLStorageMode)storageMode
+@@ -439,7 +443,7 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
+ 	                                                static_cast<uint32_t>(options));
+ 	if (ser->refused(created))
+ 		return nil; // the device never got it
+-	// At the heap's address plus the offset, where the host places it in the heap it pinned.
++	// At the heap's address plus the offset, wherever the host made the heap.
+ 	// A Shared heap's buffer is the heap's bytes there, which the host's is too; it keeps the
+ 	// heap, and so the bytes, alive.
+ 	const uint64_t address = _gpuAddress + offset;
+@@ -459,6 +463,7 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
+ 	                                    options:options
+ 	                                     device:self.device
+ 	                                 serializer:ser];
++	[buffer rgfxLiesAt:_host offset:offset];
+ 	[buffer rgfxSetHeap:self];
+ 	return buffer;
+ }
+diff --git a/guest/bundle/src/RgfxHostAddress.hpp b/guest/bundle/src/RgfxHostAddress.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8e4c54c5b61890c662e111e8ece398ff1901669
+--- /dev/null
++++ b/guest/bundle/src/RgfxHostAddress.hpp
+@@ -0,0 +1,72 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later */
++/*
++ * RgfxHostAddress: where a buffer's or a heap's memory lies for the GPU, for an object whose
++ * create named an address the process picked.
++ *
++ * A pick is an address only where the host's platform keeps it. metal2vulkan-runtime places
++ * nothing at a chosen address: an object lies at its memory's Vulkan device address, and a pick
++ * holds only inside a block whose address the host gave (RGFX_FEATURE_POOL_ADDRESSES,
++ * PRIVATE_BLOCKS, IMPORT_ADDRESSES), which a device without those features gives none of. A
++ * pointer built from any other pick reads memory that is not there. So the object's address is
++ * asked of the host (RgfxSerializer::hostAddress) where it is first read, and kept: most
++ * objects' never is, and an ask waits for the device's answer. The buffers of one heap share
++ * the heap's.
++ */
++#ifndef RGFX_HOST_ADDRESS_HPP_
++#define RGFX_HOST_ADDRESS_HPP_
++
++#include <stdint.h>
++
++#include <atomic>
++#include <memory>
++
++#include "RgfxSerializer.hpp"
++
++/// Whether `address` lies in the range every process picks its own addresses in, where the host
++/// places nothing (RGFX_CONTEXT_VA_BASE).
++inline bool RgfxIsPickedAddress(uint64_t address)
++{
++	return address >= RGFX_CONTEXT_VA_BASE && address < RGFX_CONTEXT_VA_END;
++}
++
++class RgfxHostAddress {
++public:
++	/// Of the object `object`, whose create picked `pick`.
++	RgfxHostAddress(RgfxSerializer *serializer, RgfxObjId object, uint64_t pick)
++	    : m_serializer(serializer), m_object(object), m_pick(pick)
++	{
++	}
++
++	/// One for `object`, null where its address is no pick of the process's own range, which the
++	/// host gave and the object lies at.
++	static std::shared_ptr<RgfxHostAddress> of(RgfxSerializer *serializer, RgfxObjId object,
++	                                           uint64_t address)
++	{
++		if (serializer == nullptr || !RgfxIsPickedAddress(address))
++			return nullptr;
++		return std::make_shared<RgfxHostAddress>(serializer, object, address);
++	}
++
++	/// The address: the host's answer, asked at the first read; reads on other threads meanwhile
++	/// ask too, and are answered the same. The pick where no answer came, logged once by the
++	/// serializer, and the next read asks again.
++	uint64_t get()
++	{
++		uint64_t at = m_at.load(std::memory_order_relaxed);
++		if (at != 0)
++			return at;
++		at = m_serializer->hostAddress(m_object);
++		if (at == 0)
++			return m_pick;
++		m_at.store(at, std::memory_order_relaxed);
++		return at;
++	}
++
++private:
++	RgfxSerializer *m_serializer;
++	RgfxObjId m_object;
++	uint64_t m_pick;
++	std::atomic<uint64_t> m_at{0};
++};
++
++#endif // RGFX_HOST_ADDRESS_HPP_
+diff --git a/guest/bundle/src/RgfxSerializer.cpp b/guest/bundle/src/RgfxSerializer.cpp
+index 7903daffda4567eb67b339478bbeea89900350a5..1845fc7e8e589282b8edfa4e45d100d8d142d157 100644
+--- a/guest/bundle/src/RgfxSerializer.cpp
++++ b/guest/bundle/src/RgfxSerializer.cpp
+@@ -10,6 +10,7 @@
+ #include "RgfxIcbSlotTable.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cstdio>
+ #include <cstring>
+@@ -647,6 +648,21 @@ uint64_t RgfxSerializer::pagesBufferAddress(RgfxObjId buffer)
+ 	return answer.gpu_address;
+ }
+ 
++uint64_t RgfxSerializer::hostAddress(RgfxObjId object)
++{
++	if (m_ask == nullptr)
++		return 0;
++	const uint64_t at = pagesBufferAddress(object);
++	static std::atomic<bool> logged{false};
++	if (at == 0 && !logged.exchange(true))
++		os_log_error(rgfxLog(),
++		             "RGFX: the host gave no GPU address of object 0x%llx: a host older than this "
++		             "bundle, or one that refused the object; its gpuAddress is the process's own "
++		             "pick, which GPU pointers may not reach (logged once)",
++		             static_cast<unsigned long long>(object));
++	return at;
++}
++
+ void RgfxSerializer::postBufferOverPages(RgfxCreated &out, uint64_t length, uint32_t options,
+                                          uint64_t block_offset, uint64_t block_size,
+                                          uint64_t offset)
+diff --git a/guest/bundle/src/RgfxSerializer.hpp b/guest/bundle/src/RgfxSerializer.hpp
+index 069235b898ed7f6ccd718ef2b2fab76d3ba7a77e..22a4f2185074d0f4d9bebaf40332682483e37f56 100644
+--- a/guest/bundle/src/RgfxSerializer.hpp
++++ b/guest/bundle/src/RgfxSerializer.hpp
+@@ -609,6 +609,11 @@ public:
+ 	/// process's.
+ 	uint64_t pagesBufferAddress(RgfxObjId buffer);
+ 
++	/// The GPU address the memory of `object`, a buffer or a heap of the process's, lies at, asked
++	/// of the host (PAGES_BUFFER_ADDRESS) after every message posted before it, its create among
++	/// them; 0 where no asker is set, or the host answers none, the process's first logged.
++	uint64_t hostAddress(RgfxObjId object);
++
+ 	/// A buffer at `offset` in the heap `heap`. No one waits for it: where the control ring
+ 	/// batches (RgfxRingWriter::postLater), it is held to go with the messages around it, before
+ 	/// anything posted after it and before any command buffer committed after it
+diff --git a/guest/bundle/src/RgfxSlabs.cpp b/guest/bundle/src/RgfxSlabs.cpp
+index 5aa3d7c8f0202544308ac657021a78419c9404a2..b4344b626e058cdc6b5ae299ded826b7a4c5b4cb 100644
+--- a/guest/bundle/src/RgfxSlabs.cpp
++++ b/guest/bundle/src/RgfxSlabs.cpp
+@@ -16,6 +16,7 @@
+ #include <pthread.h>
+ #endif
+ 
++#include "RgfxHostAddress.hpp"
+ #include "RgfxRegion.hpp"
+ #include "RgfxSerializer.hpp"
+ 
+@@ -74,6 +75,7 @@ bool RgfxRegionSlabSource::makeOverCopy(const Made &copy, uint64_t length, uint3
+ 	out->gpuAddress = created.gpu_address;
+ 	// An address shared with the copy goes back with the copy (dropCopy).
+ 	out->ownsAddress = !created.sharesAddress;
++	out->host = RgfxHostAddress::of(&m_serializer, created.obj_id, created.gpu_address);
+ 	return true;
+ }
+ 
+@@ -129,6 +131,7 @@ bool RgfxRegionSlabSource::makeHeap(const Memory &memory, uint32_t options, Heap
+ 		return false; // no address left, or the device never got it
+ 	out->objId = created.obj_id;
+ 	out->gpuAddress = created.gpu_address;
++	out->host = RgfxHostAddress::of(&m_serializer, created.obj_id, created.gpu_address);
+ 	return true;
+ }
+ 
+@@ -157,16 +160,19 @@ bool RgfxRegionSlabSource::makeBuffer(const Memory &memory, const Heap &heap, ui
+ 		out->objId = created.obj_id;
+ 		out->gpuAddress = created.gpu_address;
+ 		out->ownsAddress = true;
++		out->host = RgfxHostAddress::of(&m_serializer, created.obj_id, created.gpu_address);
+ 		return true;
+ 	}
+ 	if (heap.objId != 0) {
+-		// At the heap's address plus the offset, where the host places it in the heap it pinned.
++		// At the heap's address plus the offset, wherever the host made the heap.
+ 		RgfxCreated created = m_serializer.createBufferAtOffset(heap.objId, offset, length, options);
+ 		if (m_serializer.refused(created))
+ 			return false;
+ 		out->objId = created.obj_id;
+ 		out->gpuAddress = heap.gpuAddress + offset;
+ 		out->ownsAddress = false;
++		out->host = heap.host;
++		out->hostOffset = offset;
+ 		return true;
+ 	}
+ 	// Over its own range of the block: a Managed buffer's CPU copy.
+@@ -177,6 +183,7 @@ bool RgfxRegionSlabSource::makeBuffer(const Memory &memory, const Heap &heap, ui
+ 	out->objId = created.obj_id;
+ 	out->gpuAddress = created.gpu_address;
+ 	out->ownsAddress = true;
++	out->host = RgfxHostAddress::of(&m_serializer, created.obj_id, created.gpu_address);
+ 	return true;
+ }
+ 
+@@ -274,6 +281,7 @@ bool RgfxPagesSlabSource::makeHeap(const Memory &memory, uint32_t options, Heap
+ 		return false; // no address left, or the device never got it
+ 	out->objId = created.obj_id;
+ 	out->gpuAddress = created.gpu_address;
++	out->host = RgfxHostAddress::of(&m_serializer, created.obj_id, created.gpu_address);
+ 	return true;
+ }
+ 
+@@ -291,6 +299,7 @@ bool RgfxPagesSlabSource::makeBuffer(const Memory &memory, const Heap &heap, uin
+ 	out->objId = created.obj_id;
+ 	out->gpuAddress = created.gpu_address + offset;
+ 	out->ownsAddress = true;
++	out->host = RgfxHostAddress::of(&m_serializer, created.obj_id, out->gpuAddress);
+ 	return true;
+ }
+ 
+@@ -382,6 +391,7 @@ bool RgfxPoolSlabSource::makeHeap(const Memory &memory, uint32_t options, Heap *
+ 	out->objId = created.obj_id;
+ 	out->gpuAddress = created.gpu_address;
+ 	out->ownsAddress = memory.gpuAddress == 0;
++	out->host = RgfxHostAddress::of(&m_serializer, created.obj_id, created.gpu_address);
+ 	return true;
+ }
+ 
+diff --git a/guest/bundle/src/RgfxSlabs.hpp b/guest/bundle/src/RgfxSlabs.hpp
+index 0ccb26b702209915da8b605d60a34cd5d514258e..63e8ad972f713284d9613743530c80c622eab2fc 100644
+--- a/guest/bundle/src/RgfxSlabs.hpp
++++ b/guest/bundle/src/RgfxSlabs.hpp
+@@ -130,6 +130,7 @@
+ #include <thread>
+ #include <vector>
+ 
++class RgfxHostAddress;
+ class RgfxRegion;
+ class RgfxSerializer;
+ 
+@@ -155,6 +156,8 @@ public:
+ 		uint64_t objId = 0;
+ 		uint64_t gpuAddress = 0;
+ 		bool ownsAddress = true; // the process picked its address, which goes back at its drop
++		/// Where its memory lies, which its buffers share; null where `gpuAddress` is the host's.
++		std::shared_ptr<RgfxHostAddress> host;
+ 	};
+ 
+ 	/// A buffer made in a slab: its object id, GPU address, and whether its create picked that
+@@ -163,6 +166,9 @@ public:
+ 		uint64_t objId = 0;
+ 		uint64_t gpuAddress = 0;
+ 		bool ownsAddress = false;
++		/// Where its memory lies, `hostOffset` bytes past it; null where `gpuAddress` is the host's.
++		std::shared_ptr<RgfxHostAddress> host;
++		uint64_t hostOffset = 0;
+ 	};
+ 
+ 	virtual ~RgfxSlabSource() = default;
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 6bbb89cc0072b1156439924a372bf98b27fcbda1..3071905fb72281cd2f625dd8e4d8cd78eed8b424 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -103,6 +103,7 @@
+ #include "RgfxManagedLayout.hpp"
+ #include "RgfxMemoryShadow.hpp"
+ #include "RgfxObjectModel.hpp"
++#include "RgfxHostAddress.hpp"
+ #include "RgfxRegion.hpp"
+ #include "RgfxReplyReader.hpp"
+ #include "RgfxRingWriter.hpp"
+@@ -19764,11 +19765,149 @@ void test_shared_heap_buffers_alias_its_bytes()
+ 	drainRing(fx.ring);
+ }
+ 
++// A buffer or heap whose create named an address the process picked answers the one the host says
++// its memory lies at (PAGES_BUFFER_ADDRESS), since a platform that keeps no pick makes it
++// elsewhere: a Shared heap over the region and a Private one, of either type, and their buffers at
++// their offsets; a device buffer in a slab's heap and one of its own; a Private buffer; and one
++// over a block. The first read asks, naming the heap for its buffers, once for all of them; a
++// make asks nothing. The argument encoder's word is the same address. No answer leaves the pick,
++// asked again at the next read. The pick, never the host's address, goes back at the drop.
++void test_addresses_are_where_the_host_made_the_memory()
++{
++	@autoreleasepool {
++	Fixture fx;
++	struct Host {
++		std::map<RgfxObjId, uint64_t> at;
++		std::vector<RgfxObjId> asked;
++		static bool ask(void *c, const void *message, uint32_t size, void *reply,
++		                uint32_t capacity, uint32_t *replySize)
++		{
++			Host *h = static_cast<Host *>(c);
++			RgfxPagesBufferAddress m = {};
++			CHECK(size == sizeof(m));
++			std::memcpy(&m, message, sizeof(m));
++			CHECK(m.header.type == RGFX_CMD_PAGES_BUFFER_ADDRESS);
++			h->asked.push_back(m.obj_id);
++			auto it = h->at.find(m.obj_id);
++			RgfxPagesAnswer answer = {};
++			answer.header = {RGFX_EVT_COMPLETE, sizeof(answer), 7};
++			answer.status = it != h->at.end() ? RGFX_STATUS_OK : RGFX_STATUS_NOT_FOUND;
++			answer.gpu_address = it != h->at.end() ? it->second : 0;
++			CHECK(capacity >= sizeof(answer));
++			std::memcpy(reply, &answer, sizeof(answer));
++			*replySize = sizeof(answer);
++			return true;
++		}
++	} host;
++	fx.ser.setAsker(&Host::ask, &host);
++	const uint64_t real = 0x7a00000000; // below every process's range, as a driver's are
++	std::vector<uint8_t> bytes(0x40000, 0);
++	for (MTLStorageMode mode : {MTLStorageModeShared, MTLStorageModePrivate}) {
++		for (MTLHeapType type : {MTLHeapTypePlacement, MTLHeapTypeAutomatic}) {
++			MTLHeapDescriptor *d = [MTLHeapDescriptor new];
++			d.size = 0x10000;
++			d.storageMode = mode;
++			d.type = type;
++			RgfxHeap *heap = mode == MTLStorageModeShared
++			                     ? [RgfxHeap heapOverHostMemoryWithDescriptor:d
++			                                                     regionOffset:0x4000
++			                                                         contents:bytes.data()
++			                                                      deallocator:nil
++			                                                           device:nil
++			                                                       serializer:&fx.ser]
++			                     : [RgfxHeap heapWithDescriptor:d device:nil serializer:&fx.ser];
++			CHECK(heap != nil);
++			const MTLResourceOptions options = mode << MTLResourceStorageModeShift;
++			id<MTLBuffer> a, b;
++			if (type == MTLHeapTypePlacement) {
++				a = [heap newBufferWithLength:0x1000 options:options offset:0];
++				b = [heap newBufferWithLength:0x1000 options:options offset:0x3000];
++			} else {
++				a = [heap newBufferWithLength:0x3000 options:options];
++				b = [heap newBufferWithLength:0x1000 options:options];
++			}
++			CHECK(a != nil && b != nil);
++			CHECK(host.asked.empty()); // no make asks
++			// No answer: the pick, asked again.
++			const uint64_t pick = a.gpuAddress;
++			CHECK(RgfxIsPickedAddress(pick) && b.gpuAddress == pick + 0x3000);
++			CHECK(host.asked.size() == 2);
++			host.at[heap.rgfxObjId] = real;
++			CHECK(b.gpuAddress == real + 0x3000 && a.gpuAddress == real);
++			CHECK([(id<RgfxMetalHeapInternals>)heap gpuAddress] == real);
++			CHECK(host.asked.size() == 3);
++			for (RgfxObjId asked : host.asked)
++				CHECK(asked == heap.rgfxObjId);
++			host.asked.clear();
++			host.at.clear();
++			drainRing(fx.ring);
++		}
++	}
++	// A Private buffer, and one over a block: each its own object.
++	RgfxBuffer *priv = [RgfxBuffer bufferWithLength:0x1000
++	                                        options:MTLResourceStorageModePrivate
++	                                         device:nil
++	                                     serializer:&fx.ser];
++	RgfxBuffer *block = [RgfxBuffer bufferOverHostMemoryWithContents:bytes.data()
++	                                                    regionOffset:0x4000
++	                                                          length:0x1000
++	                                                         options:MTLResourceStorageModeShared
++	                                                     deallocator:nil
++	                                                          device:nil
++	                                                      serializer:&fx.ser];
++	host.at[priv.rgfxObjId] = real + 0x100000;
++	host.at[block.rgfxObjId] = real + 0x200000;
++	CHECK(priv.gpuAddress == real + 0x100000 && block.gpuAddress == real + 0x200000);
++	CHECK(priv.gpuAddress == real + 0x100000 && host.asked.size() == 2);
++	drainRing(fx.ring);
++
++	// Device buffers: small ones share a slab's heap, a large one has a slab of its own.
++	host.asked.clear();
++	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x4000000, 0);
++	RgfxRegion region(mem.data(), mem.size());
++	BlockLog blocks;
++	region.setBlockSource(&BlockLog::alloc, &BlockLog::release, &blocks);
++	RgfxRegionSlabSource source(region, fx.ser);
++	{
++		RgfxSlabs slabs(source);
++		@autoreleasepool {
++			auto make = [&](NSUInteger length) {
++				return [RgfxBuffer bufferForDeviceWithLength:length
++				                                     options:MTLResourceStorageModeShared
++				                                       bytes:nil
++				                                   maxLength:0
++				                                       slabs:&slabs
++				                                      device:nil
++				                                  serializer:&fx.ser];
++			};
++			RgfxBuffer *one = make(256);
++			auto heap =
++			    expectMessage<RgfxHeapOverHostMemory>(fx.ring, RGFX_CMD_HEAP_OVER_HOST_MEMORY);
++			auto first = expectMessage<RgfxBufferAtOffset>(fx.ring, RGFX_CMD_BUFFER_AT_OFFSET);
++			RgfxBuffer *two = make(0x1000);
++			drainRing(fx.ring);
++			CHECK(one != nil && two != nil && host.asked.empty());
++			host.at[heap.obj_id] = real + 0x300000;
++			CHECK(one.gpuAddress == real + 0x300000 + first.offset);
++			CHECK(host.asked.size() == 1 && host.asked[0] == heap.obj_id);
++			CHECK(!RgfxIsPickedAddress(one.gpuAddress));
++		}
++		drainRing(fx.ring);
++	}
++	drainRing(fx.ring);
++	}
++}
++
+ // What a fake device answers a heap texture size query: 264192 bytes at 128, as Metal answers a
+ // 256 x 256 RGBA8Unorm texture (M3 Max, macOS 27).
+-bool askTextureSize(void *, const void *, uint32_t, void *reply, uint32_t capacity,
++bool askTextureSize(void *, const void *message, uint32_t size, void *reply, uint32_t capacity,
+                     uint32_t *reply_size)
+ {
++	RgfxMsgHeader asked = {};
++	CHECK(size >= sizeof(asked));
++	std::memcpy(&asked, message, sizeof(asked));
++	if (asked.type != RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN)
++		return false; // it answers nothing else: an object's address stays the process's pick
+ 	RgfxSizeAndAlign answer = {};
+ 	answer.header = {RGFX_EVT_SIZE_AND_ALIGN, sizeof(answer), 1};
+ 	answer.status = RGFX_STATUS_OK;
+@@ -27337,7 +27476,8 @@ int main(int argc, char **argv)
+ 		test_heaps_with_no_bytes_or_address_are_nil();
+ 		test_queue_ring_carries_only_command_buffers();
+ 		test_shared_heap_buffers_alias_its_bytes();
+-		test_placed_resources_past_their_heap_are_nil();
++		test_addresses_are_where_the_host_made_the_memory();
++	test_placed_resources_past_their_heap_are_nil();
+ 		test_automatic_heap_places_as_metal();
+ 		test_rasterization_rate_map();
+ 		test_function_pointers();

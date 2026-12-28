@@ -1,0 +1,611 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:31:30 +0800
+Subject: [PATCH] graphics: answer the address any buffer's or heap's memory
+ lies at
+
+A platform that keeps a pin only inside a block it gave the guest makes
+every other pinned object at its own address. A host with no Shared pool
+and no Private blocks for its guest (iDroid's) so makes every buffer and
+heap away from the address the guest answers for it: a GPU pointer built
+from a gpuAddress reads memory that is not there, zeros on Adreno, while
+the same buffer bound by name reads right.
+
+PAGES_BUFFER_ADDRESS now names any buffer or heap of the sender's, not a
+no-copy buffer alone. A copy the platform keeps under the object goes on
+the process's escaped copies at the ask, so what the CPU writes reaches a
+command buffer that reaches the object through its address alone.
+
+The test reads buffers of every make through the host's answer and by
+name, on Vulkan. Before, the host answered NOT_FOUND for a heap, and a
+heap over a copy read zeros at its right address.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../include/reims_graphics_wire.h             |  31 ++-
+ crates/reims-vgpu-graphics/src/wire.rs        |  31 ++-
+ crates/reims-vgpu/src/graphics.rs             |   9 +-
+ .../src/graphics/decode/argument.rs           | 234 ++++++++++++++++++
+ .../reims-vgpu/src/graphics/decode/escape.rs  |  13 +-
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |   4 +-
+ .../src/graphics/decode/surface_pages.rs      |  74 +++---
+ .../reims-vgpu/src/graphics/decode/tables.rs  |   9 +-
+ 8 files changed, 336 insertions(+), 69 deletions(-)
+
+diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+index 2ce88047b2f67eb9c501070641a9a19ee65334a4..86e47cc8f752d452301bf60d631a1d5e6a2b5194 100644
+--- a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
++++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+@@ -2765,17 +2765,22 @@
+ // answer gave it plus the span's offset in the block, else the guest's own pick. Not answered.
+ #define RGFX_CMD_HEAP_OVER_POOL 572
+ 
+-// Command `PAGES_BUFFER_ADDRESS` ([`RgfxPagesBufferAddress`]): the GPU address of buffer
+-// `obj_id`, a no-copy buffer a `BUFFER_OVER_PAGES` (where the guest took
+-// [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`]) or a `BUFFER_OVER_HOST_MEMORY` of the sender's made,
+-// answered by an [`RgfxPagesAnswer`], an [`RGFX_EVT_COMPLETE`] of 32 bytes: [`RGFX_STATUS_OK`]
+-// and the address the buffer lies at, which a pages buffer's `gpuAddress` answers, and which the
+-// host picked for a region buffer whose create named none; [`RGFX_STATUS_REFUSED`] and 0 for a
+-// buffer whose create the host refused; [`RGFX_STATUS_NOT_FOUND`] and 0 where `obj_id` names no
+-// such buffer of the sender's (another context's object among them);
+-// [`RGFX_STATUS_INVALID_ARGUMENT`] and 0 for a message too short. Carried out after the sender's
+-// messages before it, the buffer's create among them, which for a pages buffer waits for its
+-// block's view's address: the answer comes once the buffer lies there. Makes nothing.
++// Command `PAGES_BUFFER_ADDRESS` ([`RgfxPagesBufferAddress`]): the GPU address of `obj_id`, a
++// buffer or a heap of the sender's, answered by an [`RgfxPagesAnswer`], an [`RGFX_EVT_COMPLETE`]
++// of 32 bytes: [`RGFX_STATUS_OK`] and the address the object's memory lies at. The guest builds
++// its pointers from it: a no-copy buffer a `BUFFER_OVER_PAGES` made (where the guest took
++// [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`]), a region buffer whose create named no address, and
++// any buffer or heap whose create named the guest's own pick, which a platform that places a
++// pin only in its blocks (metal2vulkan-runtime's) does not keep. A buffer in a heap lies at the
++// heap's address plus its offset, so one ask of the heap serves its buffers. From the answer on
++// the host takes the object as reachable through memory alone, as after a `BUFFER_ESCAPED`.
++// [`RGFX_STATUS_REFUSED`] and 0 for an object whose create the host refused;
++// [`RGFX_STATUS_NOT_FOUND`] and 0 where `obj_id` names no buffer or heap of the sender's (another
++// context's object among them), which an older host answers for any object but a no-copy buffer:
++// the guest then keeps its pick, and logs it; [`RGFX_STATUS_INVALID_ARGUMENT`] and 0 for a
++// message too short. Carried out after the sender's messages before it, the object's create
++// among them, which for a pages buffer waits for its block's view's address: the answer comes
++// once the buffer lies there. Makes nothing.
+ #define RGFX_CMD_PAGES_BUFFER_ADDRESS 573
+ 
+ // Command `SHARED_TEXTURE_CREATE` ([`RgfxSharedTextureCreate`]), where the host offers
+@@ -7641,12 +7646,12 @@ typedef struct {
+   uint64_t gpu_address;
+ } RgfxPagesAnswer;
+ 
+-// `PAGES_BUFFER_ADDRESS`: the GPU address of buffer `obj_id`, answered by an
++// `PAGES_BUFFER_ADDRESS`: the GPU address of the buffer or heap `obj_id`, answered by an
+ // [`RgfxPagesAnswer`].
+ typedef struct {
+   // [`RGFX_CMD_PAGES_BUFFER_ADDRESS`].
+   RgfxMsgHeader header;
+-  // The buffer, one a `BUFFER_OVER_PAGES` or a `BUFFER_OVER_HOST_MEMORY` of the sender's made.
++  // The buffer or heap, of the sender's.
+   uint64_t obj_id;
+ } RgfxPagesBufferAddress;
+ 
+diff --git a/crates/reims-vgpu-graphics/src/wire.rs b/crates/reims-vgpu-graphics/src/wire.rs
+index d2688d201775de1d75f228c9b11f27612f633d46..5be0193a0e8c398a8daa18c1c66d6f4cfe9174f4 100644
+--- a/crates/reims-vgpu-graphics/src/wire.rs
++++ b/crates/reims-vgpu-graphics/src/wire.rs
+@@ -1547,17 +1547,22 @@ pub const RGFX_CMD_BUFFER_ESCAPED: u32 = 0x23b;
+ /// where the guest took [`RGFX_FEATURE_POOL_ADDRESSES`], the block's GPU address as its take's
+ /// answer gave it plus the span's offset in the block, else the guest's own pick. Not answered.
+ pub const RGFX_CMD_HEAP_OVER_POOL: u32 = 0x23c;
+-/// Command `PAGES_BUFFER_ADDRESS` ([`RgfxPagesBufferAddress`]): the GPU address of buffer
+-/// `obj_id`, a no-copy buffer a `BUFFER_OVER_PAGES` (where the guest took
+-/// [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`]) or a `BUFFER_OVER_HOST_MEMORY` of the sender's made,
+-/// answered by an [`RgfxPagesAnswer`], an [`RGFX_EVT_COMPLETE`] of 32 bytes: [`RGFX_STATUS_OK`]
+-/// and the address the buffer lies at, which a pages buffer's `gpuAddress` answers, and which the
+-/// host picked for a region buffer whose create named none; [`RGFX_STATUS_REFUSED`] and 0 for a
+-/// buffer whose create the host refused; [`RGFX_STATUS_NOT_FOUND`] and 0 where `obj_id` names no
+-/// such buffer of the sender's (another context's object among them);
+-/// [`RGFX_STATUS_INVALID_ARGUMENT`] and 0 for a message too short. Carried out after the sender's
+-/// messages before it, the buffer's create among them, which for a pages buffer waits for its
+-/// block's view's address: the answer comes once the buffer lies there. Makes nothing.
++/// Command `PAGES_BUFFER_ADDRESS` ([`RgfxPagesBufferAddress`]): the GPU address of `obj_id`, a
++/// buffer or a heap of the sender's, answered by an [`RgfxPagesAnswer`], an [`RGFX_EVT_COMPLETE`]
++/// of 32 bytes: [`RGFX_STATUS_OK`] and the address the object's memory lies at. The guest builds
++/// its pointers from it: a no-copy buffer a `BUFFER_OVER_PAGES` made (where the guest took
++/// [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`]), a region buffer whose create named no address, and
++/// any buffer or heap whose create named the guest's own pick, which a platform that places a
++/// pin only in its blocks (metal2vulkan-runtime's) does not keep. A buffer in a heap lies at the
++/// heap's address plus its offset, so one ask of the heap serves its buffers. From the answer on
++/// the host takes the object as reachable through memory alone, as after a `BUFFER_ESCAPED`.
++/// [`RGFX_STATUS_REFUSED`] and 0 for an object whose create the host refused;
++/// [`RGFX_STATUS_NOT_FOUND`] and 0 where `obj_id` names no buffer or heap of the sender's (another
++/// context's object among them), which an older host answers for any object but a no-copy buffer:
++/// the guest then keeps its pick, and logs it; [`RGFX_STATUS_INVALID_ARGUMENT`] and 0 for a
++/// message too short. Carried out after the sender's messages before it, the object's create
++/// among them, which for a pages buffer waits for its block's view's address: the answer comes
++/// once the buffer lies there. Makes nothing.
+ pub const RGFX_CMD_PAGES_BUFFER_ADDRESS: u32 = 0x23d;
+ /// Command `SHARED_TEXTURE_CREATE` ([`RgfxSharedTextureCreate`]), where the host offers
+ /// [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`]: a texture of shape `desc` that other processes may
+@@ -4385,7 +4390,7 @@ pub struct RgfxBufferEscaped {
+     pub reserved_1c: u32,
+ }
+ 
+-/// `PAGES_BUFFER_ADDRESS`: the GPU address of buffer `obj_id`, answered by an
++/// `PAGES_BUFFER_ADDRESS`: the GPU address of the buffer or heap `obj_id`, answered by an
+ /// [`RgfxPagesAnswer`].
+ #[repr(C)]
+ #[derive(
+@@ -4394,7 +4399,7 @@ pub struct RgfxBufferEscaped {
+ pub struct RgfxPagesBufferAddress {
+     /// [`RGFX_CMD_PAGES_BUFFER_ADDRESS`].
+     pub header: RgfxMsgHeader,
+-    /// The buffer, one a `BUFFER_OVER_PAGES` or a `BUFFER_OVER_HOST_MEMORY` of the sender's made.
++    /// The buffer or heap, of the sender's.
+     pub obj_id: u64,
+ }
+ 
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 3a8a6188becc3308251ae2c98eb265f5d887ba0e..92188d28010e11f8eae0152ae7aa9fc9128fc95c 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -6069,11 +6069,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+     }
+ 
+     /// A `PAGES_BUFFER_ADDRESS` from ring 0, answered at once through `poster` with the GPU
+-    /// address of the buffer over a pages block (`IMPORT_ADDRESSES_LATER`) or a region block it
+-    /// names ([`GraphicsDecoder::pages_buffer_address`]). It is carried out after the sender's
+-    /// messages before it: a region buffer's create in ring order, and a pages buffer's make on
+-    /// the surface worker ([`Self::wait_for_pages_buffers`]), which waits for its block's view's
+-    /// address: the address is the one the buffer lies at.
++    /// address of the buffer or heap it names ([`GraphicsDecoder::pages_buffer_address`]). It is
++    /// carried out after the sender's messages before it: a create in ring order, and a pages
++    /// buffer's make on the surface worker ([`Self::wait_for_pages_buffers`]), which waits for its
++    /// block's view's address: the address is the one the object lies at.
+     fn pages_buffer_address(&self, poster: &CompletionPoster, message: &[u8]) {
+         let answer = entry::run(|_| {
+             (self.decoders)
+diff --git a/crates/reims-vgpu/src/graphics/decode/argument.rs b/crates/reims-vgpu/src/graphics/decode/argument.rs
+index e57130970a300f1bbca86c63f9000703f48335a9..d304bacff9d8ed5066a9ae6976dc5303c038cdff 100644
+--- a/crates/reims-vgpu/src/graphics/decode/argument.rs
++++ b/crates/reims-vgpu/src/graphics/decode/argument.rs
+@@ -608,6 +608,18 @@ mod tests {
+         args: &RtBuffer,
+         resident: &[ResourceRef<'_, Rt>],
+         threads: u64,
++    ) -> Vec<u32> {
++        run_among(device, kernel, args, resident, threads, None)
++    }
++
++    /// [`run`], in a command buffer handed its process's `escapes`, as the decoder hands each.
++    fn run_among(
++        device: &<Rt as Platform>::Device,
++        kernel: &str,
++        args: &RtBuffer,
++        resident: &[ResourceRef<'_, Rt>],
++        threads: u64,
++        escapes: Option<&reims_vgpu_vulkan::core::platform::command::EscapedCopies>,
+     ) -> Vec<u32> {
+         use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CommandQueue as _};
+         use reims_vgpu_vulkan::core::platform::compute::{ComputeCmd, ComputeEncoder as _};
+@@ -632,6 +644,9 @@ mod tests {
+         let resources: Vec<_> = resident.iter().map(|r| Some(*r)).collect();
+         let queue = device.new_command_queue().unwrap();
+         let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
++        if let Some(escapes) = escapes {
++            cb.reaches_escaped(escapes);
++        }
+         let enc = cb
+             .compute_encoder_for_pass(&ComputePassDesc::default())
+             .unwrap()
+@@ -764,6 +779,225 @@ mod tests {
+         assert_eq!(first_wrong(&got, &want), None);
+     }
+ 
++    /// On the Vulkan platform, a buffer read through the address the host answers for it
++    /// (`PAGES_BUFFER_ADDRESS`) reads what a command naming the buffer reads, wherever the guest
++    /// put it: in a Shared heap over a block of the region, at its start and past it, and in one
++    /// whose memory is a copy of the block's; in a Shared and a Private heap the device placed;
++    /// over a block itself; and a Private buffer of its own. The guest pins each at a pick of its
++    /// own range, where the platform keeps none of them: the pick is not the memory's address, and
++    /// the answer is no pick. A heap's own answer plus the buffer's offset is the buffer's. What the
++    /// CPU writes after the ask is read too, through the address alone, with nothing made
++    /// resident.
++    #[test]
++    fn on_vulkan_a_buffer_reads_the_same_through_its_address_and_named() {
++        use reims_vgpu_graphics::wire::{
++            RGFX_CMD_BUFFER_AT_OFFSET, RGFX_CMD_BUFFER_CREATE, RGFX_CMD_BUFFER_OVER_HOST_MEMORY,
++            RGFX_CMD_HEAP_CREATE, RGFX_CMD_HEAP_OVER_HOST_MEMORY, RGFX_CMD_PAGES_BUFFER_ADDRESS,
++            RGFX_CONTEXT_VA_BASE, RGFX_CONTEXT_VA_END, RgfxBufferAtOffset, RgfxBufferCreate,
++            RgfxBufferOverHostMemory, RgfxHeapCreate, RgfxHeapOverHostMemory,
++            RgfxPagesBufferAddress,
++        };
++        use reims_vgpu_vulkan::core::platform::blit::{BlitCmd, BlitEncoder as _};
++        use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CommandQueue as _};
++        use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
++        use reims_vgpu_vulkan::core::raise::OnFault;
++
++        /// `MTLResourceStorageModePrivate`.
++        const PRIVATE: u32 = 2 << 4;
++        /// Metal's private bit 24, memory the GPU reads alone: the platform keeps a copy of it.
++        const READ_ONLY: u32 = 1 << 24;
++        /// `MTLHeapTypePlacement`.
++        const PLACEMENT: i32 = 1;
++        const HEAP: u64 = 0x1_0000;
++        const N: usize = 1024;
++        const BYTES: u64 = N as u64 * 4;
++
++        let (_platform, device, region, mut dec, _) = on_vulkan();
++        let blocks = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x4_0000;
++        let header = |r#type| RgfxMsgHeader {
++            r#type,
++            size: 0,
++            seqno: 7,
++        };
++        // Each object's pick, 1 MiB apart.
++        let pick = |obj_id: u64| RGFX_CONTEXT_VA_BASE + (obj_id << 20);
++        let heap_over = |obj_id: u64, at: u64, options: u32| {
++            RgfxHeapOverHostMemory {
++                header: header(RGFX_CMD_HEAP_OVER_HOST_MEMORY),
++                obj_id,
++                gpu_address: pick(obj_id),
++                region_offset: at,
++                size_bytes: HEAP,
++                options,
++                heap_type: PLACEMENT,
++            }
++            .as_bytes()
++            .to_vec()
++        };
++        let heap = |obj_id: u64, options: u32| {
++            RgfxHeapCreate {
++                header: header(RGFX_CMD_HEAP_CREATE),
++                obj_id,
++                gpu_address: pick(obj_id),
++                size_bytes: HEAP,
++                options,
++                heap_type: PLACEMENT,
++            }
++            .as_bytes()
++            .to_vec()
++        };
++        let mut made = |message: &[u8]| assert_eq!(dec.decode(&device, message).unwrap(), Ok(()));
++        made(&heap_over(0x20, blocks, 0));
++        made(&heap_over(0x21, blocks + HEAP, READ_ONLY));
++        made(&heap(0x22, 0));
++        made(&heap(0x23, PRIVATE));
++        // Each buffer: its id, the heap it lies in and its offset there, the bytes the guest's CPU
++        // reaches it by, and where.
++        let mut buffers: Vec<(u64, Option<(u64, u64)>, Option<u64>, &str)> = Vec::new();
++        for (obj_id, in_heap, offset, options, cpu, name) in [
++            (0x30, 0x20, 0, 0, Some(blocks), "a region heap's start"),
++            (
++                0x31,
++                0x20,
++                0x4000,
++                0,
++                Some(blocks + 0x4000),
++                "a region heap, past its start",
++            ),
++            (
++                0x32,
++                0x21,
++                0x4000,
++                READ_ONLY,
++                Some(blocks + HEAP + 0x4000),
++                "a copied heap",
++            ),
++            (0x33, 0x22, 0x4000, 0, None, "a Shared heap of the device's"),
++            (0x34, 0x23, 0x4000, PRIVATE, None, "a Private heap"),
++        ] {
++            made(
++                RgfxBufferAtOffset {
++                    header: header(RGFX_CMD_BUFFER_AT_OFFSET),
++                    obj_id,
++                    heap_obj_id: in_heap,
++                    offset,
++                    length: BYTES,
++                    options,
++                    reserved_34: 0,
++                }
++                .as_bytes(),
++            );
++            buffers.push((obj_id, Some((in_heap, offset)), cpu, name));
++        }
++        made(
++            RgfxBufferOverHostMemory {
++                header: header(RGFX_CMD_BUFFER_OVER_HOST_MEMORY),
++                obj_id: 0x35,
++                gpu_address: pick(0x35),
++                region_offset: blocks + 2 * HEAP,
++                length: BYTES,
++                ..RgfxBufferOverHostMemory::default()
++            }
++            .as_bytes(),
++        );
++        buffers.push((0x35, None, Some(blocks + 2 * HEAP), "over a region block"));
++        made(
++            RgfxBufferCreate {
++                header: header(RGFX_CMD_BUFFER_CREATE),
++                obj_id: 0x36,
++                gpu_address: pick(0x36),
++                length: BYTES,
++                options: PRIVATE,
++                reserved_2c: 0,
++            }
++            .as_bytes(),
++        );
++        buffers.push((0x36, None, None, "a Private buffer"));
++
++        let ask = |obj_id: u64| {
++            let m = RgfxPagesBufferAddress {
++                header: header(RGFX_CMD_PAGES_BUFFER_ADDRESS),
++                obj_id,
++            };
++            let answer = dec.pages_buffer_address(m.as_bytes()).expect("an answer");
++            (answer.status, answer.gpu_address)
++        };
++        let queue = device.new_command_queue().unwrap();
++        let blit = |from: &RtBuffer, to: &RtBuffer| {
++            let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
++            let enc = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
++            for cmd in [
++                BlitCmd::CopyBufferToBuffer {
++                    source_buffer: Some(from),
++                    source_offset: 0,
++                    destination_buffer: Some(to),
++                    destination_offset: 0,
++                    size: BYTES,
++                },
++                BlitCmd::EndEncoding,
++            ] {
++                enc.encode(OnFault::Return, cmd).unwrap().go_on();
++            }
++            cb.commit(OnFault::Return).unwrap();
++            cb.wait_until_completed(OnFault::Return).unwrap();
++            assert!(cb.error().is_none(), "{:?}", cb.error());
++        };
++        let read = |from: &RtBuffer| -> Vec<u32> {
++            let at = from.contents().as_ptr::<u32>();
++            // SAFETY: a Shared buffer of `N` words, which no command uses now.
++            (0..N).map(|i| unsafe { at.add(i).read() }).collect()
++        };
++        let zeros = words(&device, N, |_| 0);
++        let args = words(&device, 4, |_| 0);
++        put(&args, 8, zeros.gpu_address().as_bytes());
++        for (nth, &(obj_id, placed, cpu, name)) in buffers.iter().enumerate() {
++            let Some(ObjHandle::Buffer(buffer)) = dec.object(obj_id) else {
++                panic!("{name}: no buffer");
++            };
++            let (status, address) = ask(obj_id);
++            assert_eq!(status, RGFX_STATUS_OK, "{name}");
++            assert!(
++                !(RGFX_CONTEXT_VA_BASE..RGFX_CONTEXT_VA_END).contains(&address) && address != 0,
++                "{name}: {address:#x} is the guest's pick, not the memory's address"
++            );
++            if let Some((in_heap, offset)) = placed {
++                assert_eq!(ask(in_heap), (RGFX_STATUS_OK, address - offset), "{name}");
++            }
++            put(&args, 0, address.as_bytes());
++            for round in 0..2u32 {
++                let word = |i: usize| (i as u32 ^ (round << 16)) * 7 + nth as u32 + 1;
++                let want: Vec<u32> = (0..N).map(word).collect();
++                match cpu {
++                    // The guest's CPU, in the region.
++                    Some(at) => {
++                        // SAFETY: `BYTES` bytes of the region's blocks, which no command uses now.
++                        let bytes = unsafe { region.base().add(at as usize) }.cast::<u32>();
++                        for (i, &w) in want.iter().enumerate() {
++                            // SAFETY: as above.
++                            unsafe { bytes.add(i).write_volatile(w) };
++                        }
++                    }
++                    None => blit(&words(&device, N, |i| word(i as usize)), buffer),
++                }
++                // Through the address alone, before any command names the buffer.
++                let escapes = dec.escapes(0);
++                let through =
++                    run_among(&device, "sum_args", &args, &[], N as u64, escapes.as_ref());
++                assert_eq!(
++                    first_wrong(&through, &want),
++                    None,
++                    "{name}: through its address"
++                );
++                let out = words(&device, N, |_| 0xdead_beef);
++                blit(buffer, &out);
++                assert_eq!(first_wrong(&read(&out), &want), None, "{name}: named");
++            }
++        }
++        // An object that is neither, and an id of nothing.
++        assert_eq!(ask(0x10), (RGFX_STATUS_NOT_FOUND, 0));
++        assert_eq!(ask(0x40), (RGFX_STATUS_NOT_FOUND, 0));
++    }
++
+     /// The first index where `got` differs from `want`, with the two values, and how many differ.
+     fn first_wrong(got: &[u32], want: &[u32]) -> Option<(usize, u32, u32, usize)> {
+         assert_eq!(got.len(), want.len());
+diff --git a/crates/reims-vgpu/src/graphics/decode/escape.rs b/crates/reims-vgpu/src/graphics/decode/escape.rs
+index a9e8a55ff73de8ef7f13e41644286009ee8c2e46..c51c71745c8150f61e6f9b13ebd6b8be8812a3b6 100644
+--- a/crates/reims-vgpu/src/graphics/decode/escape.rs
++++ b/crates/reims-vgpu/src/graphics/decode/escape.rs
+@@ -37,9 +37,10 @@
+ //! host buffer"). A platform that keeps copies of its own and syncs a copy only for the command
+ //! buffers that use it (the rt platform's `copied`) answers each object's copy
+ //! (`Buffer::escaped_copy`): the first note puts the buffer's copy on its context's escaped
+-//! copies ([`Context::escapes`]), and a heap over a copy, whose address is the guest's own pick
+-//! and which no note names, is put on at its make; each takes its copy off at its drop
+-//! ([`Listed`]). Each command buffer of the context is handed them at its begin, before any
++//! copies ([`Context::escapes`]). A heap over a copy, which no note names, is put on at its make
++//! where its pages are the process's own, and one over a region or pool block, or a buffer in one,
++//! at the guest's first ask of its address (`PAGES_BUFFER_ADDRESS`), before which no pointer to it
++//! is right. Each takes its copy off at its drop ([`Listed`]). Each command buffer of the context is handed them at its begin, before any
+ //! encoder (`CommandBuffer::reaches_escaped`), and each of its commits, and of its parts, brings
+ //! up to date every copy they hold then, as for a use: so a command buffer that reaches an escaped
+ //! copy through its address alone reads the CPU's writes made before its commit, and its writes
+@@ -146,6 +147,12 @@ impl Listed {
+             copy,
+         }
+     }
++
++    /// An entry's place for one ([`super::tables::Entry::listed`]), holding `listed` where the
++    /// object is listed at its make.
++    pub(crate) fn cell(listed: Option<Self>) -> OnceLock<Self> {
++        listed.map_or_else(OnceLock::new, OnceLock::from)
++    }
+ }
+ 
+ impl Drop for Listed {
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 7440d5c484031baa0250aa1a969c1d5a899628a6..d4139980d12e0f2e1a5dba2a957fd4970c308f12 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -5785,7 +5785,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                         let mut entry = Entry::of(ObjHandle::Heap(heap))
+                             .over(Some((m.region_offset, length)))
+                             .counted(live);
+-                        entry.listed = listed;
++                        entry.listed = escape::Listed::cell(listed);
+                         self.store(m.obj_id, entry);
+                         Ok(Ok(()))
+                     }
+@@ -5860,7 +5860,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                                 .counted(live);
+                             entry.ram = Some((at, length));
+                             entry.ram_kept = Some(kept);
+-                            entry.listed = listed;
++                            entry.listed = escape::Listed::cell(listed);
+                             self.store(m.obj_id, entry);
+                         })
+                         .ok_or(nil))
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_pages.rs b/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
+index 2958bd6a517c418cb20d6d5b97084bcc8047567d..b7d2b994db62b0c47763d55186a95d02ccb5210b 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
+@@ -479,7 +479,7 @@ use reims_vgpu_vulkan::core::memory::mapping::Mapping;
+ use reims_vgpu_vulkan::core::num::{ToU64 as _, ToUsize as _};
+ use reims_vgpu_vulkan::core::platform::device::{GpuDevice as _, NoCopyDeallocator};
+ use reims_vgpu_vulkan::core::platform::os::clock::{Clock as _, MonoTime};
+-use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, Heap as _};
++use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, Heap as _, MemoryFor};
+ use reims_vgpu_vulkan::core::platform::values::{
+     BufferDesc, HeapDesc, OptionSet, PagesAccess, PagesPlane, pages_why_as,
+ };
+@@ -3797,16 +3797,22 @@ impl<P: Platform> super::GraphicsDecoder<P> {
+         Ok(Ok(()))
+     }
+ 
+-    /// A `PAGES_BUFFER_ADDRESS`' answer: [`RGFX_STATUS_OK`] and the GPU address of the buffer it
+-    /// names, a no-copy buffer a `BUFFER_OVER_PAGES` or a `BUFFER_OVER_HOST_MEMORY` of the
+-    /// sender's made, the address it lies at (a pages buffer's `gpuAddress` where the guest took
+-    /// `IMPORT_ADDRESSES_LATER`; the host's own for a region buffer the guest gave none, the
+-    /// guest's bundle's copy reserve); [`RGFX_STATUS_REFUSED`] where the host refused the buffer's
+-    /// create, [`RGFX_STATUS_NOT_FOUND`] where the id names no such buffer the sender may name
+-    /// (another context's object among them), and [`RGFX_STATUS_INVALID_ARGUMENT`] for a body too
+-    /// short, each with 0. `None` for a message too short to carry its seqno, which no
+-    /// one can be answered by. The caller carries it out after the sender's messages before it,
+-    /// the buffer's create among them.
++    /// A `PAGES_BUFFER_ADDRESS`' answer: [`RGFX_STATUS_OK`] and the GPU address of the buffer or
++    /// heap of the sender's it names, the address its memory lies at. That is a pages buffer's
++    /// `gpuAddress` where the guest took `IMPORT_ADDRESSES_LATER`, the host's own for a region
++    /// buffer the guest gave none (the guest's bundle's copy reserve), and for any other buffer or
++    /// heap the platform's, which is not the guest's pick where the platform kept no pin
++    /// ([`super::unkept`]). [`RGFX_STATUS_REFUSED`] where the host refused the object's create or
++    /// has no memory for it, [`RGFX_STATUS_NOT_FOUND`] where the id names no buffer or heap the
++    /// sender may name (another context's object among them, and a device cache's buffer, whose
++    /// address no guest is given), and [`RGFX_STATUS_INVALID_ARGUMENT`] for a body too short, each
++    /// with 0. `None` for a message too short to carry its seqno, which no one can be answered by.
++    /// The caller carries it out after the sender's messages before it, the object's create among
++    /// them.
++    ///
++    /// The address given out reaches the object's memory with no message naming it, so a copy the
++    /// platform keeps under a heap or a buffer in one, which no `BUFFER_ESCAPED` names, goes on its
++    /// process's escaped copies here ([`super::escape`]).
+     pub(crate) fn pages_buffer_address(&self, message: &[u8]) -> Option<RgfxPagesAnswer> {
+         let header = super::read::<RgfxMsgHeader>(message)?;
+         let answer = |status, gpu_address| RgfxPagesAnswer {
+@@ -3822,24 +3828,34 @@ impl<P: Platform> super::GraphicsDecoder<P> {
+         let Some(m) = super::read::<RgfxPagesBufferAddress>(message) else {
+             return Some(answer(RGFX_STATUS_INVALID_ARGUMENT, 0));
+         };
+-        let entry = self.entry(m.obj_id);
+-        Some(
+-            match entry.map(|e| (&e.handle, e.escape.as_ref().map(|e| e.over()))) {
+-                Some((super::ObjHandle::Refused(refused), _)) => {
+-                    refused.used(m.obj_id);
+-                    answer(RGFX_STATUS_REFUSED, 0)
++        let Some(entry) = self.entry(m.obj_id).filter(|e| !e.over_cache) else {
++            return Some(answer(RGFX_STATUS_NOT_FOUND, 0));
++        };
++        let (at, copy) = match &entry.handle {
++            super::ObjHandle::Refused(refused) => {
++                refused.used(m.obj_id);
++                return Some(answer(RGFX_STATUS_REFUSED, 0));
++            }
++            // A no-copy buffer's copy is listed at its own note.
++            super::ObjHandle::Buffer(buffer) if entry.escape.is_some() => {
++                (buffer.gpu_address(), None)
++            }
++            super::ObjHandle::Buffer(buffer) => {
++                if !buffer.memory_made() && !buffer.make_memory(MemoryFor::Command) {
++                    return Some(answer(RGFX_STATUS_REFUSED, 0));
+                 }
+-                Some((
+-                    super::ObjHandle::Buffer(buffer),
+-                    Some(
+-                        super::escape::NoCopy::Pages
+-                        | super::escape::NoCopy::ReadOnlyPages
+-                        | super::escape::NoCopy::HostMemory,
+-                    ),
+-                )) => answer(RGFX_STATUS_OK, buffer.gpu_address()),
+-                _ => answer(RGFX_STATUS_NOT_FOUND, 0),
+-            },
+-        )
++                (buffer.gpu_address(), buffer.escaped_copy())
++            }
++            super::ObjHandle::Heap(heap) => (heap.gpu_address(), heap.escaped_copy()),
++            _ => return Some(answer(RGFX_STATUS_NOT_FOUND, 0)),
++        };
++        if let Some(copy) = copy {
++            entry.listed.get_or_init(|| {
++                let context = self.context_made(super::context_of(m.obj_id));
++                super::escape::Listed::new(&context.escapes, copy)
++            });
++        }
++        Some(answer(RGFX_STATUS_OK, at))
+     }
+ 
+     /// Whether a `TEXTURE_FROM_BUFFER` or `LINEAR_TEXTURE_FROM_BUFFER` `message` is answered by a
+@@ -3973,7 +3989,7 @@ impl<P: Platform> super::GraphicsDecoder<P> {
+                     .counted(live);
+                 entry.ram = Some((at, length));
+                 entry.ram_kept = Some(kept);
+-                entry.listed = listed;
++                entry.listed = super::escape::Listed::cell(listed);
+                 self.store(m.obj_id, entry);
+                 Ok(Ok(()))
+             }
+diff --git a/crates/reims-vgpu/src/graphics/decode/tables.rs b/crates/reims-vgpu/src/graphics/decode/tables.rs
+index bcb76c08b47a4fa4ee5cfbeeefa3958de554f665..026e2672eca8448938472117a55290b2cf43dba7 100644
+--- a/crates/reims-vgpu/src/graphics/decode/tables.rs
++++ b/crates/reims-vgpu/src/graphics/decode/tables.rs
+@@ -215,9 +215,10 @@ pub(crate) struct Entry<P: Platform> {
+     /// A no-copy buffer whose identity the guest may hand on with no message naming it, and
+     /// whether it did ([`super::escape`]); `None` for any other object.
+     pub(crate) escape: Option<super::escape::Escape>,
+-    /// A heap over a copy of its pages on its process's escaped copies, which it leaves at its drop
+-    /// ([`super::escape::Listed`]); `None` for any other object.
+-    pub(crate) listed: Option<super::escape::Listed>,
++    /// A heap, or a buffer in one, over a copy of its pages on its process's escaped copies, which
++    /// it leaves at its drop ([`super::escape::Listed`]): from its make, or from the guest's first
++    /// ask of its address (`PAGES_BUFFER_ADDRESS`); empty for any other object.
++    pub(crate) listed: std::sync::OnceLock<super::escape::Listed>,
+     /// A texture over an IOSurface's plane 0, which a present shows: the display's view of it
+     /// ([`crate::graphics::ShownView`]), kept while the entry lives and while the display shows
+     /// the texture; `None` for any other object.
+@@ -252,7 +253,7 @@ impl<P: Platform> Entry<P> {
+             over_cache: false,
+             unshaped: None,
+             escape: None,
+-            listed: None,
++            listed: std::sync::OnceLock::new(),
+             shown_view: None,
+             made: 0,
+             seen: 0,

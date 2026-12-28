@@ -1,0 +1,671 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:14:10 +0800
+Subject: [PATCH] Leave out the depth nobody reads
+
+visionOS's compositor hands who draws a frame a depth beside the colour, and
+nobody reads it: it composites the two eyes' colours alone. Who draws the
+frame resolved its samples into that texture in every pass. Where the device
+resolves no depth without its stencil this takes both resolves, a texture
+between, and a copy of each layer out of it.
+
+A SHARED_TEXTURE's descriptor now says so of such a texture
+(RGFX_SHARED_TEXTURE_UNREAD in its last word, which was 0): a Depth32Float of
+two layers and of a frame's size that wakeboardd made, whatever the size. The
+bundle then ends the pass with no resolve of the depth and no copy, and its
+multisampled depth stays memoryless.
+
+A process that reads such a texture after all, bound to a shader, copied
+from, loaded by a pass, or by asking for its resource id, writes all of them
+again from there on, and logs once how it was read. An older bundle or host
+sees no difference.
+
+shell_tests --separate-depth runs the bundle's tests of this alone.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../include/reims_graphics_wire.h             |   7 +-
+ crates/reims-vgpu-graphics/src/wire.rs        |   6 +-
+ .../src/graphics/decode/shared_textures.rs    | 119 +++++++++++++++---
+ guest/bundle/src/RgfxCommandObjects.mm        |  10 +-
+ guest/bundle/src/RgfxResource.h               |  24 ++++
+ guest/bundle/src/RgfxResource.mm              |  10 ++
+ guest/bundle/src/RgfxSeparateDepthStencil.mm  |  32 +++--
+ guest/bundle/src/RgfxTexture.mm               |   5 +
+ guest/bundle/tests/protocol_tests.mm          |  24 ++++
+ guest/bundle/tests/shell_tests.mm             |  35 +++++-
+ 10 files changed, 235 insertions(+), 37 deletions(-)
+
+diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+index 1ea5bb3d96378c7d6de0cd5ad79a3c672cf06d20..03ea394a44a2b36916a71f555b1759583fd9de04 100644
+--- a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
++++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+@@ -3248,6 +3248,10 @@
+ // shape the storage was made in; otherwise the shape is zeros.
+ #define RGFX_EVT_SHARED_TEXTURE 1042
+ 
++// In a `SHARED_TEXTURE`'s `desc.reserved_2c`: nobody is known to read the texture's texels, so
++// its importer may leave out what only writes them until it reads them itself.
++#define RGFX_SHARED_TEXTURE_UNREAD 1
++
+ // Event `SURFACE_HOLD_LOWERED` ([`RgfxSurfaceHoldLowered`], on the control completion ring,
+ // `seqno` 0), where the guest took [`RGFX_FEATURE_EXT_SURFACE_HOLD`]: the host lowered the hold
+ // word of the cached surface's block at `block_offset` after a read-write CPU lock set
+@@ -5973,7 +5977,8 @@ typedef struct {
+   uint32_t options;
+   // The four `MTLTextureSwizzle` channels, one byte each, red lowest.
+   uint32_t swizzle;
+-  // Pads to a multiple of 8; 0.
++  // Pads to a multiple of 8; 0, but in a `SHARED_TEXTURE`, where the host may set
++  // [`RGFX_SHARED_TEXTURE_UNREAD`].
+   uint32_t reserved_2c;
+ } RgfxTextureDescriptor;
+ 
+diff --git a/crates/reims-vgpu-graphics/src/wire.rs b/crates/reims-vgpu-graphics/src/wire.rs
+index fd3d7210e4014709ded2e8a7baa1483a0b634e2c..0d588ddea20a74d2a8b9527b805dd27c59178bd3 100644
+--- a/crates/reims-vgpu-graphics/src/wire.rs
++++ b/crates/reims-vgpu-graphics/src/wire.rs
+@@ -1960,6 +1960,9 @@ pub const RGFX_EVT_PRIVATE_BLOCK: u32 = 0x411;
+ /// [`RGFX_CMD_SHARED_TEXTURE_IMPORT`]'s `seqno`: its answer. `status` [`RGFX_STATUS_OK`] with the
+ /// shape the storage was made in; otherwise the shape is zeros.
+ pub const RGFX_EVT_SHARED_TEXTURE: u32 = 0x412;
++/// In a `SHARED_TEXTURE`'s `desc.reserved_2c`: nobody is known to read the texture's texels, so
++/// its importer may leave out what only writes them until it reads them itself.
++pub const RGFX_SHARED_TEXTURE_UNREAD: u32 = 1;
+ /// Event `SURFACE_HOLD_LOWERED` ([`RgfxSurfaceHoldLowered`], on the control completion ring,
+ /// `seqno` 0), where the guest took [`RGFX_FEATURE_EXT_SURFACE_HOLD`]: the host lowered the hold
+ /// word of the cached surface's block at `block_offset` after a read-write CPU lock set
+@@ -4096,7 +4099,8 @@ pub struct RgfxTextureDescriptor {
+     pub options: u32,
+     /// The four `MTLTextureSwizzle` channels, one byte each, red lowest.
+     pub swizzle: u32,
+-    /// Pads to a multiple of 8; 0.
++    /// Pads to a multiple of 8; 0, but in a `SHARED_TEXTURE`, where the host may set
++    /// [`RGFX_SHARED_TEXTURE_UNREAD`].
+     pub reserved_2c: u32,
+ }
+ 
+diff --git a/crates/reims-vgpu/src/graphics/decode/shared_textures.rs b/crates/reims-vgpu/src/graphics/decode/shared_textures.rs
+index 8c617301667d1b8a94d8f1a357bad8cc977acd34..2e6dea4de715c079a770b334691313e710527b87 100644
+--- a/crates/reims-vgpu/src/graphics/decode/shared_textures.rs
++++ b/crates/reims-vgpu/src/graphics/decode/shared_textures.rs
+@@ -22,9 +22,9 @@ use std::mem::size_of;
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+ use reims_vgpu_graphics::wire::{
+-    RGFX_CONTEXT_OBJ_ID_SHIFT, RGFX_EVT_SHARED_TEXTURE, RGFX_STATUS_INVALID_ARGUMENT,
+-    RGFX_STATUS_NOT_FOUND, RGFX_STATUS_OK, RgfxMsgHeader, RgfxSharedTexture,
+-    RgfxSharedTextureCreate, RgfxSharedTextureImport, RgfxSharedTextureName,
++    RGFX_CONTEXT_OBJ_ID_SHIFT, RGFX_EVT_SHARED_TEXTURE, RGFX_SHARED_TEXTURE_UNREAD,
++    RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_NOT_FOUND, RGFX_STATUS_OK, RgfxMsgHeader,
++    RgfxSharedTexture, RgfxSharedTextureCreate, RgfxSharedTextureImport, RgfxSharedTextureName,
+     RgfxSharedTextureUnname, RgfxTextureDescriptor,
+ };
+ use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
+@@ -47,6 +47,22 @@ fn context_of(obj_id: u64) -> u32 {
+     (obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) as u32
+ }
+ 
++/// Whether the shared texture `id` of shape `d` is a frame's depth that visionOS's compositor
++/// hands to who draws the frame: the two eyes' Depth32Float at the frame's own size, whatever the
++/// panel makes of it. The compositor composites the eyes' colours only and keeps
++/// the depth for a reprojection that is not there, so nobody reads it.
++fn frame_depth(id: u64, d: &RgfxTextureDescriptor) -> bool {
++    d.pixel_format == 252 // Depth32Float
++        && d.texture_type == 3 // 2D array
++        && d.width >= 1024
++        && d.height >= 1024
++        && d.array_length == 2
++        && (d.depth, d.sample_count, d.mipmap_level_count) == (1, 1, 1)
++        && d.usage == 5 // ShaderRead | RenderTarget
++        && d.options & STORAGE_MASK == STORAGE_PRIVATE
++        && reims_vgpu_vulkan::rt_platform::clients::peer_is(context_of(id), "wakeboardd")
++}
++
+ /// One storage shared across processes.
+ struct Share<P: Platform> {
+     /// The texture of the host's own address and index the holders' views lie over.
+@@ -55,6 +71,8 @@ struct Share<P: Platform> {
+     desc: RgfxTextureDescriptor,
+     /// The creator's view, to distinguish a live export from an import or a name alone.
+     creator: u64,
++    /// Whether nobody reads its texels ([`frame_depth`]), which each import's answer says.
++    unread: bool,
+     /// The ids of the views over it.
+     holders: HashSet<u64>,
+     /// Its names, each held until its unname.
+@@ -140,6 +158,7 @@ impl<P: Platform> SharedTextures<P> {
+                 storage,
+                 desc,
+                 creator: obj_id,
++                unread: frame_depth(obj_id, &desc),
+                 holders: HashSet::from([obj_id]),
+                 names: Vec::new(),
+             },
+@@ -158,16 +177,7 @@ impl<P: Platform> SharedTextures<P> {
+     /// Each frame keeps its own name, view, index and lifetime.
+     fn v201_depth(&self, id: u64, d: &RgfxTextureDescriptor) -> Option<P::Texture> {
+         let context = context_of(id);
+-        if d.pixel_format != 252 // Depth32Float
+-            || d.texture_type != 3 // 2D array
+-            || d.width < 1024
+-            || d.height < 1024
+-            || d.array_length != 2
+-            || (d.depth, d.sample_count, d.mipmap_level_count) != (1, 1, 1)
+-            || d.usage != 5 // ShaderRead | RenderTarget
+-            || d.options & STORAGE_MASK != STORAGE_PRIVATE
+-            || !reims_vgpu_vulkan::rt_platform::clients::peer_is(context, "wakeboardd")
+-        {
++        if !frame_depth(id, d) {
+             return None;
+         }
+         self.state
+@@ -206,12 +216,12 @@ impl<P: Platform> SharedTextures<P> {
+         true
+     }
+ 
+-    /// The storage `name` names and its shape, for a view of the caller's; `None` where the name
+-    /// was let go of, or never given.
+-    fn named(&self, name: u64) -> Option<(P::Texture, RgfxTextureDescriptor)> {
++    /// The storage `name` names, its shape and whether nobody reads it ([`frame_depth`]), for a
++    /// view of the caller's; `None` where the name was let go of, or never given.
++    fn named(&self, name: u64) -> Option<(P::Texture, RgfxTextureDescriptor, bool)> {
+         let state = self.state.lock();
+         let share = state.shares.get(state.by_name.get(&name)?)?;
+-        Some((share.storage.clone_ref(), share.desc))
++        Some((share.storage.clone_ref(), share.desc, share.unread))
+     }
+ 
+     /// `obj_id` is a new view over the storage `name` names (`SHARED_TEXTURE_IMPORT`): false where
+@@ -439,7 +449,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         {
+             return Ok(Some(answer(RGFX_STATUS_INVALID_ARGUMENT, none)));
+         }
+-        let Some((storage, desc)) = self.shared.shared_textures.named(m.name) else {
++        let Some((storage, mut desc, unread)) = self.shared.shared_textures.named(m.name) else {
+             return Ok(Some(answer(RGFX_STATUS_NOT_FOUND, none)));
+         };
+         let Some(view) = view_over::<P>(&storage, &desc, m.resource_id)? else {
+@@ -449,6 +459,11 @@ impl<P: Platform> GraphicsDecoder<P> {
+             return Ok(Some(answer(RGFX_STATUS_NOT_FOUND, none)));
+         }
+         self.store(m.obj_id, Entry::of(ObjHandle::Texture(view)));
++        desc.reserved_2c = if unread {
++            RGFX_SHARED_TEXTURE_UNREAD
++        } else {
++            0
++        };
+         Ok(Some(answer(RGFX_STATUS_OK, desc)))
+     }
+ 
+@@ -654,6 +669,70 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_frames_depth_says_that_nobody_reads_it() {
++        use reims_vgpu_vulkan::rt_platform::clients;
++        let p = Arc::new(FakePlatform::new());
++        let device = p.device();
++        let mut dec = GraphicsDecoder::<FakePlatform>::new(
++            Arc::clone(&p),
++            Arc::new(reims_vgpu_graphics::region::Region::new(0x10000).unwrap()),
++        );
++        let (d, sized) = (depth(), |width, height| RgfxTextureDescriptor {
++            width,
++            height,
++            ..depth()
++        });
++        let color = RgfxTextureDescriptor {
++            pixel_format: 81,
++            ..d
++        };
++        for (chunk, who, desc, unread) in [
++            (0, "432 wakeboardd", d, true),
++            (1, "433 wakeboardd", sized(2592, 2208), true),
++            (2, "434 wakeboardd", sized(1376, 1312), true),
++            (3, "435 wakeboardd", sized(512, 512), false),
++            (4, "436 wakeboardd", color, false),
++            (5, "437 backboardd", d, false),
++        ] {
++            let (from, to) = (791 + chunk, 801 + chunk);
++            let index = u64::from(chunk) * 128 + 3;
++            clients::name_context(from, who);
++            dec.hold_resource_ids(from, 2 * chunk);
++            dec.hold_resource_ids(to, 2 * chunk + 1);
++            dec.set_context(Some(from));
++            let made = dec.decode(&device, &create(obj(from.into(), 10), index, desc));
++            assert_eq!(made.unwrap(), Ok(()));
++            let named = dec.name_shared_texture(&name(obj(from.into(), 10), 1));
++            assert_eq!(named.1, RGFX_STATUS_OK);
++            // The one who opens it learns it also once the compositor is gone.
++            dec.set_context(None);
++            dec.drop_context(&device, from);
++            clients::context_closing(from);
++            dec.set_context(Some(to));
++            let answer = dec
++                .import_shared_texture(&import(obj(to.into(), 10), 1, index + 64))
++                .unwrap()
++                .unwrap();
++            let told = RgfxTextureDescriptor {
++                reserved_2c: if unread {
++                    RGFX_SHARED_TEXTURE_UNREAD
++                } else {
++                    0
++                },
++                ..desc
++            };
++            assert_eq!(
++                (answer.status, answer.desc),
++                (RGFX_STATUS_OK, told),
++                "{who}"
++            );
++            dec.unname_shared_texture(&unname(1));
++            dec.set_context(None);
++            dec.drop_context(&device, to);
++        }
++    }
++
+     #[test]
+     fn on_vulkan_v201_depth_keeps_six_independent_names_and_views() {
+         use crate::platform::ApiPlatform as _;
+@@ -711,7 +790,9 @@ mod tests {
+                 .import_shared_texture(&import(id, n + 1, n + 65))
+                 .unwrap()
+                 .unwrap();
+-            assert_eq!((answer.status, answer.desc), (RGFX_STATUS_OK, depth()));
++            let mut desc = depth();
++            desc.reserved_2c = RGFX_SHARED_TEXTURE_UNREAD;
++            assert_eq!((answer.status, answer.desc), (RGFX_STATUS_OK, desc));
+             dec.unname_shared_texture(&unname(n + 1));
+         }
+         assert_eq!(keys(&dec, 782), held);
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index a804fd776ab271dbdd324b030259bde407feba16..6a02ec857d5594865ec6fc1d0b501fd6370d0be2 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -323,6 +323,8 @@ __attribute__((always_inline)) inline uint64_t rgfxNote(RgfxEncoder *enc, __unsa
+ 			rgfxNoteShadowAs(enc, obj, how);
+ 		if (surface)
+ 			rgfxIOSurfaceNoteUse(enc, obj);
++		if (how != kRgfxWrites)
++			RgfxReadsUnread(r, how == kRgfxBinds ? "a shader" : "a blit");
+ 	}
+ 	id = r->_objId;
+ 	if (enc != nullptr) {
+@@ -332,8 +334,9 @@ __attribute__((always_inline)) inline uint64_t rgfxNote(RgfxEncoder *enc, __unsa
+ 			enc->keep((__bridge const void *)obj, true);
+ 		}
+ 		// With no copy of app memory alive, this one has none, and never will: a resource's
+-		// copy is made with it.
+-		if (!surface && !shadows)
++		// copy is made with it. One nobody is known to read is noted at each naming, as a read
++		// may follow a write.
++		if (!surface && !shadows && !r->_rgfxUnread)
+ 			enc->namedNote((__bridge const void *)obj, id);
+ 	}
+ 	return id;
+@@ -490,6 +493,9 @@ void noteRenderPassWrites(RgfxEncoder *enc, MTLRenderPassDescriptor *d)
+ 		note(d.colorAttachments[i].resolveTexture);
+ 	}
+ 	note(d.depthAttachment.texture);
++	if (d.depthAttachment.loadAction == MTLLoadActionLoad &&
++	    RgfxIsResource(d.depthAttachment.texture))
++		RgfxReadsUnread((RgfxResource *)d.depthAttachment.texture, "a pass's load");
+ 	note(d.depthAttachment.resolveTexture);
+ 	note(d.stencilAttachment.texture);
+ 	note(d.stencilAttachment.resolveTexture);
+diff --git a/guest/bundle/src/RgfxResource.h b/guest/bundle/src/RgfxResource.h
+index 8c6599c65143f862c2c19823443c7ebee865a229..4cd3ba1cd8d0e61a31541ea182da23cd86b4eadd 100644
+--- a/guest/bundle/src/RgfxResource.h
++++ b/guest/bundle/src/RgfxResource.h
+@@ -70,6 +70,10 @@ NS_ASSUME_NONNULL_BEGIN
+ 	// and for a texture or view over one whose note is yet to go, cleared once the buffer's note
+ 	// is posted, and never set again. Read and written by atomic builtins.
+ 	uint8_t _rgfxEscape;
++	// Whether the object is a texture opened from another process's handle that the host says
++	// nobody reads (RGFX_SHARED_TEXTURE_UNREAD), or a view of one: what only writes it may be left
++	// out until this process reads one (RgfxTexelsUnread, RgfxReadsUnread). Set as it is made.
++	BOOL _rgfxUnread;
+ 	// The command buffers in flight that name the object's memory: submitted and not yet
+ 	// complete (RgfxInFlightBegin, RgfxInFlightEnd), counted where `_rgfxInFlightAt` points: at
+ 	// `_rgfxInFlight`, or at the count of the object whose memory it lies over (a view's texture,
+@@ -220,6 +224,26 @@ inline void RgfxEscapes(__unsafe_unretained RgfxResource *_Nonnull r, uint32_t k
+ 		[r rgfxNoteEscape:kind];
+ }
+ 
++/// Whether this process has read a texture that the host said nobody reads. From then on every
++/// such texture is written like any other.
++extern std::atomic<bool> gRgfxUnreadRead;
++
++/// Notes, and logs, that `r`, a texture nobody was known to read, is read after all, by `how`.
++void rgfxNoteUnreadRead(__unsafe_unretained RgfxResource *r, const char *how);
++
++/// Whether nobody reads the texels of `r`, so that what only writes them may be left out.
++inline bool RgfxTexelsUnread(__unsafe_unretained RgfxResource *r)
++{
++	return r->_rgfxUnread && !gRgfxUnreadRead.load(std::memory_order_relaxed);
++}
++
++/// A read of `r`'s texels, or an act by which a shader may come to read them.
++inline void RgfxReadsUnread(__unsafe_unretained RgfxResource *r, const char *how)
++{
++	if (__builtin_expect(r->_rgfxUnread, 0))
++		rgfxNoteUnreadRead(r, how);
++}
++
+ /// Whether `a`'s memory meets `b`'s: both lie in one heap over byte ranges that meet.
+ BOOL RgfxResourcesAlias(RgfxResource *a, id _Nullable b);
+ 
+diff --git a/guest/bundle/src/RgfxResource.mm b/guest/bundle/src/RgfxResource.mm
+index 9b7cc2d2e99efcb96e3d0672f24cc165f401582a..b20b075fce3b919661a8ec3f22a46b8b1c64e2a2 100644
+--- a/guest/bundle/src/RgfxResource.mm
++++ b/guest/bundle/src/RgfxResource.mm
+@@ -73,6 +73,16 @@ void reportWaits(uint64_t now)
+ }
+ } // namespace
+ 
++std::atomic<bool> gRgfxUnreadRead{false};
++
++void rgfxNoteUnreadRead(__unsafe_unretained RgfxResource *r, const char *how)
++{
++	if (!gRgfxUnreadRead.exchange(true, std::memory_order_relaxed))
++		rgfxLogLine(@"RGFX: a shared texture nobody was known to read (%@, object 0x%llx) is read "
++		            @"by %s: such textures are written from here on",
++		            r.label ?: @"no label", (unsigned long long)r->_objId, how);
++}
++
+ void RgfxInFlightEnd(__unsafe_unretained RgfxResource *r)
+ {
+ 	if (__atomic_sub_fetch(r->_rgfxInFlightAt, 1u, __ATOMIC_SEQ_CST) == 0 &&
+diff --git a/guest/bundle/src/RgfxSeparateDepthStencil.mm b/guest/bundle/src/RgfxSeparateDepthStencil.mm
+index 43c0c4de9e12fd603f362a520b0be2f9b553c4a0..5c8a3216403decfa9a9ebf6dcba68d73440f9723 100644
+--- a/guest/bundle/src/RgfxSeparateDepthStencil.mm
++++ b/guest/bundle/src/RgfxSeparateDepthStencil.mm
+@@ -89,7 +89,9 @@ void rgfxUnifyDepthStencilFormats(MTLPixelFormat depth, MTLPixelFormat stencil,
+ /// The single-sample Depth32Float_Stencil8 texture the pass itself resolves its depth into; nil
+ /// where the depth is resolved after the pass, from `combined`.
+ @property(nonatomic, strong, nullable) id<MTLTexture> resolved;
+-/// The stencil's store action in a pass with `resolved`.
++/// Whether nobody reads the texture the pass resolves its depth into, so that nothing is resolved.
++@property(nonatomic, assign) BOOL depthUnread;
++/// The stencil's store action in a pass with `resolved` or `depthUnread`.
+ @property(nonatomic, assign) MTLStoreAction droppedStencilStore;
+ @property(nonatomic, assign) NSUInteger width;
+ @property(nonatomic, assign) NSUInteger height;
+@@ -149,6 +151,7 @@ NSMutableArray<id<MTLTexture>> *gFreeTextures = nil;
+ NSMutableArray<id<MTLBuffer>> *gFreeBuffers = nil;
+ std::atomic<bool> gLoggedOnce{false};
+ std::atomic<bool> gLoggedSample0{false};
++std::atomic<bool> gLoggedUnread{false};
+ 
+ bool matchesCombinedShape(id<MTLTexture> t, id<MTLDevice> device, MTLTextureType type,
+                           NSUInteger width, NSUInteger height, NSUInteger samples,
+@@ -994,12 +997,16 @@ MTLRenderPassDescriptor *rgfxSeparateDepthStencilPrepare(
+ 	                    dep.resolveDepthPlane == 0 &&
+ 	                    dep.resolveLevel < resolveTex.mipmapLevelCount &&
+ 	                    dep.resolveSlice + layers <= sliceCountOf(resolveTex);
++	// Where nobody reads the texture the depth goes to (another process's, by the host's word:
++	// RGFX_SHARED_TEXTURE_UNREAD), it is not resolved at all: neither the resolves nor the copy
++	// out of them is worked out, and the depth stays in the pass.
++	const bool unread = inPass && RgfxTexelsUnread((RgfxResource *)resolveTex);
+ 	// A Load copies the client's texels in before the pass, which a Memoryless texture cannot hold.
+ 	const bool memoryless = inPass && dep.loadAction != MTLLoadActionLoad &&
+ 	                        st.loadAction != MTLLoadActionLoad &&
+ 	                        [buffer.device supportsFamily:MTLGPUFamilyApple1];
+ 	id<MTLTexture> resolved = nil;
+-	if (inPass) {
++	if (inPass && !unread) {
+ 		resolved = acquireCombinedTexture(buffer, width, height, 1, layers, MTLStorageModePrivate);
+ 		if (resolved == nil) {
+ 			rgfxLogLine(@"RGFX: could not allocate the resolved Depth32Float_Stencil8 texture "
+@@ -1025,8 +1032,11 @@ MTLRenderPassDescriptor *rgfxSeparateDepthStencilPrepare(
+ 		            (unsigned long)width, (unsigned long)height, (unsigned long)samples,
+ 		            (unsigned long)dep.storeAction, (unsigned long)st.storeAction,
+ 		            inPass ? @"in the pass" : @"after the pass or not at all");
++	if (unread && !gLoggedUnread.exchange(true, std::memory_order_release))
++		rgfxLogLine(@"RGFX: a depth nobody reads is not resolved (%lux%lu, %lu layers)",
++		            (unsigned long)width, (unsigned long)height, (unsigned long)layers);
+ 
+-	if (inPass && !depthAlone &&
++	if (inPass && !unread && !depthAlone &&
+ 	    dep.depthResolveFilter != MTLMultisampleDepthResolveFilterSample0 &&
+ 	    !gLoggedSample0.exchange(true, std::memory_order_release))
+ 		rgfxLogLine(@"RGFX: a depth resolve by %@ takes sample 0: the host resolves a depth only with "
+@@ -1068,7 +1078,8 @@ MTLRenderPassDescriptor *rgfxSeparateDepthStencilPrepare(
+ 	record.depthTexture = depTex;
+ 	record.depthLevel = dep.level;
+ 	record.depthSlice = dep.slice;
+-	record.depthResolveTexture = dep.resolveTexture;
++	record.depthResolveTexture = unread ? nil : dep.resolveTexture;
++	record.depthUnread = unread;
+ 	record.depthResolveLevel = dep.resolveLevel;
+ 	record.depthResolveSlice = dep.resolveSlice;
+ 	record.depthResolveFilter = dep.depthResolveFilter;
+@@ -1092,8 +1103,9 @@ MTLRenderPassDescriptor *rgfxSeparateDepthStencilPrepare(
+ 	draw.depthAttachment.resolveLevel = 0;
+ 	draw.depthAttachment.resolveSlice = 0;
+ 	draw.depthAttachment.resolveDepthPlane = 0;
+-	draw.depthAttachment.storeAction =
+-	    inPass ? MTLStoreActionMultisampleResolve : combinedStoreFor(dep.storeAction);
++	draw.depthAttachment.storeAction = unread   ? MTLStoreActionDontCare
++	                                   : inPass ? MTLStoreActionMultisampleResolve
++	                                            : combinedStoreFor(dep.storeAction);
+ 
+ 	draw.stencilAttachment.texture = combined;
+ 	draw.stencilAttachment.level = 0;
+@@ -1104,7 +1116,7 @@ MTLRenderPassDescriptor *rgfxSeparateDepthStencilPrepare(
+ 	draw.stencilAttachment.resolveSlice = 0;
+ 	draw.stencilAttachment.resolveDepthPlane = 0;
+ 	draw.stencilAttachment.storeAction = combinedStoreFor(st.storeAction);
+-	if (inPass && !depthAlone) {
++	if (inPass && !unread && !depthAlone) {
+ 		draw.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
+ 		draw.stencilAttachment.resolveTexture = resolved;
+ 		draw.stencilAttachment.stencilResolveFilter = MTLMultisampleStencilResolveFilterSample0;
+@@ -1126,9 +1138,9 @@ static void noteLateStore(MTLStoreAction held, MTLStoreAction asked, const char
+ MTLStoreAction rgfxSeparateDepthStencilSetDepthStore(RgfxSeparateDepthStencil *stores,
+                                                      MTLStoreAction action)
+ {
+-	if (stores.resolved != nil) {
++	if (stores.resolved != nil || stores.depthUnread) {
+ 		noteLateStore(stores.depthStoreAction, action, "depth");
+-		return MTLStoreActionMultisampleResolve;
++		return stores.depthUnread ? MTLStoreActionDontCare : MTLStoreActionMultisampleResolve;
+ 	}
+ 	if (stores != nil)
+ 		stores.depthStoreAction = action;
+@@ -1138,7 +1150,7 @@ MTLStoreAction rgfxSeparateDepthStencilSetDepthStore(RgfxSeparateDepthStencil *s
+ MTLStoreAction rgfxSeparateDepthStencilSetStencilStore(RgfxSeparateDepthStencil *stores,
+                                                        MTLStoreAction action)
+ {
+-	if (stores.resolved != nil) {
++	if (stores.resolved != nil || stores.depthUnread) {
+ 		noteLateStore(stores.stencilStoreAction, action, "stencil");
+ 		return stores.droppedStencilStore;
+ 	}
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index e1fdf5dda72c5ce8ee1d44be52fc282833bf6365..30e6b48f2fac8eacfb55a38c189324b8161752fd 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -1959,6 +1959,8 @@ bool rgfxPromoteMsaaDepthStencilRead(MTLTextureDescriptor *descriptor,
+ 		serializer->refused(created); // nothing was made: the resource id goes back
+ 		return nil;
+ 	}
++	const BOOL unread = (desc.reserved_2c & RGFX_SHARED_TEXTURE_UNREAD) != 0;
++	desc.reserved_2c = 0; // the answer's alone, not the shape's
+ 	RgfxTexture *t = [[RgfxTexture alloc] initWithObjId:created.obj_id
+ 	                                        gpuAddress:0
+ 	                                        resourceId:created.resource_id
+@@ -1970,6 +1972,7 @@ bool rgfxPromoteMsaaDepthStencilRead(MTLTextureDescriptor *descriptor,
+ 		CFRetain(token);
+ 		t->_shareToken = token;
+ 		t->_shareNamed = YES;
++		t->_rgfxUnread = unread;
+ 		t.label = handle.label;
+ 	}
+ 	return t;
+@@ -2162,6 +2165,7 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+ - (MTLResourceID)gpuResourceID
+ {
+ 	RgfxEscapes(self, RGFX_BUFFER_ESCAPED_RESOURCE_ID);
++	RgfxReadsUnread(self, "its resource id");
+ 	MTLResourceID rid;
+ 	rid._impl = _resourceId;
+ 	// metal2vulkan's RESOURCE-ID.md: an argument buffer needs the format
+@@ -2378,6 +2382,7 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+ 		view->_rgfxInFlightAt = _rgfxInFlightAt;
+ 		// A view of a texture over a buffer owes the buffer's escape note while it does.
+ 		view->_rgfxEscape = __atomic_load_n(&_rgfxEscape, __ATOMIC_RELAXED);
++		view->_rgfxUnread = _rgfxUnread;
+ 		// A view of a texture over an IOSurface writes and reads the surface's texels.
+ 		view->_rgfxSurfaceRoot = _rgfxSurfaceRoot;
+ 		view->_parentLevel = static_cast<NSUInteger>(base);
+diff --git a/guest/bundle/tests/protocol_tests.mm b/guest/bundle/tests/protocol_tests.mm
+index 3b2322d46b9e89b6d0c9c59af234c5941a975e9f..f8083b23a5d1aea8ab546ac5b5ad0f137c1e62b7 100644
+--- a/guest/bundle/tests/protocol_tests.mm
++++ b/guest/bundle/tests/protocol_tests.mm
+@@ -63,6 +63,7 @@
+ #include "../../kext/src/RgfxSharedTextureNames.hpp" // rgfxShtexKextWord
+ 
+ void rgfxProtocolTests(const char *self);
++void rgfxSharedTextureTests();
+ int rgfxProtocolFairShareCase(const char *name);
+ void drainRing(TestRing &ring); // shell_tests.mm
+ 
+@@ -3295,6 +3296,27 @@ void test_shared_textures()
+ 	CHECK(o.isShareable == YES && [o.label isEqualToString:@"shtex-label"]);
+ 	MTLSharedTextureHandle *oh = [o newSharedTextureHandle];
+ 	CHECK(oh != nil && [oh ioSurface] == token && kext.exports == 1);
++
++	// One the host says nobody reads: the word is the answer's, not the shape's, holds for its
++	// views, and goes for the whole process at the first read.
++	CHECK(!RgfxTexelsUnread(t) && !RgfxTexelsUnread(o));
++	kext.importDesc.reserved_2c = RGFX_SHARED_TEXTURE_UNREAD;
++	RgfxTexture *u1 = [RgfxTexture textureFromSharedHandle:h1
++	                                                device:metal
++	                                            serializer:&ser
++	                                                 share:&link];
++	RgfxTexture *u2 = [RgfxTexture textureFromSharedHandle:h1
++	                                                device:metal
++	                                            serializer:&ser
++	                                                 share:&link];
++	kext.importDesc = create.desc;
++	kext.imports = 1;
++	CHECK(RgfxTexelsUnread(u1) && RgfxTexelsUnread(u2));
++	RgfxTexture *uv = (RgfxTexture *)[u1 newTextureViewWithPixelFormat:u1.pixelFormat];
++	CHECK(uv != nil && RgfxTexelsUnread(uv) && RgfxTexelsUnread(u1));
++	(void)uv.gpuResourceID;
++	CHECK(!RgfxTexelsUnread(uv) && !RgfxTexelsUnread(u1) && !RgfxTexelsUnread(u2));
++	gRgfxUnreadRead = false;
+ 	CHECK(!sharedTextureMessageOn(control)); // the kext posts the name and the import
+ 
+ 	// The kext opens nothing: nil, and the resource id goes back.
+@@ -4686,6 +4708,8 @@ void test_a_release_waits_for_the_buffers_committed_before_it()
+ 
+ } // namespace
+ 
++void rgfxSharedTextureTests() { test_shared_textures(); }
++
+ void rgfxProtocolTests(const char *self)
+ {
+ 	test_inline_bytes();
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 9d6c132543db85f782deeb5e75d30a258e1cc3f4..6bf4657d95985de25afbbdb6e5e07f0ea58a8856 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -26744,6 +26744,7 @@ void test_reply_reader_close()
+ }
+ 
+ void rgfxProtocolTests(const char *self);
++void rgfxSharedTextureTests();
+ int rgfxProtocolFairShareCase(const char *name);
+ void rgfxArchiveTests();
+ void rgfxResourceTests();
+@@ -27221,7 +27222,8 @@ void test_separate_depth_stencil_transfers()
+ // stores the multisampled texture and resolves from it after the pass.
+ void test_separate_depth_resolved_in_the_pass()
+ {
+-	enum class How { InPass, After };
++	// Not: into another process's texture that nobody reads.
++	enum class How { InPass, After, Not };
+ 	struct Case {
+ 		bool alone;
+ 		MTLMultisampleDepthResolveFilter filter;
+@@ -27251,7 +27253,13 @@ void test_separate_depth_resolved_in_the_pass()
+ 	     How::After},
+ 	    {true, kSample0, kClear, MTLStoreActionUnknown, kDrop, 1, false, How::After},
+ 	    {true, kSample0, kClear, kResolve, MTLStoreActionStore, 1, false, How::After},
++	    {false, kMin, kClear, kResolve, kDrop, 2, false, How::Not},
++	    {true, kSample0, kClear, kResolve, kDrop, 2, true, How::Not},
++	    {false, kSample0, MTLLoadActionLoad, kResolve, kDrop, 1, false, How::Not},
++	    // Read once in the process: resolved from then on (the case's own check).
++	    {false, kMin, kClear, kResolve, kDrop, 2, false, How::InPass},
+ 	};
++	const Case &readOnce = cases[std::size(cases) - 1];
+ 	for (const Case &c : cases) {
+ 		Fixture fx(0x40000);
+ 		TestRing &submit = *new TestRing(0x40000);
+@@ -27289,6 +27297,12 @@ void test_separate_depth_resolved_in_the_pass()
+ 		RgfxTexture *stencil = texture(MTLPixelFormatStencil8, 4);
+ 		RgfxTexture *into = texture(MTLPixelFormatDepth32Float, 1);
+ 		CHECK(depth != nil && stencil != nil && into != nil);
++		into->_rgfxUnread = c.how == How::Not || &c == &readOnce;
++		if (&c == &readOnce) {
++			CHECK(RgfxTexelsUnread(into));
++			(void)into.gpuResourceID;
++			CHECK(!RgfxTexelsUnread(into));
++		}
+ 		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+ 		if (c.layers > 1)
+ 			rp.renderTargetArrayLength = c.layers;
+@@ -27339,7 +27353,7 @@ void test_separate_depth_resolved_in_the_pass()
+ 				continue;
+ 			CHECK(made.desc.width == 40 && made.desc.height == 24 &&
+ 			      made.desc.array_length == c.layers);
+-			const bool memoryless = c.how == How::InPass && c.depthLoad != MTLLoadActionLoad;
++			const bool memoryless = c.how != How::After && c.depthLoad != MTLLoadActionLoad;
+ 			if (made.desc.sample_count == 4) {
+ 				CHECK(multisampled == 0);
+ 				multisampled = made.obj_id;
+@@ -27379,7 +27393,10 @@ void test_separate_depth_resolved_in_the_pass()
+ 				}
+ 				passes++;
+ 				CHECK(p.depth.texture_obj_id == multisampled);
+-				if (c.how == How::After) {
++				if (c.how == How::Not)
++					CHECK(p.depth.store_action == MTLStoreActionDontCare &&
++					      p.stencil.store_action == MTLStoreActionDontCare);
++				if (c.how != How::InPass) {
+ 					CHECK(p.depth.resolve_texture_obj_id == RGFX_OBJ_NONE &&
+ 					      p.stencil.resolve_texture_obj_id == RGFX_OBJ_NONE);
+ 					continue;
+@@ -27400,8 +27417,9 @@ void test_separate_depth_resolved_in_the_pass()
+ 				copies++;
+ 			}
+ 		}
+-		CHECK(passes == 1 && copies == c.layers);
++		CHECK(passes == 1 && copies == (c.how == How::Not ? 0 : c.layers));
+ 	}
++	gRgfxUnreadRead = false;
+ }
+ 
+ // Required scratch work fails encoder creation, rather than submitting the original separate
+@@ -27652,6 +27670,15 @@ int main(int argc, char **argv)
+ 		return rgfxQueueTimings(argc >= 3 ? std::atoi(argv[2]) : 2000);
+ 	@autoreleasepool {
+ 		test_buffer_routing();
++		// The separate depth and the textures of other processes alone.
++		if (argc == 2 && std::strcmp(argv[1], "--separate-depth") == 0) {
++			test_separate_depth_stencil_transfers();
++			test_separate_depth_resolved_in_the_pass();
++			test_separate_depth_stencil_failures();
++			rgfxSharedTextureTests();
++			std::printf("separate depth: OK (%d checks)\n", g_checks.load());
++			return 0;
++		}
+ 		test_private_buffer_has_no_contents();
+ 		test_device_buffers_answer_as_metal();
+ 		test_upload_chunks_of_the_pool_alone();

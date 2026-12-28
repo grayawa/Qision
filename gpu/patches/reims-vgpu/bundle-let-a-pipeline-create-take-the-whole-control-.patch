@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:27:06 +0800
+Subject: [PATCH] bundle: let a pipeline create take the whole control ring
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxComputePipelineState.mm |  2 +-
+ guest/bundle/src/RgfxMetalDevice.mm          |  4 +++
+ guest/bundle/src/RgfxMetalError.h            |  8 ++++++
+ guest/bundle/src/RgfxRenderPipelineState.mm  |  4 +--
+ guest/bundle/src/RgfxRingWriter.cpp          | 23 ++++++++++++-----
+ guest/bundle/src/RgfxRingWriter.hpp          | 15 +++++++++++
+ guest/bundle/src/RgfxSerializer.cpp          |  9 ++++---
+ guest/bundle/src/RgfxSerializer.hpp          |  2 ++
+ guest/bundle/tests/serializer_tests.cpp      | 27 ++++++++++++++++++++
+ 9 files changed, 81 insertions(+), 13 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxComputePipelineState.mm b/guest/bundle/src/RgfxComputePipelineState.mm
+index ef12f7179791f61a3416c4e809c6250d338bea09..ad707e50317bdf67103aedd93ec737f7d38e6475 100644
+--- a/guest/bundle/src/RgfxComputePipelineState.mm
++++ b/guest/bundle/src/RgfxComputePipelineState.mm
+@@ -625,7 +625,7 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
+ 	if (!created.posted) {
+ 		if (error)
+ 			*error = RgfxMakeError(RgfxMetalErrorRingFull,
+-			                       @"compute pipeline: create did not fit the ring");
++			                       RgfxCreateNotPosted(@"compute", created.size));
+ 		return nil;
+ 	}
+ 	if (error)
+diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+index 3bdd4e948d8af5262e134b62de67fa3cb2f4f7f3..baaa108e94cda96c9612d6ee0d520179eb94933e 100644
+--- a/guest/bundle/src/RgfxMetalDevice.mm
++++ b/guest/bundle/src/RgfxMetalDevice.mm
+@@ -64,6 +64,9 @@ namespace {
+ // The largest object-lifecycle message the kext takes (ReimsGraphics::kLifecycleMessageMax):
+ // half the control ring.
+ constexpr uint32_t kLifecycleMessageMax = RGFX_CONTROL_RING_DATA_SIZE / 2;
++// The largest pipeline create: the whole ring, where whoever posts it takes that. The kext takes
++// half: it refuses a larger one, whose pipeline then fails as one too large for the ring does.
++constexpr uint32_t kPipelineMessageMax = RGFX_CONTROL_RING_DATA_SIZE;
+ 
+ // What the lifecycle's forward reaches: the user client, and the reader its replies go to. A
+ // pipeline create posted without waiting (rgfxKextSubmitDeferred) has its answer kept by the
+@@ -1425,6 +1428,7 @@ RGFX_LOG_UNRECOGNIZED
+ 	_replyReader = new RgfxReplyReader();
+ 	_link.reader = _replyReader;
+ 	_controlRing = std::make_unique<RgfxRingWriter>(&rgfxKextSubmit, &_link, kLifecycleMessageMax);
++	_controlRing->setPipelineSize(kPipelineMessageMax);
+ 	// The process's destroys, and its creates and writes no one waits for that name no block, go
+ 	// together, where the kext takes them in one call (RgfxRingWriter::postLater).
+ 	if ((_caps.kextFeatures() & kRgfxKextFeatureSubmitBatch) != 0) {
+diff --git a/guest/bundle/src/RgfxMetalError.h b/guest/bundle/src/RgfxMetalError.h
+index 325025979a209f78d9c833642dbdd266f3bfb8fb..48044c465cbb80dc35108129d5027e3ea080d4b2 100644
+--- a/guest/bundle/src/RgfxMetalError.h
++++ b/guest/bundle/src/RgfxMetalError.h
+@@ -46,6 +46,14 @@ static inline NSError *RgfxMakeError(RgfxMetalErrorCode code, NSString *message)
+ 	                       userInfo:@{NSLocalizedDescriptionKey : message}];
+ }
+ 
++/// The words of a `kind` pipeline whose create of `bytes` was not posted: it is larger than the
++/// control ring takes, or whoever posts it refused it.
++static inline NSString *RgfxCreateNotPosted(NSString *kind, uint64_t bytes)
++{
++	return [NSString stringWithFormat:@"%@ pipeline: create of %llu bytes did not fit the ring", kind,
++	                                  static_cast<unsigned long long>(bytes)];
++}
++
+ /// Ends the process as Metal does at a failed assertion of its validation, at a call every Mac
+ /// ends the process at (docs/graphics-kext/dgpu-oracle.md, class 3): Metal's words, `message`
+ /// from `function`, on stderr as Metal writes them, then SIGABRT. So the guest dies at the call
+diff --git a/guest/bundle/src/RgfxRenderPipelineState.mm b/guest/bundle/src/RgfxRenderPipelineState.mm
+index 645d793488c896eb9aa207f35bd1b85ad7a21bfb..5fc8a97e3cb492b62d6c7cdffd0272b78a730cfc 100644
+--- a/guest/bundle/src/RgfxRenderPipelineState.mm
++++ b/guest/bundle/src/RgfxRenderPipelineState.mm
+@@ -479,7 +479,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ 	if (!created.posted) {
+ 		if (error)
+ 			*error = RgfxMakeError(RgfxMetalErrorRingFull,
+-			                       @"render pipeline: create did not fit the ring");
++			                       RgfxCreateNotPosted(@"render", created.size));
+ 		return nil;
+ 	}
+ 	if (error)
+@@ -675,7 +675,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ 	if (!created.posted) {
+ 		if (error)
+ 			*error = RgfxMakeError(RgfxMetalErrorRingFull,
+-			                       @"render pipeline: create did not fit the ring");
++			                       RgfxCreateNotPosted(@"render", created.size));
+ 		return nil;
+ 	}
+ 	if (error)
+diff --git a/guest/bundle/src/RgfxRingWriter.cpp b/guest/bundle/src/RgfxRingWriter.cpp
+index d9e0222c038f3483041850703939d8b82fbd8038..98df2d0cbecfe7b498b95039cbc754552f5a5ca9 100644
+--- a/guest/bundle/src/RgfxRingWriter.cpp
++++ b/guest/bundle/src/RgfxRingWriter.cpp
+@@ -207,7 +207,7 @@ RgfxRingLaterArms::~RgfxRingLaterArms()
+ RgfxRingWriter::RgfxRingWriter(volatile uint8_t *ring_base, uint32_t data_size, uint32_t ring_id,
+                                RgfxDoorbell doorbell, void *doorbell_context)
+     : m_header(ring_base), m_data(ring_base + RGFX_RING_HEADER_SIZE), m_dataSize(data_size),
+-      m_mask(data_size - 1), m_ringId(ring_id), m_doorbell(doorbell),
++      m_pipelineSize(data_size), m_mask(data_size - 1), m_ringId(ring_id), m_doorbell(doorbell),
+       m_doorbellContext(doorbell_context), m_forward(nullptr), m_forwardContext(nullptr),
+       m_produced(0), m_nextSeqno(1)
+ {
+@@ -218,8 +218,8 @@ RgfxRingWriter::RgfxRingWriter(volatile uint8_t *ring_base, uint32_t data_size,
+ }
+ 
+ RgfxRingWriter::RgfxRingWriter(RgfxForward forward, void *forward_context, uint32_t max_size)
+-    : m_header(nullptr), m_data(nullptr), m_dataSize(max_size), m_mask(0), m_ringId(0),
+-      m_doorbell(nullptr), m_doorbellContext(nullptr), m_forward(forward),
++    : m_header(nullptr), m_data(nullptr), m_dataSize(max_size), m_pipelineSize(max_size),
++      m_mask(0), m_ringId(0), m_doorbell(nullptr), m_doorbellContext(nullptr), m_forward(forward),
+       m_forwardContext(forward_context), m_produced(0), m_nextSeqno(1)
+ {
+ }
+@@ -371,12 +371,21 @@ bool RgfxRingWriter::forwardPost(RgfxForward forward, uint32_t type, const void
+ 	return true;
+ }
+ 
++bool RgfxRingWriter::takes(uint32_t type, uint32_t size) const
++{
++	const bool pipeline = type == RGFX_CMD_RENDER_PIPELINE_CREATE ||
++	                      type == RGFX_CMD_MESH_RENDER_PIPELINE_CREATE ||
++	                      type == RGFX_CMD_COMPUTE_PIPELINE_CREATE;
++	return size >= kHeaderBytes && size % kMsgAlign == 0 &&
++	       size <= (pipeline ? m_pipelineSize : m_dataSize);
++}
++
+ bool RgfxRingWriter::tryPostAnswered(uint32_t type, const void *message, uint32_t size,
+                                      uint64_t *out_seqno, uint32_t *out_status)
+ {
+ 	if (!answers())
+ 		return tryPost(type, message, size, out_seqno, out_status);
+-	if (size < kHeaderBytes || size % kMsgAlign != 0 || size > m_dataSize)
++	if (!takes(type, size))
+ 		return false;
+ 	if (out_status)
+ 		*out_status = kRgfxNoAnswer;
+@@ -389,7 +398,7 @@ bool RgfxRingWriter::tryPostKnown(uint32_t type, const void *message, uint32_t s
+ 	*out_deferred = false;
+ 	if (!defers())
+ 		return tryPost(type, message, size, out_seqno);
+-	if (size < kHeaderBytes || size % kMsgAlign != 0 || size > m_dataSize)
++	if (!takes(type, size))
+ 		return false;
+ 	// What postLater() holds goes first.
+ 	if (!flushLater())
+@@ -414,7 +423,7 @@ bool RgfxRingWriter::tryPostShared(uint32_t type, const void *message, uint32_t
+ 	*out_deferred = false;
+ 	if (!shares())
+ 		return tryPost(type, message, size, out_seqno);
+-	if (size < kHeaderBytes || size % kMsgAlign != 0 || size > m_dataSize)
++	if (!takes(type, size))
+ 		return false;
+ 	if (!flushLater())
+ 		return false;
+@@ -524,7 +533,7 @@ bool RgfxRingWriter::tryPost(uint32_t type, const void *message, uint32_t size,
+                              const std::function<void(uint64_t)> &beforePublish, bool answered,
+                              uint32_t stampAt, RgfxPublishVia *via)
+ {
+-	if (size < kHeaderBytes || size % kMsgAlign != 0 || size > m_dataSize)
++	if (!takes(type, size))
+ 		return false;
+ 	if (out_status)
+ 		*out_status = kRgfxNoAnswer;
+diff --git a/guest/bundle/src/RgfxRingWriter.hpp b/guest/bundle/src/RgfxRingWriter.hpp
+index 7dafad680ede4a7a2f703f50508b0f2615e5f2df..dbb0fc116a29ae0a17e745a797de8f9f07b40f03 100644
+--- a/guest/bundle/src/RgfxRingWriter.hpp
++++ b/guest/bundle/src/RgfxRingWriter.hpp
+@@ -332,6 +332,17 @@ public:
+ 	/// The byte ring's size.
+ 	uint32_t dataSize() const { return m_dataSize; }
+ 
++	/// A forwarding writer's largest pipeline create, where whoever posts it takes a larger one
++	/// than its other messages: a create carries the function constants of its functions and of
++	/// every function they link, which no other message can. Set once, before the first post.
++	void setPipelineSize(uint32_t max_size)
++	{
++		if (m_forward != nullptr && max_size > m_dataSize)
++			m_pipelineSize = max_size;
++	}
++	/// The largest pipeline create the writer takes: dataSize(), or setPipelineSize's.
++	uint32_t pipelineSize() const { return m_pipelineSize; }
++
+ 	/// The ring's room events, which the queue's reader hands over and stops at the device's
+ 	/// stop: set once, before the first post. `records` where the device's word holds
+ 	/// RGFX_FEATURE_SUBMIT_ROOM, so the host posts its room records there; without them a post
+@@ -356,6 +367,7 @@ private:
+ 	volatile uint8_t *m_header;
+ 	volatile uint8_t *m_data;
+ 	uint32_t m_dataSize;
++	uint32_t m_pipelineSize; // pipelineSize()'s
+ 	uint32_t m_mask;
+ 	uint32_t m_ringId;
+ 	RgfxDoorbell m_doorbell;
+@@ -369,6 +381,9 @@ private:
+ 	RgfxAwaitAnswer m_await = nullptr;
+ 	void *m_deferredContext = nullptr;
+ 
++	// Whether a message of `type` may be `size` bytes long.
++	bool takes(uint32_t type, uint32_t size) const;
++
+ 	// A forwarding writer's post through `forward` (tryPost's, tryPostAnswered's): what
+ 	// postLater() holds first, then the message, stamped.
+ 	bool forwardPost(RgfxForward forward, uint32_t type, const void *message, uint32_t size,
+diff --git a/guest/bundle/src/RgfxSerializer.cpp b/guest/bundle/src/RgfxSerializer.cpp
+index df7c5d560b7f781b89355dedf08ff818449a8c93..7903daffda4567eb67b339478bbeea89900350a5 100644
+--- a/guest/bundle/src/RgfxSerializer.cpp
++++ b/guest/bundle/src/RgfxSerializer.cpp
+@@ -1722,7 +1722,8 @@ RgfxCreated RgfxSerializer::createRenderPipeline(const RgfxRenderPipelineParams
+ 	msg.max_fragment_call_stack_depth = p.max_fragment_call_stack_depth;
+ 
+ 	uint64_t total = roundUp8(head + tail.size());
+-	if (total > m_control.dataSize() || total > UINT32_MAX) {
++	out.size = total;
++	if (total > m_control.pipelineSize()) {
+ 		out.posted = false;
+ 		return out;
+ 	}
+@@ -1809,7 +1810,8 @@ RgfxCreated RgfxSerializer::createMeshRenderPipeline(const RgfxMeshRenderPipelin
+ 	}
+ 
+ 	uint64_t total = roundUp8(head + tail.size());
+-	if (total > m_control.dataSize() || total > UINT32_MAX) {
++	out.size = total;
++	if (total > m_control.pipelineSize()) {
+ 		out.posted = false;
+ 		return out;
+ 	}
+@@ -1881,7 +1883,8 @@ RgfxCreated RgfxSerializer::createComputePipeline(const RgfxComputePipelineParam
+ 	}
+ 
+ 	uint64_t total = roundUp8(head + tail.size());
+-	if (total > m_control.dataSize() || total > UINT32_MAX) {
++	out.size = total;
++	if (total > m_control.pipelineSize()) {
+ 		out.posted = false;
+ 		return out;
+ 	}
+diff --git a/guest/bundle/src/RgfxSerializer.hpp b/guest/bundle/src/RgfxSerializer.hpp
+index 40d5a4acfaad4b75bd60593382e1ae2e9cace225..069235b898ed7f6ccd718ef2b2fab76d3ba7a77e 100644
+--- a/guest/bundle/src/RgfxSerializer.hpp
++++ b/guest/bundle/src/RgfxSerializer.hpp
+@@ -291,6 +291,8 @@ struct RgfxCreated {
+ 	bool sharesAddress = false;
+ 	/// A queue's (createQueue): the RGFX_QUEUE_* flags the kext granted it, 0 for none.
+ 	uint32_t queueFlags = 0;
++	/// A pipeline's: its create's bytes, posted or too large to be.
++	uint64_t size = 0;
+ };
+ 
+ /// A rasterization rate map's descriptor (MTLRasterizationRateMapDescriptor) as RATE_MAP_CREATE
+diff --git a/guest/bundle/tests/serializer_tests.cpp b/guest/bundle/tests/serializer_tests.cpp
+index 4701387d05b7d66f8bab6bd63b7b031836d76691..f9420ff7b38d6a910192ddfa94bc2d26dceed76e 100644
+--- a/guest/bundle/tests/serializer_tests.cpp
++++ b/guest/bundle/tests/serializer_tests.cpp
+@@ -3293,6 +3293,33 @@ void test_forwarded_lifecycle()
+ 	// Too large for the forward: refused before it is handed over.
+ 	std::vector<uint8_t> big(8192, 0);
+ 	CHECK(!writer.tryPost(RGFX_CMD_LIBRARY_CREATE, big.data(), 8192, nullptr));
++	// A pipeline create has a limit of its own where the forward takes more of it: 120 function
++	// constants, 40 bytes each, are over the 4096 every other message keeps to.
++	log.refuse = false;
++	std::vector<RgfxFunctionConstant> values(120);
++	for (uint32_t i = 0; i < values.size(); i++)
++		values[i].index = i;
++	RgfxComputePipelineParams cp = {};
++	cp.function.library = 10;
++	cp.function.entry_point = "main";
++	cp.function.constants = values.data();
++	cp.function.constant_count = 120;
++	RgfxCreated refused = ser.createComputePipeline(cp);
++	CHECK(!refused.posted);
++	CHECK(refused.size > 4096); // what a refusal reports
++	CHECK(log.messages.size() == 1);
++	writer.setPipelineSize(refused.size);
++	CHECK(writer.dataSize() == 4096);
++	RgfxCreated taken = ser.createComputePipeline(cp);
++	CHECK(taken.posted);
++	CHECK(taken.size == refused.size);
++	CHECK(log.messages.size() == 2);
++	CHECK(log.messages.back().size() == taken.size);
++	writer.setPipelineSize(refused.size - 8);
++	CHECK(!ser.createComputePipeline(cp).posted);
++	writer.setPipelineSize(8192);
++	CHECK(!writer.tryPost(RGFX_CMD_LIBRARY_CREATE, big.data(), 8192, nullptr));
++	CHECK(log.messages.size() == 2);
+ 
+ 	RgfxReplyReader reader;
+ 	CHECK(reader.pump() == 0);

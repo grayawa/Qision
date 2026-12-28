@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:52:24 +0800
+Subject: [PATCH] Trace completed GPU intervals and pipeline changes
+
+Accept PISION_GPU_TRACE=1 for short captures of transient faults. Reuse Metal scheduling and GPU times and release the in-flight lock before formatting. Include every encoder and each change of pipeline including tile states.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../src/rt_platform/command.rs                | 19 +++--
+ .../src/rt_platform/fault.rs                  | 77 +++++++++++++++++++
+ .../src/rt_platform/render.rs                 |  2 +-
+ 3 files changed, 89 insertions(+), 9 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index c52823969721b8d948af40f765efeda37bf36ea5..41665d9220d6257c5b006994fdc84578d26a9d59 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -643,11 +643,14 @@ impl Failure {
+ 
+     /// Its first completed handler's part: reads its error, then takes it off its device's
+     /// command buffers not complete ([`DeviceLoss`]), and their list (`super::fault::Flights`).
+-    fn completed(&self, error: Option<rt::CommandBufferError>) {
++    fn completed(&self, error: Option<rt::CommandBufferError>, made: Option<&rt::CommandBuffer>) {
+         drop(self.read(error));
+         self.loss.open.fetch_sub(1, Ordering::SeqCst);
+         let flight = self.flight.swap(0, Ordering::SeqCst);
+-        self.loss.flights.remove(flight);
++        match made {
++            Some(cb) => self.loss.flights.completed(flight, cb),
++            None => self.loss.flights.remove(flight),
++        }
+     }
+ }
+ 
+@@ -1474,7 +1477,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                 0,
+                 Box::new(move |made: &rt::CommandBuffer| {
+                     crate::pacing::gpu_ran(made.gpu_start_time(), made.gpu_end_time());
+-                    failure.completed(made.error());
++                    failure.completed(made.error(), Some(made));
+                 }),
+             );
+             let (reads_unbound, writes_unbound) =
+@@ -2087,11 +2090,11 @@ mod tests {
+         // Three committed (`RtCommandBuffer::commit`'s count).
+         loss.open.fetch_add(3, Ordering::SeqCst);
+         // A command buffer ended unrun is no loss.
+-        third.completed(Some(NotRun));
++        third.completed(Some(NotRun), None);
+         assert_eq!(said("A GPU (1234:5678)"), Vec::<String>::new());
+         assert_eq!(counted(DEVICE_LOST), before);
+-        first.completed(Some(DeviceLost { in_flight: true }));
+-        second.completed(Some(DeviceLost { in_flight: false }));
++        first.completed(Some(DeviceLost { in_flight: true }), None);
++        second.completed(Some(DeviceLost { in_flight: false }), None);
+         // Read again, each keeps its answer and is not counted again.
+         let reads = [first.read(Some(NotRun)), second.read(Some(NotRun))];
+         assert_eq!(reads.map(|e| e.map(|e| e.code)), [Some(2), Some(1)]);
+@@ -2131,7 +2134,7 @@ mod tests {
+             work: OnceLock::new(),
+             flight: AtomicU64::new(0),
+         };
+-        unnamed.completed(Some(DeviceLost { in_flight: true }));
++        unnamed.completed(Some(DeviceLost { in_flight: true }), None);
+         assert_eq!(
+             said("B GPU (1234:9abc)"),
+             [
+@@ -2178,7 +2181,7 @@ mod tests {
+             failure
+         };
+         let lost = |failure: Failure, in_flight: bool| {
+-            failure.completed(Some(DeviceLost { in_flight }));
++            failure.completed(Some(DeviceLost { in_flight }), None);
+         };
+         let in_flight = || {
+             (said_lost(&format!(" device on {gpu}")).into_iter())
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs b/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
+index cc1487ac2af4d720a1fc96e78be4317df32912c5..2fa8d8f2a90fb513ae01f452daf5a98d8cafc583 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
+@@ -1184,6 +1184,12 @@ pub struct Operands {
+     pub writes: Ids,
+ }
+ 
++/// Optional per-command GPU intervals for correlation with kernel faults.
++fn trace_gpu() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var_os("PISION_GPU_TRACE").is_some_and(|v| v == "1"))
++}
++
+ /// What an encoder of a command buffer names (the module's docs, "The command buffers in
+ /// flight").
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -1193,6 +1199,8 @@ pub struct EncoderNames {
+     /// First and last render or compute pipeline tags, and the last tile tag.
+     /// The tile state is independent of the state used for draws.
+     pub(super) pipelines: [u64; 3],
++    /// All pipeline changes in the opt-in trace, including tile dispatches.
++    pub(super) trace: Vec<(bool, u64)>,
+     /// A render encoder's pass's attachments: each one's point and its texture's name.
+     pub attachments: Vec<(Point, Name)>,
+     /// The heaps its `useHeap:` calls declare.
+@@ -1214,6 +1222,7 @@ impl EncoderNames {
+         EncoderNames {
+             kind,
+             pipelines: [0; 3],
++            trace: Vec::new(),
+             attachments: Vec::new(),
+             heaps: Ids::default(),
+             declared_buffers: Ids::default(),
+@@ -1224,12 +1233,24 @@ impl EncoderNames {
+     }
+ 
+     pub(super) fn pipeline(&mut self, tag: u64) {
++        self.trace_pipeline(false, tag);
+         if self.pipelines[0] == 0 {
+             self.pipelines[0] = tag;
+         }
+         self.pipelines[1] = tag;
+     }
+ 
++    pub(super) fn tile(&mut self, tag: u64) {
++        self.trace_pipeline(true, tag);
++        self.pipelines[2] = tag;
++    }
++
++    fn trace_pipeline(&mut self, tile: bool, tag: u64) {
++        if trace_gpu() && self.trace.last() != Some(&(tile, tag)) {
++            self.trace.push((tile, tag));
++        }
++    }
++
+     fn detail(&self, index: usize) -> String {
+         let [first, last, tile] = self.pipelines;
+         format!(
+@@ -1479,6 +1500,24 @@ pub struct Flight {
+ }
+ 
+ impl Flight {
++    fn interval(&self, id: u64, times: [u64; 5]) -> String {
++        use std::fmt::Write as _;
++        let [scheduled, submit, begin, end, done] = times;
++        let cb = self.cb.unwrap_or_default();
++        let mut line = format!(
++            "gpu-interval id={id} ctx={} cb={cb:#x} scheduled={scheduled} submit={submit} begin={begin} end={end} done={done}",
++            context_of(cb)
++        );
++        for names in &self.encoders {
++            let _ = write!(line, " {}", names.kind.name());
++            for &(tile, tag) in &names.trace {
++                let _ = write!(line, ":{}{tag:x}", if tile { "t" } else { "" });
++            }
++        }
++        line.push('\n');
++        line
++    }
++
+     /// The command buffer as the line names it, with which part of it it is where it was cut
+     /// ([`PartOf::text`]).
+     fn who(&self) -> String {
+@@ -1730,6 +1769,27 @@ impl Flights {
+         )
+     }
+ 
++    /// Reuse the runtime's monotonic timestamps and encoder names. Format and
++    /// write only after releasing the in-flight lock.
++    pub(super) fn completed(&self, number: u64, made: &rt::CommandBuffer) {
++        let gone = self.list.lock().1.remove(&number);
++        if trace_gpu()
++            && let Some(flight) = gone
++        {
++            let line = flight.interval(
++                number,
++                [
++                    made.kernel_start_time(),
++                    made.kernel_end_time(),
++                    made.gpu_start_time(),
++                    made.gpu_end_time(),
++                    rt::host_time(),
++                ],
++            );
++            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
++        }
++    }
++
+     /// Removes the command buffer of number `number`, 0 for none: it completed, or rt refused
+     /// it. What it kept is let go of after the lock.
+     pub fn remove(&self, number: u64) {
+@@ -3174,6 +3234,23 @@ mod tests {
+         assert!(encoded.take().is_empty());
+     }
+ 
++    #[test]
++    fn gpu_interval_names_each_encoder_and_its_pipeline_changes() {
++        let mut draw = EncoderNames::new(EncoderKind::Render);
++        draw.trace = vec![(false, 0xa), (true, 0xb), (false, 0xc)];
++        let flight = Flight {
++            cb: Some(0x500_0000_0009),
++            part: None,
++            by: CommittedBy::Platform,
++            committed: LOSS,
++            encoders: vec![EncoderNames::new(EncoderKind::Blit), draw],
++        };
++        assert_eq!(
++            flight.interval(7, [11, 12, 13, 14, 15]),
++            "gpu-interval id=7 ctx=5 cb=0x50000000009 scheduled=11 submit=12 begin=13 end=14 done=15 blit render:a:tb:c\n"
++        );
++    }
++
+     #[test]
+     fn pending_work_is_reported_once_before_device_loss() {
+         let flights = Flights::default();
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index f04e72992b8f08f80404155a0061c88b7f1a60e2..8da11ccb6321de92ebccc1e4ce5408d144dd481d 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -858,7 +858,7 @@ impl RtRenderEncoder {
+                 if let Some(tile) = state.tile() {
+                     e.set_tile_render_pipeline_state(tile)?;
+                     if let Some(names) = open.naming.names() {
+-                        names.pipelines[2] = tile.tag();
++                        names.tile(tile.tag());
+                     }
+                     seen.tile = Some(state.clone_ref());
+                     self.kept.keep(state.id(), || Box::new(state.clone_ref()));

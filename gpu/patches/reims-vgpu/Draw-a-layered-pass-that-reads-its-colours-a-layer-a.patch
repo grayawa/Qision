@@ -1,0 +1,742 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:49:53 +0800
+Subject: [PATCH] Draw a layered pass that reads its colours a layer at a time
+
+visionOS draws both eyes in one pass of two layers, and its layers blend by
+reading their colour attachment. An Adreno 840's driver reads the first
+layer there whatever layer the fragment renders, so the right eye showed the
+left one's picture. The walk now takes such a pass apart: all its ops once
+for each layer, each time into a pass of that layer's own slices, where
+metal2vulkan draws the amplifications of that layer alone. The GPU takes as
+long for the two passes as for the layered one.
+
+It does so where the pass's ops lie whole in the command buffer, some draw's
+pipeline reads its colour attachment and no pipeline chooses its layer. A
+pass that has a memory barrier, dispatches tiles or runs an indirect command
+buffer stays as it is, as its draws may act on each other over the layers,
+and the log says so once; every other pass is encoded as before.
+
+Metal counts the samples of all layers in one visibility result (measured on
+an M6: 4096 for two layers of 2048 pixels), so the passes after the first
+add their counts to it (`MTLVisibilityResultTypeAccumulate`).
+
+Upstream-Status: Pending
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../src/core/platform/descriptor.rs           |   4 +
+ .../src/core/platform/resource.rs             |   6 +
+ .../src/core/testkit/impls/descriptor.rs      |   6 +
+ .../src/core/testkit/impls/resource.rs        |  22 +
+ .../src/rt_platform/descriptor.rs             |   8 +
+ .../src/rt_platform/render_pipeline.rs        |   4 +
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 394 +++++++++++++++++-
+ .../reims-vgpu/src/graphics/decode/managed.rs |   2 +-
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |   4 +
+ docs/accuracy-ledger.md                       |   5 +-
+ 10 files changed, 432 insertions(+), 23 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
+index 3a6ebd5835413e315c353feb5746bcd13477fd73..b366dded24e4df56f17dbbb2cf07373dd9509709 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
+@@ -89,4 +89,8 @@ pub trait RenderPassDescriptor<P: Platform>: Handle {
+     /// (`[[color(n)]]`), so a Vulkan backend that defers two-subpass own-inputs setup can open
+     /// directly in its own-inputs form without a mid-pass upgrade.
+     fn set_prefer_own_inputs(&self, _prefer: bool) {}
++    /// No Metal counterpart: the pass is layer `n` of a layered one of `count` layers (`[n,
++    /// count]`), its attachments naming that layer's own slices: it draws the vertex
++    /// amplifications of layer `n` alone.
++    fn set_drawn_layer(&self, layer: [u32; 2]);
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index 8fa0985c1226faeae1afcdfe570ffefb24a1917c..6b26f1880732e6bb9f2d9abf2f56b098092bd185 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -711,6 +711,12 @@ pub trait RenderPipeline<P: Platform>: Handle {
+     fn uses_own_inputs(&self) -> bool {
+         false
+     }
++    /// No Metal counterpart: whether the layer each draw with this pipeline renders is the one its
++    /// vertex amplification names, or the first: no function of it chooses one. `false` where the
++    /// platform does not know.
++    fn leaves_the_layer_to_its_draws(&self) -> bool {
++        false
++    }
+     /// No Metal counterpart: the second step of the state's make, as
+     /// [`ComputePipeline::finish`] is a compute state's, run once on the thread that made it
+     /// before the state is stored for the guest's draws, or kept for the display's
+diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/impls/descriptor.rs b/crates/reims-vgpu-vulkan/src/core/testkit/impls/descriptor.rs
+index 75c902cbac7473c5f2fcd0be2b399a6cf03af180..63e58f97c06ffe51cc0b4cf761c79c70e18d28fd 100644
+--- a/crates/reims-vgpu-vulkan/src/core/testkit/impls/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/core/testkit/impls/descriptor.rs
+@@ -275,6 +275,8 @@ pub struct PassModel {
+     pub tile_height: Option<u64>,
+     /// `setSamplePositions:count:`'s positions.
+     pub sample_positions: Option<Vec<MtlSamplePosition>>,
++    /// The one layer it draws of a layered pass, and that pass's layers.
++    pub drawn_layer: Option<[u32; 2]>,
+     /// The colour attachments set, by index.
+     pub colors: BTreeMap<u64, AttachmentModel>,
+     /// The depth attachment.
+@@ -331,6 +333,10 @@ impl RenderPassDescriptor<FakePlatform> for Fk<kind::RenderPassDescriptor> {
+         Ok(())
+     }
+ 
++    fn set_drawn_layer(&self, layer: [u32; 2]) {
++        self.with_model_mut(|p: &mut PassModel| p.drawn_layer = Some(layer));
++    }
++
+     fn set_pass(&self, set: &PassSet<'_, FakePlatform>) {
+         let s = set;
+         self.with_model_mut(|p: &mut PassModel| {
+diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs b/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs
+index 72969c6fc7c12841801767f8d2a4cb115c1cb331..b1d410f2e2a19c09bc8be4a6a290ff8a7eda226a 100644
+--- a/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs
+@@ -1067,6 +1067,14 @@ impl RenderPipeline<FakePlatform> for Fk<kind::RenderPipeline> {
+         )
+     }
+ 
++    fn uses_own_inputs(&self) -> bool {
++        self.with_model(|m: &PipelineModel| m.reads_colors)
++    }
++
++    fn leaves_the_layer_to_its_draws(&self) -> bool {
++        self.with_model(|m: &PipelineModel| !m.chooses_layer)
++    }
++
+     fn imageblock_sample_length(&self) -> u64 {
+         0
+     }
+@@ -1244,6 +1252,20 @@ pub struct PipelineModel {
+     /// A mesh render pipeline's answers, in the order of [`MeshLimits`]'s fields (all 0 for any
+     /// other pipeline).
+     pub mesh: MeshLimits,
++    /// Whether a render pipeline reads its colour attachment in place.
++    pub reads_colors: bool,
++    /// Whether a render pipeline's vertex function chooses its layer.
++    pub chooses_layer: bool,
++}
++
++impl Fk<kind::RenderPipeline> {
++    /// Makes the pipeline one that reads its colour attachment in place, or not, and whose vertex
++    /// function chooses its layer, or not.
++    pub fn set_reads_and_chooses(&self, reads_colors: bool, chooses_layer: bool) {
++        self.with_model_mut(|m: &mut PipelineModel| {
++            (m.reads_colors, m.chooses_layer) = (reads_colors, chooses_layer);
++        });
++    }
+ }
+ 
+ /// What a fake mesh render pipeline answers for its stages' limits.
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+index 2fde85b8e906b28450cadca336e60687d737da72..3c769abe9753833493730b128ac98df0436d3189 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+@@ -417,6 +417,8 @@ struct Pass {
+     render_area_hint: Option<[u32; 4]>,
+     /// Optional Vulkan hint that a draw in this pass reads a colour attachment in place.
+     prefer_own_inputs: bool,
++    /// The one layer of a layered pass this one draws, and that pass's layers.
++    drawn_layer: Option<[u32; 2]>,
+ }
+ 
+ impl Default for Pass {
+@@ -447,6 +449,7 @@ impl Default for Pass {
+             visibility_result_type: VISIBILITY_RESET,
+             render_area_hint: None,
+             prefer_own_inputs: false,
++            drawn_layer: None,
+         }
+     }
+ }
+@@ -542,6 +545,7 @@ impl PassFields {
+         };
+         out.render_area_hint = pass.render_area_hint;
+         out.prefer_own_inputs = pass.prefer_own_inputs;
++        out.drawn_layer = pass.drawn_layer;
+         Ok(out)
+     }
+ 
+@@ -809,6 +813,10 @@ impl RenderPassDescriptor<RtPlatform> for RtObj<PassFields> {
+     fn set_prefer_own_inputs(&self, prefer: bool) {
+         self.lock().prefer_own_inputs = prefer;
+     }
++
++    fn set_drawn_layer(&self, layer: [u32; 2]) {
++        self.lock().drawn_layer = Some(layer);
++    }
+ }
+ 
+ /// `MTLRasterizationRateMapDescriptor`, unbuilt ([`Unbuilt::RateMap`]): no layer exists to set
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index 9556ea9b73e8ba7d94139b64cf99764487200d6c..faa8d98b092c58723910c8b736b88b291fd4a8da 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -791,6 +791,10 @@ impl RenderPipeline<RtPlatform> for RtObj<RtRenderPipeline> {
+         (self.rt()).is_some_and(|state| state.uses_own_inputs())
+     }
+ 
++    fn leaves_the_layer_to_its_draws(&self) -> bool {
++        (self.rt()).is_some_and(|state| state.leaves_the_layer_to_its_draws())
++    }
++
+     /// The driver's creates of the state's main pipelines (its content's triangle or patch
+     /// class, and the line or point class its `inputPrimitiveTopology` names), which rt's make of
+     /// the state (`make`) leaves to `RenderPipelineState::finish_pipeline`, on this thread, as a
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index a91e95f3ec3dc33e8ec322be1c2fb74391c44041..8c807fe0780db2df3e4b26afb41eb16fb7c1ed3e 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -124,9 +124,10 @@ use reims_vgpu_graphics::ops::compute::{
+ };
+ use reims_vgpu_graphics::ops::render::{
+     RGFX_OP_RENDER_DRAW_PRIMITIVES, RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER,
+-    RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT, RGFX_OP_RENDER_SET_VERTEX_BUFFER,
+-    RGFX_OP_RENDER_UPDATE_FENCE, RGFX_OP_RENDER_USE_RESOURCES, RGFX_OP_RENDER_USE_RESOURCES_STAGES,
+-    RGFX_OP_RENDER_WAIT_FOR_FENCE, RgfxOpDrawPrimitives, RgfxOpSetVertexBuffer,
++    RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT, RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE,
++    RGFX_OP_RENDER_SET_VERTEX_BUFFER, RGFX_OP_RENDER_UPDATE_FENCE, RGFX_OP_RENDER_USE_RESOURCES,
++    RGFX_OP_RENDER_USE_RESOURCES_STAGES, RGFX_OP_RENDER_WAIT_FOR_FENCE, RgfxOpDrawPrimitives,
++    RgfxOpSetVertexBuffer,
+ };
+ use reims_vgpu_graphics::ops::{
+     RGFX_COMMAND_BUFFER_OPS_OFFSET, RGFX_COMPUTE_PASS_FLAG_DISPATCH_TYPE, RGFX_OP_BODY_OFFSET,
+@@ -4304,6 +4305,26 @@ impl<P: Platform> GraphicsDecoder<P> {
+             let Some((tag, body, len)) = next_op(ops) else {
+                 return Ok(Err(DecodeError::Malformed));
+             };
++            // A layered pass taken apart: all of it, once for each layer.
++            if tag == RGFX_OP_ENCODER_BEGIN_RENDER
++                && self.drawn_layer.get().is_none()
++                && let Some((layers, end)) = self.layers_apart(body, &ops[len..])
++            {
++                let (pass, rest) = ops.split_at(len + end);
++                for layer in 0..layers {
++                    self.drawn_layer.set(Some([layer, layers]));
++                    let walked = self.walk(pass, cb, encoder, events, &mut None);
++                    self.drawn_layer.set(None);
++                    if let Err(e) = walked? {
++                        return Ok(Err(e));
++                    }
++                }
++                ops = rest;
++                if !ops.is_empty() {
++                    self.split_here(cb, split, ops)?;
++                }
++                continue;
++            }
+             match op_group(tag) {
+                 RGFX_OP_GROUP_FRAMING => {
+                     let event = matches!(tag, RGFX_OP_SIGNAL_EVENT | RGFX_OP_WAIT_EVENT);
+@@ -4318,7 +4339,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+                         self.events_walked.set(self.events_walked.get() + 1);
+                     }
+                     self.framing_op((tag, body, &ops[len..]), cb, encoder, events)?;
+-                    if tag == RGFX_OP_ENCODER_END {
++                    // Once for a pass taken apart: after its last layer.
++                    let last = (self.drawn_layer.get()).is_none_or(|[n, of]| n + 1 == of);
++                    if tag == RGFX_OP_ENCODER_END && last {
+                         self.reconcile_laid(cb)?;
+                         self.reconcile_shapes(cb)?;
+                     }
+@@ -4404,6 +4427,47 @@ impl<P: Platform> GraphicsDecoder<P> {
+         Ok(Ok(()))
+     }
+ 
++    /// The layers of the pass that `body` begins and the length of `rest`, the ops after its
++    /// begin, up to and with its end, where the walk draws it as a pass for each layer
++    /// ([`pass_taken_apart`]).
++    ///
++    /// A fragment that reads its colour attachment in a layered pass reads the first layer's pixel
++    /// in Adreno's driver, whatever layer it renders, where Metal and Vulkan read its own: the
++    /// second eye blended over the first one's picture. In a pass of one layer there is one to
++    /// read. An Adreno 840 takes as long for the two passes as for the layered one.
++    fn layers_apart(&self, body: &[u8], rest: &[u8]) -> Option<(u32, usize)> {
++        use reims_vgpu_vulkan::core::platform::resource::RenderPipeline as _;
++        let (desc, _) = RgfxRenderPassDesc::read_from_prefix(body).ok()?;
++        let layers = match desc.flags & RGFX_PASS_FLAG_RT_ARRAY_LENGTH {
++            0 => 0,
++            _ => desc.render_target_array_length,
++        };
++        // Metal amplifies a vertex 8 times at most.
++        if !(2..=8).contains(&layers) {
++            return None;
++        }
++        let end = pass_taken_apart(rest, |id| {
++            let state = self.get_render_pipeline(id).ok().flatten()?;
++            Some((
++                state.uses_own_inputs(),
++                state.leaves_the_layer_to_its_draws(),
++            ))
++        });
++        match end {
++            Ok(end) => Some((layers, end?)),
++            Err(why) => {
++                static SAID: std::sync::Once = std::sync::Once::new();
++                SAID.call_once(|| {
++                    log::warn!(
++                        "a pass of {layers} layers reads its colours and is drawn whole, as it has \
++                         {why}: a driver may read the first layer's in each (said once)"
++                    );
++                });
++                None
++            }
++        }
++    }
++
+     /// The render ops at the start of `ops`, on `enc`, whose pass `pass` describes, up to the
+     /// first op of another group or the stream's end: what is left of `ops`, or a malformed op's
+     /// error, each as [`Self::walk`] answers it at that op.
+@@ -4752,8 +4816,27 @@ impl<P: Platform> GraphicsDecoder<P> {
+         })?;
+         let pass = self.platform.new_render_pass_descriptor();
+ 
++        // One layer of a pass taken apart ([`Self::layers_apart`]): each attachment's slice, or a
++        // volume's plane, of that layer.
++        let drawn = self.drawn_layer.get();
++        if let Some(layer) = drawn {
++            pass.set_drawn_layer(layer);
++        }
++        let layer = drawn.map_or(0, |[layer, _]| u64::from(layer));
++        use reims_vgpu_vulkan::core::platform::resource::Texture as _;
++        let place = |texture: &P::Texture, slice: u32, plane: u32| {
++            let (slice, plane) = (u64::from(slice), u64::from(plane));
++            match texture.texture_type() == super::managed::TEXTURE_TYPE_3D {
++                true => (Some(slice), Some(plane + layer)),
++                false => (Some(slice + layer), Some(plane)),
++            }
++        };
++        let resolved = |texture: Option<&P::Texture>, slice: u32, plane: u32| {
++            texture.map_or((None, None), |texture| place(texture, slice, plane))
++        };
++
+         let mut set = PassSet::default();
+-        if desc.flags & RGFX_PASS_FLAG_RT_ARRAY_LENGTH != 0 {
++        if drawn.is_none() && desc.flags & RGFX_PASS_FLAG_RT_ARRAY_LENGTH != 0 {
+             set.render_target_array_length = Some(desc.render_target_array_length as u64);
+         }
+         if desc.flags & RGFX_PASS_FLAG_RT_SIZE != 0 {
+@@ -4792,19 +4875,22 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     attached.colour(self.video_plane(a.resolve_texture_obj_id), true);
+                 }
+             }
++            let (slice, depth_plane) = place(tex, a.slice, a.depth_plane);
++            let (resolve_slice, resolve_depth_plane) =
++                resolved(resolve, a.resolve_slice, a.resolve_depth_plane);
+             let aset = ColorAttachmentSet {
+                 texture: Some(Some(tex)),
+-                resolve_texture: resolve.map(Some),
+                 level: Some(a.level as u64),
+-                slice: Some(a.slice as u64),
+-                depth_plane: Some(a.depth_plane as u64),
++                slice,
++                depth_plane,
+                 resolve_level: resolve.as_ref().map(|_| a.resolve_level as u64),
+-                resolve_slice: resolve.as_ref().map(|_| a.resolve_slice as u64),
+-                resolve_depth_plane: resolve.as_ref().map(|_| a.resolve_depth_plane as u64),
++                resolve_slice,
++                resolve_depth_plane,
+                 load_action: Some(a.load_action as u64),
+                 store_action: Some(a.store_action as u64),
+                 store_action_options: Some(a.store_action_options as u64),
+                 clear_color: Some(clear_color(a.clear_color_bits)),
++                resolve_texture: resolve.map(Some),
+             };
+             pass.set_color_attachment(ON, i as u64, &aset)?;
+         }
+@@ -4854,7 +4940,12 @@ impl<P: Platform> GraphicsDecoder<P> {
+             facts.visibility_length = Some(buffer.length());
+             pass.set_pass(&PassSet {
+                 visibility_result_buffer: Some(Some(buffer)),
+-                visibility_result_type: Some(u64::from(v.result_type)),
++                // Metal counts the samples of all layers together: of a pass taken apart, every
++                // layer after the first adds its own to the result.
++                visibility_result_type: Some(match self.drawn_layer.get() {
++                    Some([1..=u32::MAX, _]) => 1,
++                    _ => u64::from(v.result_type),
++                }),
+                 ..PassSet::default()
+             });
+             off += size_of::<RgfxRenderPassVisibility>();
+@@ -4892,20 +4983,23 @@ impl<P: Platform> GraphicsDecoder<P> {
+             self.texture_written(d.texture_obj_id);
+             self.texture_written(d.resolve_texture_obj_id);
+             attached.depth_or_stencil(self.video_plane(d.resolve_texture_obj_id));
++            let (slice, depth_plane) = place(tex, d.slice, d.depth_plane);
++            let (resolve_slice, resolve_depth_plane) =
++                resolved(resolve, d.resolve_slice, d.resolve_depth_plane);
+             let dset = DepthAttachmentSet {
+                 texture: Some(Some(tex)),
+-                resolve_texture: resolve.map(Some),
+                 level: Some(d.level as u64),
+-                slice: Some(d.slice as u64),
+-                depth_plane: Some(d.depth_plane as u64),
++                slice,
++                depth_plane,
+                 resolve_level: resolve.as_ref().map(|_| d.resolve_level as u64),
+-                resolve_slice: resolve.as_ref().map(|_| d.resolve_slice as u64),
+-                resolve_depth_plane: resolve.as_ref().map(|_| d.resolve_depth_plane as u64),
++                resolve_slice,
++                resolve_depth_plane,
+                 load_action: Some(d.load_action as u64),
+                 store_action: Some(d.store_action as u64),
+                 store_action_options: Some(d.store_action_options as u64),
+                 clear_depth: Some(f64::from_bits(d.clear_depth_bits)),
+                 depth_resolve_filter: Some(d.depth_resolve_filter as u64),
++                resolve_texture: resolve.map(Some),
+             };
+             pass.set_depth_attachment(&dset);
+         }
+@@ -4917,20 +5011,23 @@ impl<P: Platform> GraphicsDecoder<P> {
+             self.texture_written(s.texture_obj_id);
+             self.texture_written(s.resolve_texture_obj_id);
+             attached.depth_or_stencil(self.video_plane(s.resolve_texture_obj_id));
++            let (slice, depth_plane) = place(tex, s.slice, s.depth_plane);
++            let (resolve_slice, resolve_depth_plane) =
++                resolved(resolve, s.resolve_slice, s.resolve_depth_plane);
+             let sset = StencilAttachmentSet {
+                 texture: Some(Some(tex)),
+-                resolve_texture: resolve.map(Some),
+                 level: Some(s.level as u64),
+-                slice: Some(s.slice as u64),
+-                depth_plane: Some(s.depth_plane as u64),
++                slice,
++                depth_plane,
+                 resolve_level: resolve.as_ref().map(|_| s.resolve_level as u64),
+-                resolve_slice: resolve.as_ref().map(|_| s.resolve_slice as u64),
+-                resolve_depth_plane: resolve.as_ref().map(|_| s.resolve_depth_plane as u64),
++                resolve_slice,
++                resolve_depth_plane,
+                 load_action: Some(s.load_action as u64),
+                 store_action: Some(s.store_action as u64),
+                 store_action_options: Some(s.store_action_options as u64),
+                 clear_stencil: Some(s.clear_stencil),
+                 stencil_resolve_filter: Some(s.stencil_resolve_filter as u64),
++                resolve_texture: resolve.map(Some),
+             };
+             pass.set_stencil_attachment(&sset);
+         }
+@@ -5097,6 +5194,74 @@ fn render_pass_hints(
+     }
+ }
+ 
++/// The length of the ops of one pass (`ops`, those after its `ENCODER_BEGIN_RENDER`) up to and with
++/// its `ENCODER_END`, where the pass is drawn a layer at a time ([`GraphicsDecoder::layers_apart`]): some
++/// draw's pipeline reads its colour attachment, which `reads` answers, and each draw's layer is
++/// known, where it answers at all. Each vertex amplification draws once, in its own layer's pass,
++/// so what its functions write to memory they write once.
++///
++/// `Ok(None)` for a pass that reads none, and for one that ends in no `ENCODER_END` here. What
++/// keeps a pass that reads them whole is the error: its draws may act on each other over the
++/// layers, or outside them (a memory barrier, a tile dispatch, an indirect command buffer), some
++/// draw's layer is not known, or it has an op of another group.
++fn pass_taken_apart(
++    ops: &[u8],
++    mut reads: impl FnMut(u64) -> Option<(bool, bool)>,
++) -> Result<Option<usize>, &'static str> {
++    let mut left = ops;
++    let mut state = None;
++    let mut fetches = false;
++    let mut whole = None;
++    loop {
++        let Some((tag, body, len)) = next_op(left) else {
++            return Ok(None);
++        };
++        left = &left[len..];
++        match tag {
++            RGFX_OP_ENCODER_END => {
++                return match whole {
++                    Some(why) if fetches => Err(why),
++                    _ => Ok(fetches.then_some(ops.len() - left.len())),
++                };
++            }
++            RGFX_OP_SURFACE_USE
++            | RGFX_OP_SUBMITTED
++            | RGFX_OP_SURFACE_ORDER
++            | RGFX_OP_COMMIT_ORDER
++            | RGFX_OP_GUEST_TIMES
++            | RGFX_OP_UPLOADS_WRITTEN
++            | RGFX_OP_QUEUE_BARRIER => continue,
++            RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE => {
++                whole.get_or_insert("a memory barrier");
++                continue;
++            }
++            _ if op_group(tag) != RGFX_OP_GROUP_RENDER => {
++                whole.get_or_insert("an op of another group");
++                continue;
++            }
++            _ => {}
++        }
++        match render::classify_pass_op(tag, body) {
++            render::PassOp::SetPipeline(id) => state = reads(id),
++            render::PassOp::Draw => match state {
++                Some((reads, known)) => {
++                    fetches |= reads;
++                    if !known {
++                        whole.get_or_insert("a pipeline that chooses its layer");
++                    }
++                }
++                None => {
++                    whole.get_or_insert("a draw with no pipeline");
++                }
++            },
++            render::PassOp::UnboundedDraw => {
++                whole.get_or_insert("a tile dispatch or an indirect command buffer");
++            }
++            _ => {}
++        }
++    }
++}
++
+ #[cfg(test)]
+ fn render_scissor_bounds(ops: &[u8]) -> Option<[u32; 4]> {
+     render_pass_hints(ops, |_| false).render_area
+@@ -12591,6 +12756,193 @@ mod tests {
+         );
+     }
+ 
++    /// A pass of two layers whose draws read their colour attachment is drawn as a pass for each
++    /// layer, every op in both; one that reads none, whose vertex function chooses its layer,
++    /// that has a memory barrier or an indirect command buffer, or of one layer, as it stands. The
++    /// second layer's pass adds its samples to the visibility results of the first.
++    #[test]
++    fn a_layered_pass_that_reads_its_colours_is_drawn_a_layer_at_a_time() {
++        use reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER;
++        use reims_vgpu_vulkan::core::platform::resource::Library as _;
++        use reims_vgpu_vulkan::core::platform::values::RenderPipelineDesc;
++        use reims_vgpu_vulkan::core::testkit::impls::descriptor::PassModel;
++        let (p, mut dec) = setup();
++        let device = p.device();
++        let array = RgfxTextureCreate {
++            header: RgfxMsgHeader {
++                r#type: RGFX_CMD_TEXTURE_CREATE,
++                size: size_of::<RgfxTextureCreate>() as u32,
++                seqno: 0,
++            },
++            obj_id: 6,
++            desc: RgfxTextureDescriptor {
++                pixel_format: 80,
++                texture_type: 3,
++                width: 256,
++                height: 256,
++                depth: 1,
++                mipmap_level_count: 1,
++                array_length: 3,
++                sample_count: 1,
++                usage: 5,
++                ..RgfxTextureDescriptor::default()
++            },
++            resource_id: 6,
++            ..RgfxTextureCreate::default()
++        };
++        assert_eq!(dec.decode(&device, array.as_bytes()).unwrap(), Ok(()));
++        let library = device.new_library(&[0; 8]).unwrap().unwrap().unwrap();
++        let function = library.new_function(OnFault::Die, "f").unwrap().unwrap();
++        for (id, reads, chooses) in [
++            (0x50, true, false),
++            (0x51, false, false),
++            (0x52, true, true),
++        ] {
++            let state = device
++                .new_render_pipeline_state(&RenderPipelineDesc {
++                    label: None,
++                    vertex: &function,
++                    fragment: &function,
++                    color0_pixel_format: 80,
++                    resource_index: None,
++                })
++                .unwrap()
++                .unwrap();
++            state.set_reads_and_chooses(reads, chooses);
++            let inserted = dec.insert(id, ObjHandle::RenderPipeline(state));
++            inserted.unwrap().unwrap();
++        }
++        // Slices 1 and 2 of the array, or a visibility result buffer beside them.
++        let begin = |layers: u32, visibility: bool| {
++            let mut body = match visibility {
++                true => begin_render_with_visibility(2, 0, None),
++                false => begin_render_body(),
++            };
++            let at = size_of::<RgfxRenderPassDesc>();
++            let mut head = RgfxRenderPassDesc::read_from_prefix(&body).unwrap().0;
++            head.flags |= RGFX_PASS_FLAG_RT_ARRAY_LENGTH;
++            head.render_target_array_length = layers;
++            body[..at].copy_from_slice(head.as_bytes());
++            let len = size_of::<RgfxRenderPassColorAttachment>();
++            let color = RgfxRenderPassColorAttachment::read_from_bytes(&body[at..at + len]);
++            let mut color = color.unwrap();
++            color.texture_obj_id = 6;
++            color.slice = 1;
++            body[at..at + len].copy_from_slice(color.as_bytes());
++            body
++        };
++        let set_state = |id| {
++            op(
++                RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
++                RgfxOpSetRenderPipelineState {
++                    pipeline_obj_id: id,
++                }
++                .as_bytes(),
++            )
++        };
++        let draw = || {
++            op(
++                RGFX_OP_RENDER_DRAW_PRIMITIVES,
++                RgfxOpDrawPrimitives {
++                    primitive_type: 3,
++                    vertex_start: 0,
++                    vertex_count: 3,
++                }
++                .as_bytes(),
++            )
++        };
++        let end = || op(RGFX_OP_ENCODER_END, &[]);
++
++        // What the pass's ops say of it.
++        let reads = |id| match id {
++            0x50 => Some((true, true)),
++            0x51 => Some((false, true)),
++            0x52 => Some((true, false)),
++            _ => None,
++        };
++        let taken = |ops: &[Vec<u8>]| pass_taken_apart(&ops.concat(), reads);
++        let plain = [set_state(0x51), draw()].concat();
++        let fetching = [set_state(0x50), draw()].concat();
++        let whole = [plain.clone(), fetching.clone(), end()];
++        let length = whole.concat().len();
++        assert_eq!(taken(&whole), Ok(Some(length)));
++        assert_eq!(taken(&[whole.concat(), draw()]), Ok(Some(length)));
++        assert_eq!(taken(&[plain.clone(), end()]), Ok(None));
++        assert_eq!(taken(&[plain.clone(), set_state(0x50), end()]), Ok(None));
++        assert_eq!(
++            taken(&[fetching.clone(), set_state(0x52), draw(), end()]),
++            Err("a pipeline that chooses its layer")
++        );
++        assert_eq!(
++            taken(&[draw(), fetching.clone(), end()]),
++            Err("a draw with no pipeline")
++        );
++        assert_eq!(taken(std::slice::from_ref(&fetching)), Ok(None));
++        for tag in [
++            RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE,
++            RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER,
++            RGFX_OP_SIGNAL_EVENT,
++        ] {
++            let ops = [op(tag, &[0; 32]), fetching.clone(), end()];
++            assert!(taken(&ops).is_err(), "{tag:#x}");
++            let ops = [op(tag, &[0; 32]), plain.clone(), end()];
++            assert_eq!(taken(&ops), Ok(None), "{tag:#x}");
++        }
++
++        // The attachments of the pass whole, and of each layer's.
++        let body = begin(2, false);
++        for (layer, length, slice) in [(None, Some(2), 1), (Some(0), None, 1), (Some(1), None, 2)] {
++            dec.drawn_layer.set(layer.map(|layer| [layer, 2]));
++            let (pass, _) = dec.build_render_pass(&body, |_| true).unwrap();
++            pass.with_model(|m: &PassModel| {
++                assert_eq!(m.drawn_layer, layer.map(|layer| [layer, 2]));
++                assert_eq!(m.render_target_array_length, length);
++                assert_eq!(m.colors[&0].slice, Some(slice));
++                assert_eq!(m.colors[&0].depth_plane, Some(0));
++            });
++        }
++        // Its visibility results: the pass's own type, and the second layer's added to them.
++        let body = begin(2, true);
++        for (layer, kind) in [(None, 0), (Some(0), 0), (Some(1), 1)] {
++            dec.drawn_layer.set(layer.map(|layer| [layer, 2]));
++            let (pass, _) = dec.build_render_pass(&body, |_| true).unwrap();
++            pass.with_model(|m: &PassModel| assert_eq!(m.visibility_result_type, Some(kind)));
++        }
++        dec.drawn_layer.set(None);
++
++        const ENCODER: &str = "renderCommandEncoderWithDescriptor:";
++        const DRAW: &str = "drawPrimitives:vertexStart:vertexCount:";
++        for (n, (layers, visibility, ops, passes)) in [
++            (2, false, [plain.clone(), fetching.clone()].concat(), 2),
++            (2, false, plain, 1),
++            (2, false, [set_state(0x52), draw()].concat(), 1),
++            (1, false, fetching.clone(), 1),
++            (2, true, fetching, 2),
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            let draws = ops.windows(draw().len()).filter(|w| **w == *draw()).count();
++            let ops = [
++                op(RGFX_OP_ENCODER_BEGIN_RENDER, &begin(layers, visibility)),
++                ops,
++                end(),
++                render_ops(),
++            ]
++            .concat();
++            let mark = p.call_log().mark();
++            let message = command_buffer_message(110 + n as u64, 1, &ops);
++            assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()), "{n}");
++            let sels = p.call_log().sels_since(mark);
++            let of = |sel| sels.iter().filter(|s| **s == sel).count();
++            // The pass after it, of one draw, is walked once.
++            assert_eq!(of(ENCODER), passes + 1, "{n}");
++            assert_eq!(of("endEncoding"), passes + 1, "{n}");
++            assert_eq!(of(DRAW), draws * passes + 1, "{n}");
++            assert_eq!(dec.drawn_layer.get(), None);
++        }
++    }
++
+     /// A pass's rasterization rate map, after its colour records, its sample positions and its
+     /// visibility result buffer, is set on the platform's pass; a pass whose flag says so but
+     /// carries no whole record faults, and so does one naming no map the host holds.
+diff --git a/crates/reims-vgpu/src/graphics/decode/managed.rs b/crates/reims-vgpu/src/graphics/decode/managed.rs
+index b025c786797a415ff0c35d82285cd3845839aca3..ec86c55970b1b6785a9f128e53180a6b9d18a9c3 100644
+--- a/crates/reims-vgpu/src/graphics/decode/managed.rs
++++ b/crates/reims-vgpu/src/graphics/decode/managed.rs
+@@ -155,7 +155,7 @@ const TEXTURE_TYPE_2D_ARRAY: u32 = 3;
+ // copy's slices are where every row is a multiple of 128 ([`in_place_shape`]).
+ const _: () = assert!(reims_vgpu_graphics::wire::RGFX_MANAGED_ROW_ALIGN.is_multiple_of(128));
+ /// `MTLTextureType3D`.
+-const TEXTURE_TYPE_3D: u64 = 7;
++pub(super) const TEXTURE_TYPE_3D: u64 = 7;
+ 
+ /// The storage mode `options` (`MTLResourceOptions`) name.
+ pub(super) fn storage_mode(options: u64) -> u64 {
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 9f48a023739739b02c6b7332681200c6a7da6567..449dac2b4c59172d85884c315a16b5e6cfaf508b 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -1753,6 +1753,9 @@ pub struct GraphicsDecoder<P: Platform> {
+     /// The encoder being walked is a blit encoder, which writes only the destinations its ops
+     /// name ([`Self::texture_written`]), whatever its textures' usage.
+     laid_blit: Cell<bool>,
++    /// The layer the walk draws of a layered pass it takes apart, and that pass's layers
++    /// (`cmdbuf`'s `layers_apart`); `None` outside one.
++    drawn_layer: Cell<Option<[u32; 2]>>,
+     /// The names of the work of the command buffer the message walks, from its begin, which a
+     /// lost device gives where it loses it in flight ([`WorkNames`]); none on a twin, whose
+     /// walk's chunks the message's walk notes in their order.
+@@ -2058,6 +2061,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+             slot_shapes: RefCell::new(Vec::new()),
+             slot_pipeline: Cell::new(0),
+             laid_blit: Cell::new(false),
++            drawn_layer: Cell::new(None),
+             work_names: RefCell::new(None),
+             firsts: Cell::new((0, 0)),
+             untaken: RefCell::new(None),
+diff --git a/docs/accuracy-ledger.md b/docs/accuracy-ledger.md
+index 23e7357e28a274a38c0f441f48eccd7180355e98..87ac5f159a7b80178951ede394e0576ed11d0ec7 100644
+--- a/docs/accuracy-ledger.md
++++ b/docs/accuracy-ledger.md
+@@ -153,7 +153,10 @@ as an M3 Max read it (measured: metal2vulkan's probe `dynamic_stride_plain_binds
+ documents no answer. An indexed step is fetched
+ at any step rate as an M3 Max reads it (measured: metal2vulkan's case `stage-in-region-clamps`).
+ An amplified draw is a draw for each amplification, at its view mapping's viewport and layer
+-(measured: metal2vulkan's `tests::amplification`, on an M6). An amplified mesh, patch or
++(measured: metal2vulkan's `tests::amplification`, on an M6). A layered pass whose draws read their
++colour attachment is drawn as a pass for each layer, where each draw's layer is known
++(`graphics::decode::cmdbuf`, `pass_taken_apart`): drivers read the first layer there (an Adreno 840,
++lavapipe), where Metal reads the fragment's own. An amplified mesh, patch or
+ indirect command buffer's draw is a gap and draws nothing, as is a count above 8. The device
+ answers `maxVertexAmplificationCount` 2 (`rt_platform::answers::VERTEX_AMPLIFICATION_COUNT`), as
+ Metal does on the M3 Max. A compute encoder's `setImageblockWidth:height:` of a width or a

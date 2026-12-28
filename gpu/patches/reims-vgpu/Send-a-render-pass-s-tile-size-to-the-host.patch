@@ -1,0 +1,436 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:54:15 +0800
+Subject: [PATCH] Send a render pass's tile size to the host
+
+ENCODER_BEGIN_RENDER had no field for the pass descriptor's tileWidth and
+tileHeight. The bundle kept them for the encoder's own getters, and the
+host divided every pass into its default tiles of 32 by 32.
+
+visionOS's window blur asks for tiles of 16 by 16 and dispatches 8 by 8
+threads a tile, each of which reads 2 by 2 pixels. In tiles of 32 by 32
+that covers a quarter of each: the rest of the quarter-size picture kept
+what its memory held before, and the blur spread it, so glass over an
+environment turned purple.
+
+The two now follow the pass's other records where the descriptor sets
+either, under a flag of their own. A pass that sets none sends the bytes it
+sent before. A host that does not know the flag takes its default tiles, as
+before.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/reims-vgpu-graphics/cbindgen.toml      |  1 +
+ .../include/reims_graphics_wire.h             | 18 +++++-
+ .../include/reims_graphics_wire_sizes.h       |  1 +
+ crates/reims-vgpu-graphics/src/ops.rs         | 22 ++++++-
+ crates/reims-vgpu-graphics/tests/header.rs    |  3 +
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 60 +++++++++++++++++--
+ docs/graphics-kext/design.md                  |  4 +-
+ guest/bundle/src/RgfxCommandObjects.mm        | 18 +++++-
+ guest/bundle/src/RgfxEncoder.cpp              | 16 +++--
+ guest/bundle/src/RgfxEncoder.hpp              | 12 ++--
+ guest/bundle/tests/protocol_tests.mm          | 19 +++++-
+ 11 files changed, 154 insertions(+), 20 deletions(-)
+
+diff --git a/crates/reims-vgpu-graphics/cbindgen.toml b/crates/reims-vgpu-graphics/cbindgen.toml
+index c00405041e8b39e7ce6d43ff8153a6ec03c8f20e..5f5419e0fa6c037e04da2c242633c24ed29ea468 100644
+--- a/crates/reims-vgpu-graphics/cbindgen.toml
++++ b/crates/reims-vgpu-graphics/cbindgen.toml
+@@ -314,6 +314,7 @@ include = [
+     "RgfxRenderPassDepthAttachment",
+     "RgfxRenderPassDesc",
+     "RgfxRenderPassRateMap",
++    "RgfxRenderPassTileSize",
+     "RgfxRenderPassSamplePositions",
+     "RgfxRenderPassStencilAttachment",
+     "RgfxRenderPassVisibility",
+diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+index 3748a4a612537eb6316ff23a5b12e004be37d850..e3fe8b2a25122577af4f5edf75bd408bd3d566ad 100644
+--- a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
++++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+@@ -144,7 +144,8 @@
+ // Op `ENCODER_BEGIN_RENDER`: open a render encoder for the pass the op's body
+ // describes (an [`RgfxRenderPassDesc`] then its `color_count`
+ // [`RgfxRenderPassColorAttachment`] records, then the [`RgfxRenderPassSamplePositions`], the
+-// [`RgfxRenderPassVisibility`] and the [`RgfxRenderPassRateMap`] its flags name, in that order).
++// [`RgfxRenderPassVisibility`], the [`RgfxRenderPassRateMap`] and the
++// [`RgfxRenderPassTileSize`] its flags name, in that order).
+ // Holds the encoder until
+ // [`RGFX_OP_ENCODER_END`].
+ #define RGFX_OP_ENCODER_BEGIN_RENDER 1
+@@ -302,6 +303,12 @@
+ // [`RGFX_FEATURE_RATE_MAPS`](crate::wire::RGFX_FEATURE_RATE_MAPS).
+ #define RGFX_PASS_FLAG_RATE_MAP (1 << 5)
+ 
++// A pass's `tileWidth` and `tileHeight`, where its descriptor sets either, follow its colour
++// attachment records, its sample positions, its visibility result buffer and its rasterization
++// rate map, as one [`RgfxRenderPassTileSize`]. A host that does not know the flag divides the
++// pass into its default tiles, as before the flag.
++#define RGFX_PASS_FLAG_TILE_SIZE (1 << 6)
++
+ // Where the colour attachment array starts in an `ENCODER_BEGIN_RENDER` op's
+ // body: right after the fixed [`RgfxRenderPassDesc`].
+ #define RGFX_RENDER_PASS_COLOR_OFFSET 152
+@@ -8299,6 +8306,15 @@ typedef struct {
+   uint32_t position_bits[RGFX_PASS_MAX_SAMPLE_POSITIONS][2];
+ } RgfxRenderPassSamplePositions;
+ 
++// The size of a pass's tiles, which its tile functions' dispatches cover, after its other
++// records where the pass's flags hold [`RGFX_PASS_FLAG_TILE_SIZE`].
++typedef struct {
++  // `tileWidth`, or 0 for Metal's own choice.
++  uint32_t width;
++  // `tileHeight`, or 0 for Metal's own choice.
++  uint32_t height;
++} RgfxRenderPassTileSize;
++
+ // A pass's visibility result buffer, after its colour attachment records and its sample
+ // positions where the pass's flags hold [`RGFX_PASS_FLAG_VISIBILITY_RESULT`].
+ typedef struct {
+diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h
+index f532b5ed829186f09d82d54fa039b9cc98d53b3f..4ea2f69e6265c8f2ed21fcb60f6a3daf9682adce 100644
+--- a/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h
++++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h
+@@ -306,6 +306,7 @@ RGFX_WIRE_SIZE(RgfxRenderPassDesc, 152)
+ RGFX_WIRE_SIZE(RgfxRenderPassRateMap, 8)
+ RGFX_WIRE_SIZE(RgfxRenderPassSamplePositions, 136)
+ RGFX_WIRE_SIZE(RgfxRenderPassStencilAttachment, 64)
++RGFX_WIRE_SIZE(RgfxRenderPassTileSize, 8)
+ RGFX_WIRE_SIZE(RgfxRenderPassVisibility, 16)
+ RGFX_WIRE_SIZE(RgfxRenderPipelineCreate, 496)
+ RGFX_WIRE_SIZE(RgfxRenderPipelinePrivateState, 24)
+diff --git a/crates/reims-vgpu-graphics/src/ops.rs b/crates/reims-vgpu-graphics/src/ops.rs
+index 750396caeca5a3296207bc98af6ac789721c1561..9ad7a526948dc574a6b20023a51a243454f1493f 100644
+--- a/crates/reims-vgpu-graphics/src/ops.rs
++++ b/crates/reims-vgpu-graphics/src/ops.rs
+@@ -69,7 +69,8 @@ pub const RGFX_OP_GROUP_VIDEO: u16 = 0x4;
+ /// Op `ENCODER_BEGIN_RENDER`: open a render encoder for the pass the op's body
+ /// describes (an [`RgfxRenderPassDesc`] then its `color_count`
+ /// [`RgfxRenderPassColorAttachment`] records, then the [`RgfxRenderPassSamplePositions`], the
+-/// [`RgfxRenderPassVisibility`] and the [`RgfxRenderPassRateMap`] its flags name, in that order).
++/// [`RgfxRenderPassVisibility`], the [`RgfxRenderPassRateMap`] and the
++/// [`RgfxRenderPassTileSize`] its flags name, in that order).
+ /// Holds the encoder until
+ /// [`RGFX_OP_ENCODER_END`].
+ pub const RGFX_OP_ENCODER_BEGIN_RENDER: u16 = 0x0001;
+@@ -348,6 +349,11 @@ pub const RGFX_PASS_FLAG_VISIBILITY_RESULT: u32 = 1 << 4;
+ /// [`RgfxRenderPassRateMap`], where the guest took
+ /// [`RGFX_FEATURE_RATE_MAPS`](crate::wire::RGFX_FEATURE_RATE_MAPS).
+ pub const RGFX_PASS_FLAG_RATE_MAP: u32 = 1 << 5;
++/// A pass's `tileWidth` and `tileHeight`, where its descriptor sets either, follow its colour
++/// attachment records, its sample positions, its visibility result buffer and its rasterization
++/// rate map, as one [`RgfxRenderPassTileSize`]. A host that does not know the flag divides the
++/// pass into its default tiles, as before the flag.
++pub const RGFX_PASS_FLAG_TILE_SIZE: u32 = 1 << 6;
+ 
+ /// One colour attachment of a render pass (`colorAttachments[i]`). Absent (sets
+ /// nothing) when `texture_obj_id` is 0.
+@@ -532,6 +538,19 @@ pub struct RgfxRenderPassRateMap {
+     pub map_obj_id: u64,
+ }
+ 
++/// The size of a pass's tiles, which its tile functions' dispatches cover, after its other
++/// records where the pass's flags hold [`RGFX_PASS_FLAG_TILE_SIZE`].
++#[repr(C)]
++#[derive(
++    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
++)]
++pub struct RgfxRenderPassTileSize {
++    /// `tileWidth`, or 0 for Metal's own choice.
++    pub width: u32,
++    /// `tileHeight`, or 0 for Metal's own choice.
++    pub height: u32,
++}
++
+ /// The body of an `ENCODER_BEGIN_COMPUTE` op: the compute pass's properties.
+ #[repr(C)]
+ #[derive(
+@@ -575,6 +594,7 @@ const _: () = {
+     assert!(size_of::<RgfxRenderPassSamplePositions>() == 136);
+     assert!(size_of::<RgfxRenderPassVisibility>() == 16);
+     assert!(size_of::<RgfxRenderPassRateMap>() == 8);
++    assert!(size_of::<RgfxRenderPassTileSize>() == 8);
+     assert!(size_of::<RgfxComputePassDesc>() == 8);
+     assert!(size_of::<RgfxOpEvent>() == 16);
+     assert!(size_of::<RgfxOpSurfaceUse>() == 24);
+diff --git a/crates/reims-vgpu-graphics/tests/header.rs b/crates/reims-vgpu-graphics/tests/header.rs
+index dbd7e6674b67c881a273b649f9db11412ca5fd52..9beb5a39ace4b8f79ececbe51e5fd8575c1eb95c 100644
+--- a/crates/reims-vgpu-graphics/tests/header.rs
++++ b/crates/reims-vgpu-graphics/tests/header.rs
+@@ -392,6 +392,9 @@ CHECK(sizeof(RgfxRateMapAnswer) == 48);
+ CHECK(offsetof(RgfxRateMapAnswer, values) == 24);
+ CHECK(RGFX_PASS_FLAG_RATE_MAP == 32);
+ CHECK(sizeof(RgfxRenderPassRateMap) == 8);
++CHECK(RGFX_PASS_FLAG_TILE_SIZE == 64);
++CHECK(sizeof(RgfxRenderPassTileSize) == 8);
++CHECK(offsetof(RgfxRenderPassTileSize, height) == 4);
+ CHECK(RGFX_FEATURE_FUNCTION_POINTERS == 0x8000000000ULL);
+ CHECK(RGFX_CMD_FUNCTION_HANDLE_CREATE == 0x236);
+ CHECK(RGFX_CMD_FUNCTION_TABLE_CREATE == 0x237);
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index afaa7fc52f6665e7f67fd802d9b931813c20419a..a91e95f3ec3dc33e8ec322be1c2fb74391c44041 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -137,12 +137,12 @@ use reims_vgpu_graphics::ops::{
+     RGFX_OP_SIGNAL_EVENT, RGFX_OP_SUBMITTED, RGFX_OP_SURFACE_ORDER, RGFX_OP_SURFACE_USE,
+     RGFX_OP_UPLOADS_WRITTEN, RGFX_OP_WAIT_EVENT, RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT,
+     RGFX_PASS_FLAG_RATE_MAP, RGFX_PASS_FLAG_RT_ARRAY_LENGTH, RGFX_PASS_FLAG_RT_SIZE,
+-    RGFX_PASS_FLAG_SAMPLE_POSITIONS, RGFX_PASS_FLAG_VISIBILITY_RESULT,
++    RGFX_PASS_FLAG_SAMPLE_POSITIONS, RGFX_PASS_FLAG_TILE_SIZE, RGFX_PASS_FLAG_VISIBILITY_RESULT,
+     RGFX_PASS_MAX_SAMPLE_POSITIONS, RGFX_RENDER_PASS_COLOR_OFFSET, RgfxCommandBuffer,
+     RgfxComputePassDesc, RgfxOpEvent, RgfxOpHeader, RgfxOpQueueBarrier, RgfxOpSurfaceUse,
+     RgfxOpVideoPass, RgfxRenderPassColorAttachment, RgfxRenderPassDesc, RgfxRenderPassRateMap,
+-    RgfxRenderPassSamplePositions, RgfxRenderPassVisibility, RgfxSurfaceOrderWait,
+-    RgfxUploadWritten, op_group,
++    RgfxRenderPassSamplePositions, RgfxRenderPassTileSize, RgfxRenderPassVisibility,
++    RgfxSurfaceOrderWait, RgfxUploadWritten, op_group,
+ };
+ use reims_vgpu_graphics::trip;
+ use reims_vgpu_graphics::wire::{
+@@ -4737,8 +4737,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+     /// Builds a `P::RenderPassDescriptor` from an `ENCODER_BEGIN_RENDER` op's body
+     /// (an [`RgfxRenderPassDesc`] then its `color_count`
+     /// [`RgfxRenderPassColorAttachment`] records, then its sample positions, its visibility
+-    /// result buffer and its rasterization rate map where its flags say so), with what the pass's
+-    /// render ops' checks read of it. A body too short faults; a reference to a texture or a buffer the host does not
++    /// result buffer, its rasterization rate map and its tile size where its flags say so), with
++    /// what the pass's render ops' checks read of it. A body too short faults; a reference to a texture or a buffer the host does not
+     /// hold faults through the resolution API; and so do sample positions Metal does not take
+     /// ([`sample_positions_taken`]), of which `makes` answers whether the device makes textures
+     /// of their count, and so does a visibility result type Metal does not define.
+@@ -4871,6 +4871,18 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 rasterization_rate_map: Some(Some(map)),
+                 ..PassSet::default()
+             });
++            off += size_of::<RgfxRenderPassRateMap>();
++        }
++        if desc.flags & RGFX_PASS_FLAG_TILE_SIZE != 0 {
++            let t = body
++                .get(off..off + size_of::<RgfxRenderPassTileSize>())
++                .and_then(|s| RgfxRenderPassTileSize::read_from_bytes(s).ok())
++                .ok_or_else(|| op_fault("ENCODER_BEGIN_RENDER: no whole tile size record"))?;
++            pass.set_pass(&PassSet {
++                tile_width: Some(u64::from(t.width)),
++                tile_height: Some(u64::from(t.height)),
++                ..PassSet::default()
++            });
+         }
+ 
+         if desc.depth.texture_obj_id != 0 {
+@@ -12541,6 +12553,44 @@ mod tests {
+         assert!(dec.build_render_pass(&undefined, |_| true).is_err());
+     }
+ 
++    /// A pass's tile size, after its colour records and its visibility result buffer, is set on
++    /// the platform's pass; a pass whose flag says so but carries no whole record faults. One
++    /// without the flag sets none.
++    #[test]
++    fn a_render_pass_takes_its_tile_size() {
++        use reims_vgpu_vulkan::core::testkit::impls::descriptor::PassModel;
++        let (_p, dec) = setup();
++        let with = |visibility: bool| {
++            let mut body = if visibility {
++                begin_render_with_visibility(2, 0, None)
++            } else {
++                begin_render_body()
++            };
++            let mut head = RgfxRenderPassDesc::read_from_prefix(&body).unwrap().0;
++            head.flags |= RGFX_PASS_FLAG_TILE_SIZE;
++            body[..size_of::<RgfxRenderPassDesc>()].copy_from_slice(head.as_bytes());
++            let tile = RgfxRenderPassTileSize {
++                width: 16,
++                height: 32,
++            };
++            body.extend_from_slice(tile.as_bytes());
++            body
++        };
++        let of = |body: &[u8]| {
++            let (pass, _) = dec.build_render_pass(body, |_| true).unwrap();
++            pass.with_model(|m: &PassModel| (m.tile_width, m.tile_height))
++        };
++        for visibility in [false, true] {
++            assert_eq!(of(&with(visibility)), (Some(16), Some(32)));
++        }
++        assert_eq!(of(&begin_render_body()), (None, None));
++        let whole = with(false);
++        assert!(
++            dec.build_render_pass(&whole[..whole.len() - 4], |_| true)
++                .is_err()
++        );
++    }
++
+     /// A pass's rasterization rate map, after its colour records, its sample positions and its
+     /// visibility result buffer, is set on the platform's pass; a pass whose flag says so but
+     /// carries no whole record faults, and so does one naming no map the host holds.
+diff --git a/docs/graphics-kext/design.md b/docs/graphics-kext/design.md
+index a16046612672ebcc6eb520c649d16c0a5ad80a0b..96c8cc8205bf86b936f027f2a454e426f3efdfef 100644
+--- a/docs/graphics-kext/design.md
++++ b/docs/graphics-kext/design.md
+@@ -2978,7 +2978,9 @@ only where no negotiation can carry it.
+   either way, or a copy of the parameter data into a buffer of the sender's,
+   which the platform writes where the buffer's contents lie before it
+   answers. A render pass names its map after its other records
+-  (`RGFX_PASS_FLAG_RATE_MAP`, `RgfxRenderPassRateMap`). The platform compiles
++  (`RGFX_PASS_FLAG_RATE_MAP`, `RgfxRenderPassRateMap`); only its tile size
++  comes after it (`RGFX_PASS_FLAG_TILE_SIZE`, `RgfxRenderPassTileSize`), where
++  the descriptor sets a `tileWidth` or a `tileHeight`. The platform compiles
+   each map, so its answers and its parameter data are the platform's, and the
+   layer counts it makes maps of are the device info's
+   (`largest_rasterization_rate_map_layer_count`). A host offers it where that
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 86a008c31107c0368296239805dd32024ef20c0a..81802361afed8910e78ab4637a40cc85afdc05f7 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -556,6 +556,16 @@ bool fillRateMap(RgfxEncoder *enc, MTLRenderPassDescriptor *d, RgfxRenderPassRat
+ 	return out->map_obj_id != 0;
+ }
+ 
++/// The tile size of pass `d` (tileWidth, tileHeight); false where its descriptor sets neither, so
++/// it carries none and the host's own stands.
++bool fillTileSize(MTLRenderPassDescriptor *d, RgfxRenderPassTileSize *out)
++{
++	*out = {};
++	out->width = static_cast<uint32_t>(d.tileWidth);
++	out->height = static_cast<uint32_t>(d.tileHeight);
++	return out->width != 0 || out->height != 0;
++}
++
+ /// The size of the target of pass `d`, which Metal's default viewport and scissor rectangle
+ /// cover: the smallest of its attachments (ours, RgfxTexture) at their levels, else its
+ /// renderTargetWidth and renderTargetHeight where it has none.
+@@ -2262,9 +2272,11 @@ enum RgfxStage : unsigned {
+ 	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
+ 	RgfxRenderPassRateMap rateMap;
+ 	const bool mapped = fillRateMap(_encoder, renderPassDescriptor, &rateMap);
++	RgfxRenderPassTileSize tileSize;
++	const bool tiled = fillTileSize(renderPassDescriptor, &tileSize);
+ 	_encoder->beginRenderPass(desc, colors.empty() ? nullptr : colors.data(), count,
+ 	                          programmed ? &positions : nullptr, visible ? &visibility : nullptr,
+-	                          mapped ? &rateMap : nullptr);
++	                          mapped ? &rateMap : nullptr, tiled ? &tileSize : nullptr);
+ 	RgfxRenderCommandEncoder *enc = [[RgfxRenderCommandEncoder alloc] initWithEncoder:_encoder
+ 	                                                                          emitEnd:YES
+ 	                                                                           device:self.device];
+@@ -2409,9 +2421,11 @@ enum RgfxStage : unsigned {
+ 	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
+ 	RgfxRenderPassRateMap rateMap;
+ 	const bool mapped = fillRateMap(_encoder, renderPassDescriptor, &rateMap);
++	RgfxRenderPassTileSize tileSize;
++	const bool tiled = fillTileSize(renderPassDescriptor, &tileSize);
+ 	_encoder->beginRenderPass(desc, colors.empty() ? nullptr : colors.data(), count,
+ 	                          programmed ? &positions : nullptr, visible ? &visibility : nullptr,
+-	                          mapped ? &rateMap : nullptr);
++	                          mapped ? &rateMap : nullptr, tiled ? &tileSize : nullptr);
+ 	RgfxParallelRenderCommandEncoder *enc =
+ 	    [[RgfxParallelRenderCommandEncoder alloc] initWithEncoder:_encoder device:self.device];
+ 	[enc rgfxSetCommandBuffer:self];
+diff --git a/guest/bundle/src/RgfxEncoder.cpp b/guest/bundle/src/RgfxEncoder.cpp
+index 7c6b8a13343b22f3a1255f8b23cd2b0433368132..f04ee455a90562ebc58b19caf5b4672f9be9c02d 100644
+--- a/guest/bundle/src/RgfxEncoder.cpp
++++ b/guest/bundle/src/RgfxEncoder.cpp
+@@ -273,13 +273,15 @@ void RgfxEncoder::beginRenderPass(RgfxRenderPassDesc desc,
+                                   const RgfxRenderPassColorAttachment *colors, uint32_t color_count,
+                                   const RgfxRenderPassSamplePositions *positions,
+                                   const RgfxRenderPassVisibility *visibility,
+-                                  const RgfxRenderPassRateMap *rate_map)
++                                  const RgfxRenderPassRateMap *rate_map,
++                                  const RgfxRenderPassTileSize *tile_size)
+ {
+ 	m_encoderOpen = true;
+ 	desc.color_count = color_count;
+ 	desc.flags &= ~(RGFX_PASS_FLAG_SAMPLE_POSITIONS | RGFX_PASS_FLAG_VISIBILITY_RESULT |
+-	                RGFX_PASS_FLAG_RATE_MAP);
+-	if (positions == nullptr && visibility == nullptr && rate_map == nullptr) {
++	                RGFX_PASS_FLAG_RATE_MAP | RGFX_PASS_FLAG_TILE_SIZE);
++	if (positions == nullptr && visibility == nullptr && rate_map == nullptr &&
++	    tile_size == nullptr) {
+ 		appendArrayOp(RGFX_OP_ENCODER_BEGIN_RENDER, &desc, sizeof(desc), colors, color_count,
+ 		              sizeof(RgfxRenderPassColorAttachment));
+ 		return;
+@@ -290,12 +292,15 @@ void RgfxEncoder::beginRenderPass(RgfxRenderPassDesc desc,
+ 		desc.flags |= RGFX_PASS_FLAG_VISIBILITY_RESULT;
+ 	if (rate_map != nullptr)
+ 		desc.flags |= RGFX_PASS_FLAG_RATE_MAP;
++	if (tile_size != nullptr)
++		desc.flags |= RGFX_PASS_FLAG_TILE_SIZE;
+ 	const size_t colorBytes = static_cast<size_t>(color_count) * sizeof(RgfxRenderPassColorAttachment);
+ 	const size_t positionBytes = positions != nullptr ? sizeof(*positions) : 0;
+ 	const size_t visibilityBytes = visibility != nullptr ? sizeof(*visibility) : 0;
+ 	const size_t rateMapBytes = rate_map != nullptr ? sizeof(*rate_map) : 0;
++	const size_t tileSizeBytes = tile_size != nullptr ? sizeof(*tile_size) : 0;
+ 	const size_t len = RGFX_OP_BODY_OFFSET + sizeof(desc) + colorBytes + positionBytes +
+-	                   visibilityBytes + rateMapBytes;
++	                   visibilityBytes + rateMapBytes + tileSizeBytes;
+ 	uint8_t *at = reserve(len);
+ 	putHeader(at, RGFX_OP_ENCODER_BEGIN_RENDER, len);
+ 	at += RGFX_OP_BODY_OFFSET;
+@@ -312,6 +317,9 @@ void RgfxEncoder::beginRenderPass(RgfxRenderPassDesc desc,
+ 	at += visibilityBytes;
+ 	if (rateMapBytes)
+ 		std::memcpy(at, rate_map, rateMapBytes);
++	at += rateMapBytes;
++	if (tileSizeBytes)
++		std::memcpy(at, tile_size, tileSizeBytes);
+ }
+ 
+ void RgfxEncoder::beginComputePass()
+diff --git a/guest/bundle/src/RgfxEncoder.hpp b/guest/bundle/src/RgfxEncoder.hpp
+index 7846f017150bd66de8bf032d61eb39380e17652a..9dc5faec6ce773c3010cdd5b6c15a63c3c4d712c 100644
+--- a/guest/bundle/src/RgfxEncoder.hpp
++++ b/guest/bundle/src/RgfxEncoder.hpp
+@@ -169,15 +169,17 @@ public:
+ 	/// Opens a render encoder for `desc` and its `color_count`
+ 	/// [`RgfxRenderPassColorAttachment`] records, then the pass's sample positions where
+ 	/// `positions` is not null, then its visibility result buffer where `visibility` is not null,
+-	/// then its rasterization rate map where `rate_map` is not null. `desc.color_count` is set
+-	/// from `color_count`, `RGFX_PASS_FLAG_SAMPLE_POSITIONS` from `positions`,
+-	/// `RGFX_PASS_FLAG_VISIBILITY_RESULT` from `visibility` and `RGFX_PASS_FLAG_RATE_MAP` from
+-	/// `rate_map`, so each always agrees with what follows.
++	/// then its rasterization rate map where `rate_map` is not null, then its tile size where
++	/// `tile_size` is not null. `desc.color_count` is set from `color_count`,
++	/// `RGFX_PASS_FLAG_SAMPLE_POSITIONS` from `positions`, `RGFX_PASS_FLAG_VISIBILITY_RESULT` from
++	/// `visibility`, `RGFX_PASS_FLAG_RATE_MAP` from `rate_map` and `RGFX_PASS_FLAG_TILE_SIZE` from
++	/// `tile_size`, so each always agrees with what follows.
+ 	void beginRenderPass(RgfxRenderPassDesc desc, const RgfxRenderPassColorAttachment *colors,
+ 	                     uint32_t color_count,
+ 	                     const RgfxRenderPassSamplePositions *positions = nullptr,
+ 	                     const RgfxRenderPassVisibility *visibility = nullptr,
+-	                     const RgfxRenderPassRateMap *rate_map = nullptr);
++	                     const RgfxRenderPassRateMap *rate_map = nullptr,
++	                     const RgfxRenderPassTileSize *tile_size = nullptr);
+ 	/// Opens a compute encoder for Metal's default pass (empty body).
+ 	void beginComputePass();
+ 	/// Opens a compute encoder whose pass sets `MTLDispatchType` `dispatch_type`.
+diff --git a/guest/bundle/tests/protocol_tests.mm b/guest/bundle/tests/protocol_tests.mm
+index 9fe148e2e3f6c00c9cdd8bb5ec56aa452a88a579..b3bddcdd5e9fd95b56521bd92b8d38ec4eda143a 100644
+--- a/guest/bundle/tests/protocol_tests.mm
++++ b/guest/bundle/tests/protocol_tests.mm
+@@ -2023,7 +2023,24 @@ void test_render_tile_size()
+ 	[chosen endEncoding];
+ 	[cb commit];
+ 	uint64_t seqno = 0;
+-	(void)fx.nextOps(&seqno);
++	std::vector<Op> ops = fx.nextOps(&seqno);
++	const size_t at = RGFX_RENDER_PASS_COLOR_OFFSET + sizeof(RgfxRenderPassColorAttachment);
++	// The host's tile dispatches divide the pass by it, so both passes that set one carry it.
++	for (int nth = 0; nth < 2; nth++) {
++		const Op *sized = findOp(ops, RGFX_OP_ENCODER_BEGIN_RENDER, nth);
++		CHECK(sized != nullptr);
++		if (sized == nullptr)
++			continue;
++		CHECK(sized->as<RgfxRenderPassDesc>().flags == RGFX_PASS_FLAG_TILE_SIZE);
++		CHECK(sized->body.size() == at + sizeof(RgfxRenderPassTileSize));
++		if (sized->body.size() != at + sizeof(RgfxRenderPassTileSize))
++			continue;
++		RgfxRenderPassTileSize size = {};
++		std::memcpy(&size, sized->body.data() + at, sizeof(size));
++		CHECK(size.width == 16 && size.height == 32);
++	}
++	const Op *plain = findOp(ops, RGFX_OP_ENCODER_BEGIN_RENDER, 2);
++	CHECK(plain != nullptr && plain->body.size() == at && plain->as<RgfxRenderPassDesc>().flags == 0);
+ 	fx.complete(cb, seqno);
+ 	} // @autoreleasepool
+ }

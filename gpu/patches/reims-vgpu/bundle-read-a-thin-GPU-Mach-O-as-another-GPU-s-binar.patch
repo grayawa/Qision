@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:41:19 +0800
+Subject: [PATCH] bundle: read a thin GPU Mach-O as another GPU's binary
+ archive
+
+A framework's precompiled pipelines can be a thin 64-bit Mach-O of the
+GPU CPU type (0x01000013) rather than a fat file: visionOS 27.3's
+FusedDepthArchive.metallib is one. Metal makes an archive of no keys of
+it, whatever its subtype or load commands, and calls a Mach-O of another
+CPU type an invalid format (measured on an Apple M6, macOS 27). The
+bundle called it an invalid format, so newBinaryArchiveWithDescriptor
+answered nil and FusedDepth asserted ("Failed creating archive"), which
+ended visionOS's backboardd at its renderer's setup.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxBinaryArchiveFile.cpp | 26 ++++++++++++++++++++--
+ guest/bundle/src/RgfxBinaryArchiveFile.hpp |  4 ++--
+ guest/bundle/tests/archive_tests.mm        | 15 +++++++++++++
+ 3 files changed, 41 insertions(+), 4 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxBinaryArchiveFile.cpp b/guest/bundle/src/RgfxBinaryArchiveFile.cpp
+index 63001abbb466acab86435f4d7fa31fde99894905..de4fddccf8c6556d8e8e12c25e3b1826b22c978b 100644
+--- a/guest/bundle/src/RgfxBinaryArchiveFile.cpp
++++ b/guest/bundle/src/RgfxBinaryArchiveFile.cpp
+@@ -67,6 +67,27 @@ bool metalArchive(const uint8_t *bytes, size_t length)
+ 	return true;
+ }
+ 
++// Metal's archive of one slice: a thin 64-bit Mach-O (magic 0xfeedfacf, little-endian) of the GPU
++// CPU type 0x01000013, as frameworks ship their precompiled pipelines (visionOS 27.3's
++// FusedDepthArchive.metallib). Metal makes an archive of no keys of one whatever its subtype or
++// load commands, from 28 bytes of it up, and calls a Mach-O of another CPU type (arm64) or of
++// none "an invalid format" (Apple M6, macOS 27: a thin GPU file, its subtype changed, its
++// sizeofcmds past the end, cut to its header, and a header of zeros past the CPU type each
++// an archive with no error; arm64's CPU type and a CPU type of 0, invalid).
++constexpr uint32_t kThinMagic64 = 0xfeedfacf;
++constexpr uint32_t kGpuCpuType = 0x01000013;
++
++uint32_t le32(const uint8_t *p)
++{
++	return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
++}
++
++// Whether the bytes are a thin Mach-O of the GPU CPU type.
++bool thinGpuSlice(const uint8_t *bytes, size_t length)
++{
++	return length >= 8 && le32(bytes) == kThinMagic64 && le32(bytes + 4) == kGpuCpuType;
++}
++
+ // Whether the bytes are a whole .metallib: its magic, and the file size its header states (at
+ // 0x10) theirs. Both x86 Macs' Metal makes an archive of one (AMD 5300M and Intel 630, macOS
+ // 26.7.1: oracle_bundle archive.metallib), which holds no slice of this device's.
+@@ -114,8 +135,9 @@ RgfxArchiveFileKind rgfxReadArchiveFile(const uint8_t *bytes, size_t length,
+ 		sections = std::move(read);
+ 		return RgfxArchiveFileKind::Ours;
+ 	}
+-	return metalArchive(bytes, length) || wholeMetallib(bytes, length) ? RgfxArchiveFileKind::Metal
+-	                                                                   : RgfxArchiveFileKind::Invalid;
++	return metalArchive(bytes, length) || thinGpuSlice(bytes, length) || wholeMetallib(bytes, length)
++	           ? RgfxArchiveFileKind::Metal
++	           : RgfxArchiveFileKind::Invalid;
+ }
+ 
+ std::vector<uint8_t> rgfxWriteArchiveFile(const std::vector<RgfxArchiveSection> &sections)
+diff --git a/guest/bundle/src/RgfxBinaryArchiveFile.hpp b/guest/bundle/src/RgfxBinaryArchiveFile.hpp
+index 2232944826b6fdaac1b16c93c10dd5c9c06f6eaa..0b02874bb7b4c3a06427a11acfcd73b35004143f 100644
+--- a/guest/bundle/src/RgfxBinaryArchiveFile.hpp
++++ b/guest/bundle/src/RgfxBinaryArchiveFile.hpp
+@@ -75,8 +75,8 @@ enum class RgfxArchiveFileKind {
+ 	/// This device's format: its sections were read.
+ 	Ours,
+ 	/// A Metal archive (a fat file of GPU slices, magic 0xcbfebabe or 0xcafebabe, at least one
+-	/// slice and each inside the file), or a whole .metallib, which Metal makes an archive of:
+-	/// none of its slices is this device's.
++	/// slice and each inside the file, or a thin Mach-O of the GPU CPU type), or a whole
++	/// .metallib, which Metal makes an archive of: none of its slices is this device's.
+ 	Metal,
+ 	/// Neither, or one cut short: Metal's "has an invalid format".
+ 	Invalid,
+diff --git a/guest/bundle/tests/archive_tests.mm b/guest/bundle/tests/archive_tests.mm
+index 3da9ef9a6f55d153aeae44f2a341f217e4074b59..83f9906547889231694c19e3fd694825c75ce03b 100644
+--- a/guest/bundle/tests/archive_tests.mm
++++ b/guest/bundle/tests/archive_tests.mm
+@@ -323,6 +323,21 @@ void test_archive_files()
+ 	CHECK(universal.keys.count == 0);
+ 	CHECK(isMiss([RgfxBinaryArchive rgfxMissOfComputePipeline:compute(function(@"a"), @[ universal ])],
+ 	             @"a", @"compute"));
++	// So is a thin Mach-O of the GPU CPU type (a framework's archive of one slice), whatever
++	// follows its CPU type; a Mach-O of another CPU type (arm64's) is no archive.
++	std::vector<uint8_t> thin = {0xcf, 0xfa, 0xed, 0xfe, 0x13, 0, 0, 1, 0x92, 1, 0, 0, 0xd, 0};
++	thin.resize(28);
++	[[NSData dataWithBytes:thin.data() length:thin.size()] writeToURL:at(@"thin.bin") atomically:NO];
++	RgfxBinaryArchive *slice = archive(at(@"thin.bin"), @"arch_a", &e);
++	CHECK(slice != nil && e == nil);
++	CHECK(slice.keys.count == 0);
++	CHECK(isMiss([RgfxBinaryArchive rgfxMissOfComputePipeline:compute(function(@"a"), @[ slice ])],
++	             @"a", @"compute"));
++	std::vector<uint8_t> arm64 = thin;
++	arm64[4] = 0xc;
++	[[NSData dataWithBytes:arm64.data() length:arm64.size()] writeToURL:at(@"arm64.bin") atomically:NO];
++	CHECK(archive(at(@"arm64.bin"), @"arch_a", &e) == nil);
++	CHECK(e.code == MTLBinaryArchiveErrorInvalidFile);
+ 	// Cut short, it is no archive.
+ 	[[NSData dataWithBytes:fat.data() length:fat.size() - 2] writeToURL:at(@"cut.bin") atomically:NO];
+ 	CHECK(archive(at(@"cut.bin"), @"arch_a", &e) == nil);

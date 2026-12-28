@@ -1,0 +1,472 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:36:18 +0800
+Subject: [PATCH] Name refused bindings and outstanding GPU work
+
+The system can kill a wedged GPU process before a device-lost callback. Use the existing gauge thread and in-flight lists to report outstanding work once per delayed oldest commit. Track the pipeline endpoints with the existing encoder names. Take no driver locks and do no per-draw logging.
+
+Also identify the guest command, pipeline and resource when the runtime refuses a shader address. Cover the report timing and a refused dispatch followed by a corrected one on lavapipe.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../src/rt_platform/buffer.rs                 |   1 +
+ .../src/rt_platform/command.rs                |   5 +-
+ .../src/rt_platform/compute.rs                |  43 +++++
+ .../src/rt_platform/device.rs                 |   1 +
+ .../src/rt_platform/fault.rs                  | 170 +++++++++++++++++-
+ .../src/rt_platform/gauge_log.rs              |  19 +-
+ .../src/rt_platform/render.rs                 |  12 ++
+ 7 files changed, 245 insertions(+), 6 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index dcc53849f750ba6e08a8a3659e0e40cdfd670193..44235dc4e295b8d8cbb41a68bc8eb46aab12b19c 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -736,6 +736,7 @@ impl RtBuffer {
+         crate::answer::count_kind(count);
+         let most = DEFERRED_FOR_MOST_NS[made_for].fetch_max(took, Ordering::Relaxed);
+         crate::answer::count_kind_by(most_code, took.saturating_sub(most));
++        made.set_tag(self.named.id());
+         Some(self.rt.get_or_init(|| made))
+     }
+ 
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index ffb499cebc3f9f9babc3b08965c1e838955d0f03..c52823969721b8d948af40f765efeda37bf36ea5 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -1046,6 +1046,7 @@ impl RtCommandBuffer {
+                     let _ = part.escapes.set(escapes.clone());
+                 }
+                 if let Some(work) = self.failure.work.get() {
++                    part.kept.encoded().identify(work.cb());
+                     let _ = part.failure.work.set(Arc::clone(work));
+                 }
+                 Some(RtObj::new(part))
+@@ -1977,7 +1978,9 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+     /// part cut from it, as in flight at its device's loss (the module's docs, "A lost device's
+     /// line"); the first named alone is kept.
+     fn names_work(&self, names: &Arc<WorkNames>) {
+-        let _ = self.failure.work.set(Arc::clone(names));
++        if self.failure.work.set(Arc::clone(names)).is_ok() {
++            self.kept.encoded().identify(names.cb());
++        }
+     }
+ }
+ 
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+index a772e504e672cdd9153199b6af460004fcb3de79..efea4af817ad303e46e3ee85e43ffb2682d09eb1 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+@@ -315,6 +315,9 @@ impl RtComputeEncoder {
+                     return Ok(());
+                 };
+                 e.set_compute_pipeline_state(state.rt())?;
++                if let Some(names) = open.naming.names() {
++                    names.pipeline(state.rt().tag());
++                }
+                 let id = state.id();
+                 if *pipeline != Some(id) {
+                     self.kept.keep(id, || Box::new(state.clone_ref()));
+@@ -636,6 +639,11 @@ impl RtObj<RtComputeEncoder> {
+             }
+         }
+         let stopped = self.command(&mut open, cmd).err();
++        if let Some(stop) = &stopped
++            && let Some(names) = open.naming.names()
++        {
++            self.kept.encoded().refused(names, stop);
++        }
+         let functions = match (&stopped, &open.kernel) {
+             (Some(Stop::Rt(_) | Stop::Unbuilt(_)), Some(kernel)) if dispatch => {
+                 vec![("kernel", kernel.clone())]
+@@ -893,6 +901,41 @@ mod tests {
+         assert_eq!(words(&once, 4), [8, 9, 10, 11]);
+         assert_eq!(words(&twice, 4), [9, 10, 11, 12]);
+ 
++        // A binding that would wrap to address zero is refused at the dispatch.
++        // Only submit once the refusal is certain and the binding has been repaired.
++        {
++            use crate::core::platform::command::WorkNames;
++            use crate::rt_platform::fault;
++            let src = holding(&[40]);
++            let dst = buffer(4);
++            let kernel = state(ADD, "add_one");
++            fault::name_compute_pipeline(&kernel, 0x23);
++            fault::name_buffer(&src, 0x25);
++            let cb = queue.command_buffer(on).unwrap().unwrap();
++            cb.names_work(&std::sync::Arc::new(WorkNames::new(0x11)));
++            let encoder = cb.compute_encoder(on).unwrap().unwrap();
++            let record = |cmd| assert_eq!(encoder.encode(on, cmd), Ok(Encoded::RECORDED));
++            record(ComputeCmd::SetComputePipelineState {
++                state: Some(&kernel),
++            });
++            let buffers = [Some(&dst), Some(&src)];
++            record(bind(&buffers));
++            record(ComputeCmd::SetBufferOffset {
++                index: 1,
++                offset: src.gpu_address().wrapping_neg(),
++            });
++            assert_eq!(encoder.encode(on, threads(1)), Ok(Encoded::REFUSED));
++            record(ComputeCmd::SetBufferOffset {
++                index: 1,
++                offset: 0,
++            });
++            record(threads(1));
++            record(ComputeCmd::EndEncoding);
++            assert_eq!(cb.commit(on), Ok(()));
++            assert_eq!(cb.wait_until_completed(on), Ok(()));
++            assert_eq!(words(&dst, 1), [41]);
++        }
++
+         // Concurrent, ordered at its barrier.
+         let concurrent = ComputePassDesc {
+             dispatch_type: Some(1),
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 4d4cfe87180263c1cf96ec53906081088e6a4972..00a401544230f1566fca50b22aea19c0d88c5120 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -2861,6 +2861,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+     };
+     let watch = super::fault::FaultWatch::new(allocations, known.clone(), recent);
+     let loss = Arc::new(DeviceLoss::watching(gpu, watch).on_adapter(host_gpu.luid));
++    super::gauge_log::watch(loss.flights());
+     let order = || Arc::clone(loss.flights());
+     let stage_fills = Arc::new(super::stage::fills(device.clone(), uuid));
+     Ok(RtObj::new(RtDevice {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs b/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
+index 175f412233e2c0d52bd21c96e713ac0600d41ca3..cc1487ac2af4d720a1fc96e78be4317df32912c5 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
+@@ -744,12 +744,18 @@ impl Named {
+ /// Tells `buffer` the guest's id `id`, under which a decoder's table stores it ([`Named`]).
+ pub fn name_buffer(buffer: &RtObj<RtBuffer>, id: u64) {
+     buffer.named().name_id(id);
++    if let Some(made) = buffer.made_rt() {
++        made.set_tag(id);
++    }
+ }
+ 
+ /// Tells `buffer` that it is the `Shared` buffer over the CPU copy of the two-copy `Managed`
+ /// texture `id`, which a decoder's table stores under that id ([`Named`]).
+ pub fn name_managed_copy(buffer: &RtObj<RtBuffer>, id: u64) {
+     buffer.named().name_copy(id);
++    if let Some(made) = buffer.made_rt() {
++        made.set_tag(id);
++    }
+ }
+ 
+ /// Tells `texture` the guest's id `id`, under which a decoder's table stores it ([`Named`]).
+@@ -1184,6 +1190,9 @@ pub struct Operands {
+ pub struct EncoderNames {
+     /// Its kind.
+     pub kind: EncoderKind,
++    /// First and last render or compute pipeline tags, and the last tile tag.
++    /// The tile state is independent of the state used for draws.
++    pub(super) pipelines: [u64; 3],
+     /// A render encoder's pass's attachments: each one's point and its texture's name.
+     pub attachments: Vec<(Point, Name)>,
+     /// The heaps its `useHeap:` calls declare.
+@@ -1204,6 +1213,7 @@ impl EncoderNames {
+     pub fn new(kind: EncoderKind) -> EncoderNames {
+         EncoderNames {
+             kind,
++            pipelines: [0; 3],
+             attachments: Vec::new(),
+             heaps: Ids::default(),
+             declared_buffers: Ids::default(),
+@@ -1213,6 +1223,23 @@ impl EncoderNames {
+         }
+     }
+ 
++    pub(super) fn pipeline(&mut self, tag: u64) {
++        if self.pipelines[0] == 0 {
++            self.pipelines[0] = tag;
++        }
++        self.pipelines[1] = tag;
++    }
++
++    fn detail(&self, index: usize) -> String {
++        let [first, last, tile] = self.pipelines;
++        format!(
++            "encoder={index} {} pipeline-first={first:#x} pipeline-last={last:#x} tile={tile:#x} attachments=[{}] buffers=[{}]",
++            self.kind.name(),
++            attachments_text(&self.attachments),
++            self.bound_buffers.text()
++        )
++    }
++
+     /// It, naming its operands from now on where `operands`: an encoder of a command buffer of
+     /// the host's own.
+     pub fn naming_operands(mut self, operands: bool) -> EncoderNames {
+@@ -1275,17 +1302,57 @@ fn attachments_text(attachments: &[(Point, Name)]) -> String {
+ /// ([`Naming`]), and the commit takes them ([`Flight`]). A handle: its clones, which its encoders
+ /// hold, are the same list.
+ #[derive(Clone, Default)]
+-pub struct Encoded(Arc<Mutex<Vec<EncoderNames>>>);
++pub struct Encoded(Arc<Recording>);
++
++#[derive(Default)]
++struct Recording {
++    cb: AtomicU64,
++    names: Mutex<Vec<EncoderNames>>,
++}
+ 
+ impl Encoded {
++    /// The runtime tag is only set at commit. A refused draw needs the ID earlier.
++    pub(super) fn identify(&self, cb: u64) {
++        self.0.cb.store(cb, Ordering::Relaxed);
++    }
++
++    fn invalid_line(&self, names: &EncoderNames, error: &rt::Error) -> String {
++        let cb = self.0.cb.load(Ordering::Relaxed);
++        let index = self.0.names.lock().len();
++        format!(
++            "reims-vgpu: rejected address cb={cb:#x} {}: {error}\n",
++            names.detail(index)
++        )
++    }
++
++    pub(super) fn refused(&self, names: &EncoderNames, stop: &super::blit::Stop) {
++        let super::blit::Stop::Rt(
++            error @ rt::Error::Refused(rt::Refusal::InvalidBufferAddress { .. }),
++        ) = stop
++        else {
++            return;
++        };
++        // Bound the noise even if the same broken draw repeats every frame.
++        static LEFT: AtomicU32 = AtomicU32::new(16);
++        if LEFT
++            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
++            .is_ok()
++        {
++            let _ = std::io::Write::write_all(
++                &mut std::io::stderr(),
++                self.invalid_line(names, error).as_bytes(),
++            );
++        }
++    }
++
+     /// Adds an encoder's names: one push under the list's lock.
+     pub fn push(&self, names: EncoderNames) {
+-        self.0.lock().push(names);
++        self.0.names.lock().push(names);
+     }
+ 
+     /// The names so far, taken.
+     pub fn take(&self) -> Vec<EncoderNames> {
+-        std::mem::take(&mut *self.0.lock())
++        std::mem::take(&mut *self.0.names.lock())
+     }
+ }
+ 
+@@ -1512,6 +1579,8 @@ impl Flight {
+ /// refused its commit ([`Flights::settled`]), which a settle waits for ([`Flights::settle`]).
+ #[derive(Default)]
+ pub struct Flights {
++    /// Oldest commit already reported by the periodic look.
++    reported: AtomicU64,
+     /// The number of the last command buffer committed, and those committed and not complete.
+     list: Mutex<(u64, BTreeMap<u64, Flight>)>,
+     /// The platform's command buffers committed and not settled, by number.
+@@ -1709,6 +1778,52 @@ impl Flights {
+         self.len() == 0
+     }
+ 
++    /// A long outstanding commit can also be waiting for a guest event. Report
++    /// candidates, without calling the driver, waiting on it or declaring loss.
++    pub(super) fn pending_report(&self, now: u64) -> Option<String> {
++        use std::fmt::Write as _;
++        let flights = self.list.lock();
++        let (&number, front) = flights.1.first_key_value()?;
++        if now.saturating_sub(front.committed) < 2_000_000_000
++            || self.reported.swap(number, Ordering::Relaxed) == number
++        {
++            return None;
++        }
++        let mut out = format!(
++            "reims-vgpu: pending GPU work at {} s, {} outstanding, oldest first\n",
++            seconds(now),
++            flights.1.len()
++        );
++        for (id, flight) in flights.1.iter().take(FLIGHTS_LISTED) {
++            let _ = writeln!(
++                out,
++                "  #{id} {} age={} s encoders={}",
++                flight.who(),
++                seconds(now.saturating_sub(flight.committed)),
++                flight.encoders.len()
++            );
++            // Keep both ends of a large command buffer. Driver work can be
++            // ahead of the first commit that has not run its completion handler.
++            let len = flight.encoders.len();
++            for (i, names) in flight
++                .encoders
++                .iter()
++                .enumerate()
++                .take(PASSES_LISTED)
++                .chain(
++                    flight
++                        .encoders
++                        .iter()
++                        .enumerate()
++                        .skip(len.saturating_sub(PASSES_LISTED).max(PASSES_LISTED)),
++                )
++            {
++                let _ = writeln!(out, "    {}", names.detail(i));
++            }
++        }
++        Some(out)
++    }
++
+     /// The lines of the device on `gpu` lost at `loss`, on the wall clock, each with its own `\n`
+     /// (the module's docs, "The command buffers in flight"): the command buffers committed and
+     /// not complete, the oldest first, and then, where there is one, what the oldest's encoders
+@@ -3059,6 +3174,55 @@ mod tests {
+         assert!(encoded.take().is_empty());
+     }
+ 
++    #[test]
++    fn pending_work_is_reported_once_before_device_loss() {
++        let flights = Flights::default();
++        let mut render = EncoderNames::new(EncoderKind::Render);
++        render.pipeline(0x23);
++        render.pipeline(0x24);
++        render.bound_buffers.add(0x25);
++        render.attachments.push((Point::Depth, Name::of_id(0x26)));
++        let recording = Encoded::default();
++        recording.identify(0x11);
++        recording.push(EncoderNames::new(EncoderKind::Blit));
++        let error = rt::Error::Refused(rt::Refusal::InvalidBufferAddress {
++            tag: 0x25,
++            stage: rt::Stage::Vertex,
++            index: 7,
++            base: 16,
++            offset: 16u64.wrapping_neg(),
++        });
++        let rejected = recording.invalid_line(&render, &error);
++        assert!(rejected.contains("cb=0x11 encoder=1 render"));
++        assert!(rejected.contains("pipeline-last=0x24"));
++        assert!(rejected.contains("Vertex buffer 7 has invalid address 0x10 + 0xfffffffffffffff0"));
++        recording.push(render);
++        let add = |cb| {
++            flights.add(Flight {
++                cb: Some(cb),
++                part: None,
++                by: CommittedBy::Platform,
++                committed: LOSS,
++                encoders: recording.take(),
++            })
++        };
++        let first = add(0x11);
++        let second = add(0x12);
++        assert!(flights.pending_report(LOSS + 1999 * MS).is_none());
++        let report = flights.pending_report(LOSS + 2000 * MS).unwrap();
++        assert!(report.contains("command buffer 0x11"));
++        assert!(report.contains("encoder=1 render pipeline-first=0x23 pipeline-last=0x24"));
++        assert!(report.contains("depth texture 0x26"));
++        assert!(report.contains("buffers=[0x25]"));
++        assert!(flights.pending_report(LOSS + 7000 * MS).is_none());
++        flights.remove(first);
++        let report = flights.pending_report(LOSS + 7000 * MS).unwrap();
++        assert!(!report.contains("command buffer 0x11"));
++        assert!(report.contains("command buffer 0x12"));
++        flights.remove(second);
++        assert!(flights.pending_report(LOSS + 8000 * MS).is_none());
++    }
++
+     /// The command buffers committed and not complete at a loss are listed the oldest first, each
+     /// by the guest's id and its context, or as the host's own, with its commit's time against the
+     /// loss and its encoders' kinds in order; the oldest's line names its passes' attachments by
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs b/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs
+index 3e2aa360083f7ac15acd45ebef15926d8f3ed5d8..f0ddfe388c35eb18d859e3faff87a402202d9193 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs
+@@ -71,11 +71,20 @@
+ //!   same high-water read only at the takes of Private blocks, which the peak's reads include, so
+ //!   never above the peak's `private_allocation_bytes`.
+ 
+-use std::sync::Once;
++use std::sync::{Arc, Once, Weak};
+ use std::time::Duration;
+ 
+ use metal2vulkan_runtime as rt;
+ 
++// The system may kill the process before Vulkan reports a device loss. Look at
++// the latest device alongside its gauges, without keeping the device alive.
++static WATCH: crate::core::sync::Mutex<Weak<super::fault::Flights>> =
++    crate::core::sync::Mutex::new(Weak::new());
++
++pub(super) fn watch(flights: &Arc<super::fault::Flights>) {
++    *WATCH.lock() = Arc::downgrade(flights);
++}
++
+ /// The log target of the lines, at debug, which [`start`] asks the log for.
+ pub(crate) const TARGET: &str = "reims_vgpu::rt_gauges";
+ 
+@@ -231,6 +240,12 @@ impl Looks {
+     /// line's highest, whatever the log; then, where `logs`, the completed handlers' line, the
+     /// gauges' line, the idle frees' line and the Private peak's line, each where it changed.
+     fn look(&mut self, logs: bool) {
++        let flights = WATCH.lock().upgrade();
++        if let Some(flights) = flights
++            && let Some(line) = flights.pending_report(super::fault::wall_now())
++        {
++            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
++        }
+         let gauges = super::device::gauges();
+         if let Some(gauges) = &gauges {
+             super::device::note_gauges(gauges);
+@@ -265,7 +280,7 @@ impl Looks {
+ }
+ 
+ /// Starts the thread that looks at the gauges (the module docs), once a process, whatever the
+-/// log: each [`PERIOD`] a look, which writes its lines only where [`logs`].
++/// log. Each [`PERIOD`] check for pending work and write gauges only where [`logs`].
+ pub(super) fn start() {
+     static STARTED: Once = Once::new();
+     STARTED.call_once(|| {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index d208b2d3304092c2b9dc466db7163a33574503ac..f04e72992b8f08f80404155a0061c88b7f1a60e2 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -857,6 +857,9 @@ impl RtRenderEncoder {
+                 // The encoder keeps its tile dispatches' state beside its draws', as Metal's does.
+                 if let Some(tile) = state.tile() {
+                     e.set_tile_render_pipeline_state(tile)?;
++                    if let Some(names) = open.naming.names() {
++                        names.pipelines[2] = tile.tag();
++                    }
+                     seen.tile = Some(state.clone_ref());
+                     self.kept.keep(state.id(), || Box::new(state.clone_ref()));
+                     return Ok(());
+@@ -865,6 +868,9 @@ impl RtRenderEncoder {
+                     return Ok(());
+                 };
+                 e.set_render_pipeline_state(drawn)?;
++                if let Some(names) = open.naming.names() {
++                    names.pipeline(drawn.tag());
++                }
+                 let id = state.id();
+                 if *pipeline != Some(id) {
+                     // The first copied buffer may be created after the pipeline was set.
+@@ -1701,6 +1707,7 @@ impl RtObj<RtRenderEncoder> {
+                 draw.vertex_count,
+             ) {
+                 let sel = draw.primitives().selector();
++                self.kept.encoded().refused(names, &stop);
+                 let (ran, primitive) = (seen.state.as_ref(), Some(draw.primitive_type));
+                 let functions = self.refusal_functions(seen, sel, &stop, ran, primitive, None);
+                 drop(open);
+@@ -1739,6 +1746,11 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
+             }
+             let refused = (self.command(&mut open, cmd).err())
+                 .map(|stop| (self.refusal(&open.seen, &cmd, &stop), stop));
++            if let Some((_, stop)) = &refused
++                && let Some(names) = open.naming.names()
++            {
++                self.kept.encoded().refused(names, stop);
++            }
+             if ending && let Some(e) = open.rt.take() {
+                 e.end_encoding();
+                 if let Some(dump) = open.dump.take() {

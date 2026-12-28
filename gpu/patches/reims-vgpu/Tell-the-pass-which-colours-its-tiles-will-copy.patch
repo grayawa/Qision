@@ -1,0 +1,323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 23:06:31 +0800
+Subject: [PATCH] Tell the pass which colours its tiles will copy
+
+By the first tile dispatch it is too late to replace a transient
+attachment without losing pixels. Track the tile binding alongside
+the raster binding during the existing scan. Collect colour slots
+only at dispatch and keep scanning after an unbounded draw.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../src/core/platform/descriptor.rs           |  2 +
+ .../src/core/platform/resource.rs             |  4 ++
+ .../src/rt_platform/descriptor.rs             |  7 ++
+ .../src/rt_platform/render_pipeline.rs        |  4 ++
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 70 ++++++++++++++-----
+ .../reims-vgpu/src/graphics/decode/render.rs  | 12 ++--
+ 6 files changed, 78 insertions(+), 21 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
+index b85f1c39bcca811472ceecb6c7454c53648e24fb..43072b99f309afe44a9ccad870d862557ca5064b 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
+@@ -89,6 +89,8 @@ pub trait RenderPassDescriptor<P: Platform>: Handle {
+     /// (`[[color(n)]]`), so a Vulkan backend that defers two-subpass own-inputs setup can open
+     /// directly in its own-inputs form without a mid-pass upgrade.
+     fn set_prefer_own_inputs(&self, _prefer: bool) {}
++    /// Colour slots a tile dispatch in this pass will need to copy.
++    fn set_tile_colors(&self, _colors: u8) {}
+     /// Vulkan hint: every draw of the pass clears whole pixels
+     /// ([`RenderPipeline::clears`](super::resource::RenderPipeline::clears)), so a Vulkan backend
+     /// may render a pass of several samples at one, into its resolve textures.
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index 31aa2006d21be873e022e5b0bdb7453f4986b081..5994fc0d486626f6c164374b7547ad9ac914a2d1 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -711,6 +711,10 @@ pub trait RenderPipeline<P: Platform>: Handle {
+     fn uses_own_inputs(&self) -> bool {
+         false
+     }
++    /// Colour slots staged by a tile dispatch. A raster pipeline leaves the tile binding alone.
++    fn tile_colors(&self) -> Option<u8> {
++        None
++    }
+     /// No Metal counterpart: whether the pipeline is one whose draws clear: each covers its whole
+     /// target, gives every sample of it one colour and one depth, and passes its depth and stencil
+     /// tests. `false` where the platform does not know.
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+index 0e0da647c94fcdf8593bafaeebb0d15eab6df5a1..f26eaaf42d689ef1dddcca0a7c7784661e5b8973 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+@@ -417,6 +417,7 @@ struct Pass {
+     render_area_hint: Option<[u32; 4]>,
+     /// Optional Vulkan hint that a draw in this pass reads a colour attachment in place.
+     prefer_own_inputs: bool,
++    tile_colors: u8,
+     /// Vulkan hint that every draw of the pass clears whole pixels.
+     whole_pixels: bool,
+     /// The one layer of a layered pass this one draws, and that pass's layers.
+@@ -451,6 +452,7 @@ impl Default for Pass {
+             visibility_result_type: VISIBILITY_RESET,
+             render_area_hint: None,
+             prefer_own_inputs: false,
++            tile_colors: 0,
+             whole_pixels: false,
+             drawn_layer: None,
+         }
+@@ -548,6 +550,7 @@ impl PassFields {
+         };
+         out.render_area_hint = pass.render_area_hint;
+         out.prefer_own_inputs = pass.prefer_own_inputs;
++        out.tile_colors = pass.tile_colors;
+         out.whole_pixels = pass.whole_pixels;
+         out.drawn_layer = pass.drawn_layer;
+         Ok(out)
+@@ -818,6 +821,10 @@ impl RenderPassDescriptor<RtPlatform> for RtObj<PassFields> {
+         self.lock().prefer_own_inputs = prefer;
+     }
+ 
++    fn set_tile_colors(&self, colors: u8) {
++        self.lock().tile_colors = colors;
++    }
++
+     fn set_whole_pixels(&self, whole: bool) {
+         self.lock().whole_pixels = whole;
+     }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index d9c1024fd19ae43180a5cc61bbae4b3d7465a33f..32dfaba89738349b38998c6992c38eeab28306e3 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -806,6 +806,10 @@ impl RenderPipeline<RtPlatform> for RtObj<RtRenderPipeline> {
+         (self.rt()).is_some_and(|state| state.uses_own_inputs())
+     }
+ 
++    fn tile_colors(&self) -> Option<u8> {
++        self.tile().map(rt::TileRenderPipelineState::staged_colors)
++    }
++
+     fn clears(&self) -> bool {
+         self.clears
+     }
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 2846581d9f5a7d4a6fd00fb2ae1543321416674b..fe11a3ced7f4bc14e425efc95427e6a306975ae5 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -4621,11 +4621,14 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     self.get_render_pipeline(id)
+                         .ok()
+                         .flatten()
+-                        .is_some_and(|p| p.uses_own_inputs())
++                        .map_or((false, None), |p| (p.uses_own_inputs(), p.tile_colors()))
+                 });
+                 if let Some(hint) = hints.render_area {
+                     pass.set_render_area_hint(hint);
+                 }
++                if hints.tile_colors != 0 {
++                    pass.set_tile_colors(hints.tile_colors);
++                }
+                 if hints.prefer_own_inputs {
+                     pass.set_prefer_own_inputs(true);
+                 }
+@@ -5095,6 +5098,7 @@ fn unknown_op(tag: u16) -> Raise {
+ struct RenderPassHints {
+     render_area: Option<[u32; 4]>,
+     prefer_own_inputs: bool,
++    tile_colors: u8,
+ }
+ 
+ /// Whether the pass whose ops `ops` begins with (what follows its `ENCODER_BEGIN_RENDER`) draws
+@@ -5111,6 +5115,7 @@ fn clears_alone(mut ops: &[u8], mut pipeline_clears: impl FnMut(u64) -> bool) ->
+                 render::PassOp::SetPipeline(id) => clears = pipeline_clears(id),
+                 render::PassOp::Draw if clears => drawn = true,
+                 render::PassOp::Draw
++                | render::PassOp::Tile
+                 | render::PassOp::UnboundedDraw
+                 | render::PassOp::Unbounded => return false,
+                 render::PassOp::SetScissor(_) | render::PassOp::Other => {}
+@@ -5128,22 +5133,25 @@ fn clears_alone(mut ops: &[u8], mut pipeline_clears: impl FnMut(u64) -> bool) ->
+ ///   rect(s), or `None` if any draw uses the default (unset) scissor, if the pass has no draws
+ ///   with a non-empty scissor, if any tile dispatch, ICB, deferred resolve/store-action change,
+ ///   unexpected non-render op, or malformed/unterminated stream is encountered.
+-/// - `prefer_own_inputs`: whether any draw runs with a pipeline whose `pipeline_uses_own_inputs`
+-///   reports static colour-attachment in-place reads (`[[color(n)]]`).
++/// - `prefer_own_inputs`: whether any draw reads colour attachments in place.
++/// - `tile_colors`: union of colour slots actually dispatched, even after an unbounded draw.
+ fn render_pass_hints(
+     mut ops: &[u8],
+-    mut pipeline_uses_own_inputs: impl FnMut(u64) -> bool,
++    mut pipeline: impl FnMut(u64) -> (bool, Option<u8>),
+ ) -> RenderPassHints {
+     let mut scissor_valid = true;
+     let mut current_scissor: Option<Option<[u32; 4]>> = None;
+     let mut bounds: Option<[u32; 4]> = None;
+     let mut pipeline_fetches = false;
+     let mut prefer_own_inputs = false;
++    let mut tile = 0;
++    let mut tile_colors = 0;
+     while !ops.is_empty() {
+         let Some((tag, body, len)) = next_op(ops) else {
+             return RenderPassHints {
+                 render_area: None,
+                 prefer_own_inputs,
++                tile_colors,
+             };
+         };
+         if tag == RGFX_OP_ENCODER_END {
+@@ -5157,6 +5165,7 @@ fn render_pass_hints(
+             return RenderPassHints {
+                 render_area,
+                 prefer_own_inputs,
++                tile_colors,
+             };
+         }
+         if matches!(
+@@ -5175,11 +5184,19 @@ fn render_pass_hints(
+             return RenderPassHints {
+                 render_area: None,
+                 prefer_own_inputs,
++                tile_colors,
+             };
+         }
+         match render::classify_pass_op(tag, body) {
+             render::PassOp::SetScissor(rect) => current_scissor = Some(rect),
+-            render::PassOp::SetPipeline(id) => pipeline_fetches = pipeline_uses_own_inputs(id),
++            render::PassOp::SetPipeline(id) => match pipeline(id) {
++                (_, Some(colors)) => tile = colors,
++                (fetches, None) => pipeline_fetches = fetches,
++            },
++            render::PassOp::Tile => {
++                tile_colors |= tile;
++                scissor_valid = false;
++            }
+             render::PassOp::Draw => {
+                 if pipeline_fetches {
+                     prefer_own_inputs = true;
+@@ -5208,17 +5225,12 @@ fn render_pass_hints(
+             render::PassOp::Unbounded => scissor_valid = false,
+             render::PassOp::Other => {}
+         }
+-        if !scissor_valid && prefer_own_inputs {
+-            return RenderPassHints {
+-                render_area: None,
+-                prefer_own_inputs: true,
+-            };
+-        }
+         ops = &ops[len..];
+     }
+     RenderPassHints {
+         render_area: None,
+         prefer_own_inputs,
++        tile_colors,
+     }
+ }
+ 
+@@ -5282,7 +5294,7 @@ fn pass_taken_apart(
+                     whole.get_or_insert("a draw with no pipeline");
+                 }
+             },
+-            render::PassOp::UnboundedDraw => {
++            render::PassOp::Tile | render::PassOp::UnboundedDraw => {
+                 whole.get_or_insert("a tile dispatch or an indirect command buffer");
+             }
+             _ => {}
+@@ -5292,7 +5304,7 @@ fn pass_taken_apart(
+ 
+ #[cfg(test)]
+ fn render_scissor_bounds(ops: &[u8]) -> Option<[u32; 4]> {
+-    render_pass_hints(ops, |_| false).render_area
++    render_pass_hints(ops, |_| (false, None)).render_area
+ }
+ 
+ /// The op at the start of `ops`: its tag, its body and its whole length, or `None` where its
+@@ -17498,20 +17510,45 @@ mod tests {
+         ]
+         .concat();
+         assert_eq!(
+-            render_pass_hints(&mixed_scissored, |id| id == 2),
++            render_pass_hints(&mixed_scissored, |id| (id == 2, None)),
+             RenderPassHints {
++                tile_colors: 0,
+                 render_area: Some([10, 20, 60, 70]),
+                 prefer_own_inputs: true,
+             }
+         );
+         let mixed_unbounded = [set_pipe(1), draw(), set_pipe(2), draw(), end.clone()].concat();
+         assert_eq!(
+-            render_pass_hints(&mixed_unbounded, |id| id == 2),
++            render_pass_hints(&mixed_unbounded, |id| (id == 2, None)),
+             RenderPassHints {
++                tile_colors: 0,
+                 render_area: None,
+                 prefer_own_inputs: true,
+             }
+         );
++        // The raster and tile bindings are independent. Keep scanning after an
++        // unbounded fetch. The last tile state is bound but never dispatched.
++        let dispatch = || op(RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE, &[0; 24]);
++        let tiled = [
++            set_pipe(2),
++            draw(),
++            set_pipe(3),
++            set_pipe(1),
++            dispatch(),
++            set_pipe(4),
++            dispatch(),
++            set_pipe(5),
++            end.clone(),
++        ]
++        .concat();
++        let hints = render_pass_hints(&tiled, |id| match id {
++            3 => (false, Some(0b0010)),
++            4 => (false, Some(0b1000)),
++            5 => (false, Some(0b0100)),
++            _ => (id == 2, None),
++        });
++        assert_eq!(hints.tile_colors, 0b1010);
++        assert!(hints.prefer_own_inputs && hints.render_area.is_none());
+         // clears_alone: pipeline 2 clears.
+         let clears = |ops: &[Vec<u8>]| clears_alone(&ops.concat(), |id| id == 2);
+         let (clear, other) = (set_pipe(2), set_pipe(1));
+@@ -17547,8 +17584,9 @@ mod tests {
+ 
+         let bound_without_draw = [set_pipe(1), draw(), set_pipe(2), end.clone()].concat();
+         assert_eq!(
+-            render_pass_hints(&bound_without_draw, |id| id == 2),
++            render_pass_hints(&bound_without_draw, |id| (id == 2, None)),
+             RenderPassHints {
++                tile_colors: 0,
+                 render_area: None,
+                 prefer_own_inputs: false,
+             }
+diff --git a/crates/reims-vgpu/src/graphics/decode/render.rs b/crates/reims-vgpu/src/graphics/decode/render.rs
+index 82b92eb3fe166476c9f6f397775a4af927003d0d..39c5d606b484ab015072dcb9b84536611e08a5fe 100644
+--- a/crates/reims-vgpu/src/graphics/decode/render.rs
++++ b/crates/reims-vgpu/src/graphics/decode/render.rs
+@@ -318,8 +318,9 @@ pub(super) enum PassOp {
+     SetPipeline(u64),
+     /// A rasterized draw clipped to the active scissor rectangle(s).
+     Draw,
+-    /// A draw-like op (tile dispatch or indirect command buffer) whose pixel reach cannot be
+-    /// bounded by active scissor rectangle(s), but still runs with the active pipeline.
++    /// Dispatches the active tile pipeline independently of the active raster pipeline.
++    Tile,
++    /// An indirect command buffer whose pixel reach cannot be bounded by the active scissor.
+     UnboundedDraw,
+     /// An op whose pixel reach cannot be bounded by active scissor rectangle(s) (deferred
+     /// resolve/store-action change, or malformed scissor op).
+@@ -372,9 +373,10 @@ pub(super) fn classify_pass_op(tag: u16, payload: &[u8]) -> PassOp {
+         }
+         RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE
+         | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION
+-        | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION_INDEX
+-        | RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER
+-        | RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT => PassOp::UnboundedDraw,
++        | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION_INDEX => PassOp::Tile,
++        RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER | RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT => {
++            PassOp::UnboundedDraw
++        }
+         RGFX_OP_RENDER_SET_COLOR_RESOLVE_TEXTURE
+         | RGFX_OP_RENDER_SET_DEPTH_RESOLVE_TEXTURE
+         | RGFX_OP_RENDER_SET_STENCIL_RESOLVE_TEXTURE

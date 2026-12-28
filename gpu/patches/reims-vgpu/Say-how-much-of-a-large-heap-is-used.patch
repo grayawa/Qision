@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:47:05 +0800
+Subject: [PATCH] Say how much of a large heap is used
+
+The largest memory a device holds can be one heap of the guest's, and
+its size does not say what of it is used. With the gauges' lines on, a
+heap of 64 MiB or more now writes how many buffers and textures were
+placed in it, where the furthest buffer ends and how long the longest
+is: at the first, the second, the fourth and so on, and whenever the
+end moved by 16 MiB. Nothing is counted while the lines are off.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../reims-vgpu-vulkan/src/rt_platform/heap.rs | 88 ++++++++++++++++---
+ 1 file changed, 78 insertions(+), 10 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+index 1a1183367709c60ff74f1dd2304b0d27d7aed197..de54690ff955ff1c2d6cb35fa619ea3e8f39bf8e 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+@@ -79,7 +79,7 @@
+ //! the GPU it holds, and fails where the GPU asks more than 256 KiB.
+ 
+ use std::sync::Arc;
+-use std::sync::atomic::AtomicU64;
++use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ use metal2vulkan_runtime as rt;
+ 
+@@ -125,6 +125,44 @@ const MODES: u64 = 0xff;
+ /// ([`texture::STORAGE_BITS`]).
+ const MEMORYLESS: u64 = 0x30;
+ 
++/// A heap of at least this many bytes says how much of it is used ([`Placed`]).
++const LARGE: u64 = 64 << 20;
++
++/// What was placed in a heap so far, whether or not it lives still: a diagnostic, as one large heap
++/// can be the largest memory a device holds, and its size does not say what of it is used.
++#[derive(Default)]
++struct Placed {
++    /// How many buffers and textures.
++    count: AtomicU64,
++    /// The end of the furthest of the buffers, in the heap.
++    end: AtomicU64,
++    /// The length of the longest of the buffers.
++    longest: AtomicU64,
++}
++
++impl Placed {
++    /// One more, at `offset`: a buffer of `length` bytes, or a texture, of 0. The line for a heap
++    /// of `size` bytes, where the count is a power of two or the end moved by 16 MiB or more.
++    fn note(&self, size: u64, offset: u64, length: u64) -> Option<String> {
++        const STEP: u64 = 16 << 20;
++        let end = offset.saturating_add(length);
++        let count = self.count.fetch_add(1, Ordering::Relaxed) + 1;
++        let before = self.end.fetch_max(end, Ordering::Relaxed);
++        let longest = (self.longest.fetch_max(length, Ordering::Relaxed)).max(length);
++        let end = end.max(before);
++        (count.is_power_of_two() || end / STEP > before / STEP).then(|| {
++            let mib = |bytes: u64| bytes as f64 / f64::from(1u32 << 20);
++            format!(
++                "rt heap of {:.1} MiB: {count} placed so far, their furthest end at {:.1} MiB, \
++                 the longest buffer {:.1} MiB",
++                mib(size),
++                mib(end),
++                mib(longest)
++            )
++        })
++    }
++}
++
+ /// `id<MTLHeap>` on metal2vulkan-runtime: its range of a block and what the platform answers of it.
+ pub struct RtHeap {
+     /// The block it is a range of, held.
+@@ -140,6 +178,8 @@ pub struct RtHeap {
+     placement: bool,
+     /// The resource options it answers (the module's docs).
+     options: u64,
++    /// What was placed in it.
++    placed: Placed,
+     /// The device that made it.
+     device: RtObj<RtDevice>,
+     /// Its purgeable state, as Metal keeps it (`super::texture::set_purgeable`).
+@@ -181,6 +221,17 @@ impl Drop for RtHeap {
+ }
+ 
+ impl RtHeap {
++    /// Counts what is placed in a large heap, and says how much of it is used, with the gauges'
++    /// lines (`super::gauge_log`).
++    fn note_placed(&self, offset: u64, length: u64) {
++        if self.size < LARGE || !super::gauge_log::logs() {
++            return;
++        }
++        if let Some(line) = self.placed.note(self.size, offset, length) {
++            log::debug!(target: super::gauge_log::TARGET, "{line}");
++        }
++    }
++
+     /// The copy of host pages it lies over, where it lies over one (`super::copied`).
+     pub(super) fn copied(&self) -> Option<&Arc<super::copied::Copied>> {
+         self.copied.as_ref()
+@@ -416,6 +467,7 @@ fn heap(
+         size,
+         placement,
+         options,
++        placed: Placed::default(),
+         device: device.clone_ref(),
+         purgeable: texture::purgeable_state(),
+         copied: super::copied::of(block.id),
+@@ -550,6 +602,7 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
+             };
+             let placed = (true, self.copied.clone(), self.escaped_import.clone());
+             let buffer = buffer::buffer_of(&self.device, made, self.options, placed, None);
++            self.note_placed(offset, length);
+             Ok(Some(buffer))
+         });
+         crate::recorder::rec_done!(recorded_call, recorded_answer);
+@@ -594,15 +647,11 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
+                 false => ((self.options, FIELDS), self.copied.as_ref()),
+             };
+             let made = |shape: &diag::Shape| Made::new(Call::InHeap, shape);
+-            Ok(texture::make_over(
+-                &self.device,
+-                SEL,
+-                &desc,
+-                held,
+-                over,
+-                made,
+-                copied,
+-            ))
++            let texture = texture::make_over(&self.device, SEL, &desc, held, over, made, copied);
++            if texture.is_some() {
++                self.note_placed(offset, 0);
++            }
++            Ok(texture)
+         });
+         crate::recorder::rec_done!(recorded_call, recorded_answer);
+         recorded_answer
+@@ -690,6 +739,25 @@ mod tests {
+     /// A heap over host memory Metal or rt refuses on the GPU the test holds drops its deallocator
+     /// unrun before the make returns, on the caller's thread ([`over_host_memory`]): a Private
+     /// one, and one over fewer bytes than its size.
++    #[test]
++    fn a_heap_s_use_is_said_as_it_grows() {
++        let placed = Placed::default();
++        let mib = 1 << 20;
++        let line = placed.note(256 * mib, 0, mib).expect("the first");
++        let words = "rt heap of 256.0 MiB: 1 placed so far, their furthest end at 1.0 MiB, the \
++                     longest buffer 1.0 MiB";
++        assert_eq!(line, words);
++        assert!(placed.note(256 * mib, mib, mib).is_some(), "the second");
++        assert!(placed.note(256 * mib, 2 * mib, 0).is_none(), "the third");
++        assert!(placed.note(256 * mib, 0, mib).is_some(), "the fourth");
++        // The fifth ends further by a step.
++        let line = placed.note(256 * mib, 30 * mib, 4 * mib);
++        let line = line.expect("the end moved");
++        let words = "5 placed so far, their furthest end at 34.0 MiB, the longest buffer 4.0 MiB";
++        assert!(line.ends_with(words), "{line}");
++        assert!(placed.note(256 * mib, 0, 0).is_none(), "nothing new");
++    }
++
+     #[test]
+     fn a_refused_heap_over_host_memory_drops_its_deallocator_unrun_on_vulkan() {
+         let platform = RtPlatform::new();

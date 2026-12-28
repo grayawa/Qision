@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:19:03 +0800
+Subject: [PATCH] Place a command buffer's GPU end by the host's clock and
+ counter
+
+The bundle answers GPUEndTime with the guest's clock as its completion
+thread takes the record: the GPU's end plus the record's way to the guest,
+0.5 ms at the median under ikernel on a PICO headset. visionOS's render
+loop counts that as GPU time and decides its pace by it.
+
+A stand-in for the kext whose guest runs on the host's own CPUs can offer
+kRgfxKextFeatureWaitClock: its WaitCompletions then answers the host's
+monotonic clock, the CPU's counter read at the same moment and the
+counter's rate. The guest reads the same counter, so the bundle turns the
+record's end into how long ago it was and answers GPUEndTime with its own
+clock less that. What is not known is taken off, so the answer is never
+before the GPU's end: 500 ppm of the time between the end and the pair's
+reading, for a clock that is slewed, and 2 us for the reads. An end more
+than 100 ms from the pair, or before the buffer's post, is answered as
+before, and so is every end where the bit is not offered: no kext offers it.
+
+The arithmetic is in gpu_end_clock.h, which the embedder's build gives
+(Pision's gpu/bundle): without it the bundle is built as it was. With each
+wait the bundle tells how many ends it placed, by how long they lay before
+their records, and how many it answered as before.
+
+clock/runtime.rs says that whoever changes the clock the records count
+changes the stand-in's read with it.
+
+Upstream-Status: Inappropriate [Pision's gpu-host under ikernel shares the CPU's counter with its guest]
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../reims-vgpu-graphics/src/clock/runtime.rs  |  5 +++
+ guest/bundle/src/RgfxCommandObjects.mm        | 36 +++++++++++++++++++
+ guest/bundle/src/RgfxMetalDevice.mm           | 32 +++++++++++++++++
+ guest/kext/src/RgfxUserClientABI.hpp          | 10 ++++++
+ 4 files changed, 83 insertions(+)
+
+diff --git a/crates/reims-vgpu-graphics/src/clock/runtime.rs b/crates/reims-vgpu-graphics/src/clock/runtime.rs
+index 01e6f7c9bd821a845f788ab05749b4556176f7a0..e0e29a4cffc7877e636b54e42af67b913f24fe36 100644
+--- a/crates/reims-vgpu-graphics/src/clock/runtime.rs
++++ b/crates/reims-vgpu-graphics/src/clock/runtime.rs
+@@ -57,6 +57,11 @@ pub enum Domain {
+ /// The clock the platform's GPU times count: the device's, as the runtime the library runs counts
+ /// (the module documentation). Crate-private: cbindgen writes the crate's public constants into
+ /// the device's wire header (`cbindgen.toml`).
++///
++/// Pision's gpu-host reads the clock these times count beside the CPU's counter, for the bundle
++/// to place a command buffer's GPU end on the guest's clock (its `gpu/host/completion_clock.hpp`,
++/// `completion_clock_mono_ns`): `CLOCK_MONOTONIC` on Android while this is [`Domain::Device`].
++/// Whoever changes it changes that read with it, or ends are placed off by the two clocks' offset.
+ pub(crate) const PLATFORM: Domain = Domain::Device;
+ 
+ /// A command buffer's GPU start and end, `times`, in nanoseconds of [`PLATFORM`]'s clock, on the
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index efbb0c3b9ee430b16a6a4cd0cca268c69faab7a0..a804fd776ab271dbdd324b030259bde407feba16 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -91,6 +91,19 @@
+ // (kRgfxKextFeatureGpuTime). Defined here, with the wrappers the unit tests link too.
+ std::atomic<uint64_t> gRgfxGpuNsPending{0};
+ 
++// Where the guest's CPU counter is the host's (kRgfxKextFeatureWaitClock): the host's clock and
++// the counter as the completion thread's wait last answered them (rgfxKextWaitCompletions,
++// RgfxMetalDevice.mm), by which a command buffer's GPU end is placed on the guest's clock
++// (rgfxNoteGPUTimes:); and, for that wait to hand back, how many ends were placed so, by how
++// many nanoseconds in all they lay before their records were taken, and how many were answered
++// as before though a pair was there. The header is Pision's, beside its build of the bundle.
++#if __has_include("gpu_end_clock.h") && defined(__arm64__)
++#include "gpu_end_clock.h"
++#define RGFX_GPU_END_CLOCK 1
++pision::HostClockBox gRgfxHostClock;
++std::atomic<uint64_t> gRgfxEndsPlaced{0}, gRgfxEndsPlacedNs{0}, gRgfxEndsAsBefore{0};
++#endif
++
+ #include "RgfxCommitOrder.hpp"
+ #include "RgfxCompletionThread.hpp"
+ #include "RgfxEncoder.hpp"
+@@ -3381,11 +3394,34 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
+ // delivered (later than the GPU finished by the delivery's latency), and starts the run's
+ // length as the device measured it (gpu_end_ns - gpu_start_ns) before that, never before the
+ // CPU posted the buffer. With no length known (a failed buffer), the run starts as it ends.
++//
++// Where the guest's CPU counter is the host's (kRgfxKextFeatureWaitClock), the run ends when
++// the GPU finished: the record's end is placed by the host's clock and the counter as the
++// completion thread's wait last answered them (gpu_end_clock.h), never before the truth and
++// never before the buffer's post. A guest that paces its frames by GPUEndTime then counts the
++// GPU's time and not the record's way (visionOS's render loop does).
+ - (void)rgfxNoteGPUTimes:(const RgfxCbComplete *)msg
+ {
++#ifdef RGFX_GPU_END_CLOCK
++	// The counter before the clock: what the clock's read takes then places the end later.
++	const uint64_t ticks = __builtin_arm_rsr64("CNTVCT_EL0");
++#endif
+ 	CFTimeInterval end = rgfxHostTime();
+ 	CFTimeInterval unset = 0;
+ 	_kernelEnd.compare_exchange_strong(unset, end);
++#ifdef RGFX_GPU_END_CLOCK
++	const pision::HostClock pair = gRgfxHostClock.load();
++	if (pair.ticks != 0) {
++		const double ago = pision::gpu_end_ago(pair, msg->gpu_end_ns, ticks);
++		if (ago > 0 && end - ago >= _kernelEnd.load()) {
++			end -= ago;
++			gRgfxEndsPlaced.fetch_add(1, std::memory_order_relaxed);
++			gRgfxEndsPlacedNs.fetch_add(static_cast<uint64_t>(ago * 1e9), std::memory_order_relaxed);
++		} else {
++			gRgfxEndsAsBefore.fetch_add(1, std::memory_order_relaxed);
++		}
++	}
++#endif
+ 	CFTimeInterval start = end;
+ 	if (msg->gpu_start_ns != 0 && msg->gpu_end_ns >= msg->gpu_start_ns) {
+ 		// The process's GPU time, which the completion thread's wait hands to the kext
+diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+index 35b4c69de039aeaf726c32c716aa7dd4b4c69f37..7aa26105ccca503a1f60fdd599d2478e5ff43273 100644
+--- a/guest/bundle/src/RgfxMetalDevice.mm
++++ b/guest/bundle/src/RgfxMetalDevice.mm
+@@ -59,6 +59,14 @@
+ 
+ // The process's GPU time not yet handed to the kext (RgfxCommandObjects.mm).
+ extern std::atomic<uint64_t> gRgfxGpuNsPending;
++#if __has_include("gpu_end_clock.h") && defined(__arm64__)
++#include "gpu_end_clock.h"
++// The host's clock and counter as the completion thread's wait last answered them, and what
++// became of the GPU ends since (RgfxCommandObjects.mm, rgfxNoteGPUTimes:).
++extern pision::HostClockBox gRgfxHostClock;
++extern std::atomic<uint64_t> gRgfxEndsPlaced, gRgfxEndsPlacedNs, gRgfxEndsAsBefore;
++#define RGFX_GPU_END_CLOCK 1
++#endif
+ 
+ namespace {
+ // The largest object-lifecycle message the kext takes (ReimsGraphics::kLifecycleMessageMax):
+@@ -86,6 +94,9 @@ struct RgfxKextLink {
+ 	// Whether the kext takes the process's GPU time with the completion thread's wait
+ 	// (kRgfxKextFeatureGpuTime, which it offers on macOS 26 and later alone).
+ 	bool gpuTime = false;
++	// Whether that wait answers the host's clock and the CPU's counter too
++	// (kRgfxKextFeatureWaitClock).
++	bool waitClock = false;
+ 	// Whether the kext takes a queue's count with its create (kRgfxKextFeatureQueueCount).
+ 	bool queueCount = false;
+ 	// Whether each queue asks to be quiet (RGFX_QUEUE_QUIET_SCHEDULED): where the device's word
+@@ -456,6 +467,26 @@ RgfxCompletionThread::WaitResult rgfxKextWaitCompletions(void *context, uint64_t
+ 	// charges it before it sleeps, so a wait a signal breaks has charged it too.
+ 	const bool gpuTime = static_cast<RgfxKextLink *>(context)->gpuTime;
+ 	const uint64_t in[2] = {last, gpuTime ? gRgfxGpuNsPending.exchange(0) : 0};
++#ifdef RGFX_GPU_END_CLOCK
++	if (static_cast<RgfxKextLink *>(context)->waitClock) {
++		// With the host's clock and counter as it answers, by which the GPU ends of the records
++		// this wake brings are placed; and what became of the ends since the last wait.
++		const uint64_t with[5] = {in[0], in[1], gRgfxEndsPlaced.exchange(0),
++		                          gRgfxEndsPlacedNs.exchange(0), gRgfxEndsAsBefore.exchange(0)};
++		uint64_t out[4] = {0, 0, 0, 0};
++		outCount = 4;
++		kern_return_t clocked = IOConnectCallScalarMethod(
++		    conn, kRgfxAccelMethodWaitCompletions, with, 5, out, &outCount);
++		if (clocked == KERN_SUCCESS) {
++			*now = out[0];
++			gRgfxHostClock.store(outCount == 4 ? pision::HostClock{out[1], out[2], out[3]} : pision::HostClock{});
++			return RgfxCompletionThread::kWoke;
++		}
++		if (clocked == kIOReturnAborted)
++			return RgfxCompletionThread::kRetry; // a signal broke the sleep
++		// Any other answer is read as the plain wait's, below, which ends the same way.
++	}
++#endif
+ 	kern_return_t kr = IOConnectCallScalarMethod(conn, kRgfxAccelMethodWaitCompletions, in,
+ 	                                             gpuTime ? 2 : 1, now, &outCount);
+ 	if (kr == KERN_SUCCESS)
+@@ -1564,6 +1595,7 @@ RGFX_LOG_UNRECOGNIZED
+ 	// The queues' completions, taken as the kext wakes the thread for them; the GPU time goes with
+ 	// each wait where the kext takes it (kRgfxKextFeatureGpuTime).
+ 	_link.gpuTime = (_caps.kextFeatures() & kRgfxKextFeatureGpuTime) != 0;
++	_link.waitClock = (_caps.kextFeatures() & kRgfxKextFeatureWaitClock) != 0;
+ 	_completions = std::make_unique<RgfxCompletionThread>(&rgfxKextWaitCompletions, connContext,
+ 	                                                      &rgfxKextWaitCompletionsAsWaiter);
+ 	if (!_completions->start()) {
+diff --git a/guest/kext/src/RgfxUserClientABI.hpp b/guest/kext/src/RgfxUserClientABI.hpp
+index f3b225b157b9a98f2aae4d9a719a0aca60893aab..794bd89b4ec7a730b62b85d10b77ac703329000d 100644
+--- a/guest/kext/src/RgfxUserClientABI.hpp
++++ b/guest/kext/src/RgfxUserClientABI.hpp
+@@ -599,6 +599,16 @@ enum {
+ 	// connection (kRgfxSharedEventUserClientType) where the feature word holds
+ 	// RGFX_FEATURE_SHARED_EVENT_NAMES too; the x86-64 and arm64e kexts.
+ 	kRgfxKextFeatureSharedEventTokens = 1 << 26,
++	// WaitCompletions answers four scalars where it is asked for four: the wake count, then the
++	// host's monotonic clock in nanoseconds and the CPU's counter (CNTVCT_EL0) as it answers, and
++	// the counter's ticks a second; the counter 0 where it has none to give. Only a stand-in for the kext whose guest runs on the
++	// host's own CPUs offers it (Pision's gpu-host under ikernel): the guest then reads the same
++	// counter, and the bundle places a command buffer's GPU end by it (rgfxNoteGPUTimes:). It
++	// takes three more scalars in then, after the wake count and the GPU time: how many ends the
++	// bundle placed so since its last wait, by how many nanoseconds in all they lay before their
++	// records were taken, and how many it answered as before. No kext offers it: its guest's
++	// counter is the virtual machine's. The top bit an int holds, clear of the kexts' own.
++	kRgfxKextFeatureWaitClock = 1 << 30,
+ };
+ 
+ // Where a cached block's header holds its surface's CPU generation, a 64-bit count the kext

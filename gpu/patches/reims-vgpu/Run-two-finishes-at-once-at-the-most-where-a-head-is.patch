@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:58:05 +0800
+Subject: [PATCH] Run two finishes at once at the most, where a head is
+ followed
+
+A finish is the driver's compile of a pipeline whose create has answered.
+The pool runs a process's finishes on every thread but one. With a burst of
+creates all of them then sit in the driver's compiler, and each compile is
+slower for the others beside it: on a headset with 6 CPUs, 7 finishes ran
+side by side, each of two forms, and a pipeline that takes half a second
+alone took 10 to 18 s. Meanwhile the process's next create, a compile of
+milliseconds, waited 6.8 and 11.7 s for a thread, and the finish a command
+buffer waited for 4.0 s: the compositor made no picture for 11.5 s.
+
+Where the host asks to have its picture follow a head
+(REIMS_VGPU_LATE_PIPELINES=1), the finishes no command buffer asked for
+run two at once and no more (rt_platform::late::FINISHES). A create and an
+asked finish find a thread free, and the CPUs are left to the threads that
+carry the command buffers out. A finish asked for (CompilePool::prioritize)
+is not bounded, counts among those running, and wakes a thread that left
+the others waiting. Unset, nothing changes: the finishes hold what a
+context's compiles may.
+
+Tested by the pool's own tests: of three finishes one runs, a create and an
+asked finish start beside it, the third after the first's end; without the
+bound three of a context's run at once on four threads.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../reims-vgpu-vulkan/src/rt_platform/late.rs |   9 +-
+ crates/reims-vgpu/src/graphics/compile.rs     | 115 ++++++++++++++++++
+ 2 files changed, 123 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/late.rs b/crates/reims-vgpu-vulkan/src/rt_platform/late.rs
+index c05e08ff0859a9560da46b28bc3df7b0e16f9ce0..07d94b16e92cfad8b65d7dcb3c9d424356f81933 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/late.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/late.rs
+@@ -29,7 +29,8 @@
+ //!   thread, the caller waiting for the longer. With the makes handed here, rt makes the form
+ //!   asked for alone and hands the other's here too (rt's `LateMake::Form`): a draw, or a
+ //!   finish, waits for no form it does not take, and the driver compiles as many pipelines at
+-//!   once as the threads here and the compile pool's are, not twice as many.
++//!   once as the threads here and the pool's finishes are (`reims-vgpu`'s `compile`,
++//!   "Finishes at once"), not twice as many.
+ //! - **The threads.** [`THREADS`] threads, `reims-vgpu.graphics-late-*`, started at the first
+ //!   device's open and kept for the process: each make inside the exit gate's making step, as a
+ //!   compile of the pool's is (`crate::exit_gate`), and at a background thread's priority
+@@ -63,6 +64,12 @@ pub const ENV_VAR: &str = "REIMS_VGPU_LATE_PIPELINES";
+ /// up no other, and the makes take no more of the CPUs than that beside the compile pool's.
+ const THREADS: usize = 2;
+ 
++/// The finishes of the compile pool's that run at once where the host asked for it and nothing
++/// waits for them (`reims-vgpu`'s `compile`, "Finishes at once"): two, so with the threads here
++/// the driver compiles four pipelines side by side at the most, half of them at a background
++/// priority, and a headset's six CPUs keep two for the threads that carry command buffers out.
++pub const FINISHES: usize = 2;
++
+ /// How long another form's make waits before a thread takes it (the module docs, "The threads").
+ const FORM_AFTER: Duration = Duration::from_secs(2);
+ 
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 60c87b12339e3c863a26c211767f47fdab4df7f6..2a43f5c3d2a72217a90e98d85bb5d61996154018 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -39,6 +39,19 @@
+ //! another context's pipeline may wait on its thread for it (above). Two contexts with such
+ //! kernels can still hold every thread between them.
+ //!
++//! **Finishes at once.** A finish is the driver's compile and nothing waits for it but a command
++//! buffer that asked ([`CompilePool::prioritize`]). On a host whose picture has to follow a head
++//! (`reims_vgpu_vulkan::rt_platform::late`) the finishes nothing asked for run on
++//! [`rt_platform::late::FINISHES`] threads at once and no more, whatever the pool has: with a
++//! process's burst of creates every thread but one otherwise sits in the driver's compiler, each
++//! compile slower for the others beside it (on a headset 7 finishes, each of two forms, on 6
++//! CPUs: 10 to 18 s a pipeline that takes half a second alone), and the process's next create
++//! waits those seconds for a thread though its own compile is milliseconds, and so does the
++//! finish a command buffer asked for. With the bound, a create and an asked finish find a thread
++//! free, and the CPUs are left to the threads that carry the command buffers out. A finish asked
++//! for is not bounded, and counts among those running. On every other host the finishes hold what
++//! a context's compiles may ("A thread left to the others").
++//!
+ //! **The times.** Each compile's wait and run time is logged at debug
+ //! (`reims_vgpu::graphics::compile`), and, in the profiling trace
+ //! ([`reims_vgpu_vulkan::core::trace`]), its hand-over, start and end as `cmphand`, `cmpstart`
+@@ -441,6 +454,10 @@ struct PoolState {
+     /// more, one at the least.
+     prepasses_running: usize,
+     prepasses_most: usize,
++    /// The finishes running, and the most that run at once where none of them was asked for
++    /// (the module docs, "Finishes at once"): the host's bound, or none.
++    finishes_running: usize,
++    finishes_most: usize,
+     /// The context that owns the scanout, whose compiles go first.
+     favoured: Option<u32>,
+     /// The pipeline compiles running, by object id, each with whether a waiting command buffer
+@@ -469,6 +486,10 @@ impl PoolState {
+         if kind == CompileKind::Prepass && self.prepasses_running >= self.prepasses_most {
+             return None;
+         }
++        let unasked = kind == CompileKind::Finish && !promoted_only;
++        if unasked && self.finishes_running >= self.finishes_most {
++            return None;
++        }
+         let may = |c: &u32| {
+             self.queues.get(c).is_some_and(|q| {
+                 if promoted_only {
+@@ -514,6 +535,9 @@ impl PoolState {
+             CompileKind::Prepass => self.prepasses_running += 1,
+             _ => *self.running.entry(context).or_default() += 1,
+         }
++        if kind == CompileKind::Finish {
++            self.finishes_running += 1;
++        }
+         *self.held.entry(context).or_default() += 1;
+         #[cfg(test)]
+         self.taken.push(context);
+@@ -538,6 +562,9 @@ impl PoolState {
+             }
+         };
+         one_fewer(&mut self.held);
++        if kind == CompileKind::Finish {
++            self.finishes_running = self.finishes_running.saturating_sub(1);
++        }
+         if kind == CompileKind::Prepass {
+             self.prepasses_running = self.prepasses_running.saturating_sub(1);
+         } else {
+@@ -620,9 +647,25 @@ impl CompilePool {
+             pool.threads,
+             reims_vgpu_vulkan::os::cpus_now()
+         );
++        if rt_platform::late::on() {
++            let most = rt_platform::late::FINISHES;
++            pool.finish_at_once(most);
++            log::warn!(
++                target: "reims_vgpu::graphics",
++                "{}: the finishes no command buffer waits for run {most} at once",
++                rt_platform::late::ENV_VAR
++            );
++        }
+         pool
+     }
+ 
++    /// Bounds the finishes nothing asked for to `most` at once, one at the least (the module
++    /// docs, "Finishes at once").
++    pub(crate) fn finish_at_once(&self, most: usize) {
++        self.shared.state.lock().finishes_most = most.max(1);
++        self.shared.waiting.notify_all();
++    }
++
+     /// The platform's monotonic clock, as the pool reads it.
+     pub(crate) fn now(&self) -> MonoTime {
+         (self.shared.now)()
+@@ -670,6 +713,7 @@ impl CompilePool {
+         let mut state = shared.state.lock();
+         state.prepasses_most = prepass_limit(started);
+         state.held_most = started.saturating_sub(1).max(1);
++        state.finishes_most = usize::MAX;
+         if started == 0 {
+             log::warn!(
+                 target: "reims_vgpu::graphics",
+@@ -813,6 +857,9 @@ impl CompilePool {
+         for (id, asked) in &mut state.compiling {
+             *asked |= ids.contains(id);
+         }
++        drop(state);
++        // A thread that left the finishes waiting for their bound takes one now asked for.
++        self.shared.waiting.notify_all();
+     }
+ 
+     /// The context whose compiles go first (tests only).
+@@ -2004,6 +2051,74 @@ mod tests {
+         pool.wait_idle();
+     }
+ 
++    /// A finish of context 1's object `n` that notes its start as `name` and runs until `go`'s
++    /// sender answered sends or goes.
++    fn held_finish(pool: &CompilePool, starts: &Starts, n: u64, name: &str) -> mpsc::Sender<()> {
++        let (go_tx, go_rx) = mpsc::channel::<()>();
++        let (starts, name) = (Arc::clone(starts), name.to_owned());
++        let job: CompileJob = Box::new(move || {
++            starts.lock().push(name);
++            let _ = go_rx.recv();
++        });
++        let of = CompileOf::new(CompileKind::Finish, obj(1, n));
++        assert!(pool.submit(of, job).is_ok());
++        go_tx
++    }
++
++    /// Where the host bounds the finishes nothing asked for (the module docs, "Finishes at
++    /// once"), a pool of four threads runs one of a context's three at once: its create
++    /// meanwhile finds a thread, and so does the finish a command buffer asks for; the third
++    /// waits for the first's end.
++    #[test]
++    fn finishes_nothing_asked_for_leave_threads_to_a_create_and_an_asked_finish() {
++        let pool = pool(4);
++        pool.finish_at_once(1);
++        let starts = Starts::default();
++        let first = held_finish(&pool, &starts, 1, "finish.1");
++        assert_eq!(started(&starts, 1), ["finish.1"]);
++        let second = held_finish(&pool, &starts, 2, "finish.2");
++        let third = held_finish(&pool, &starts, 3, "finish.3");
++        compile(
++            &pool,
++            &starts,
++            CompileKind::Pipeline,
++            1,
++            "reply.4",
++            Duration::ZERO,
++        );
++        assert_eq!(started(&starts, 2), ["finish.1", "reply.4"]);
++        // Three threads are free and two finishes wait: neither starts.
++        std::thread::sleep(Duration::from_millis(100));
++        assert_eq!(starts.lock().len(), 2, "a finish ran beside the first");
++        pool.prioritize(&[obj(1, 3)]);
++        assert_eq!(started(&starts, 3)[2], "finish.3");
++        // The asked finish counts among those running: the second still waits.
++        drop(third);
++        std::thread::sleep(Duration::from_millis(100));
++        assert_eq!(starts.lock().len(), 3, "the second ran beside the first");
++        drop(first);
++        assert_eq!(started(&starts, 4)[3], "finish.2");
++        drop(second);
++        pool.wait_idle();
++    }
++
++    /// Without the host's bound the finishes hold what a context's compiles may: three of a
++    /// context's run at once on a pool of four threads.
++    #[test]
++    fn finishes_hold_a_context_s_threads_where_the_host_bounds_none() {
++        let pool = pool(4);
++        let starts = Starts::default();
++        let held: Vec<_> = (1..=4)
++            .map(|n| held_finish(&pool, &starts, n, &format!("finish.{n}")))
++            .collect();
++        assert_eq!(started(&starts, 3).len(), 3);
++        std::thread::sleep(Duration::from_millis(100));
++        assert_eq!(starts.lock().len(), 3, "a context held every thread");
++        drop(held);
++        assert_eq!(started(&starts, 4).len(), 4);
++        pool.wait_idle();
++    }
++
+     /// Waiting command buffers promote their awaited pipeline IDs ahead of speculative queued
+     /// finishes.
+     #[test]

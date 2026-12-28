@@ -1,0 +1,346 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:19:03 +0800
+Subject: [PATCH] End the record of a buffer in parts at its last part's end
+
+A command buffer committed in parts has one record, whose run the decoder
+merges: from its first part's start, as long as its parts' GPU time summed.
+That run ends before the last part's own end by what the GPU waited between
+the parts, 2.3 to 2.6 ms at the median in the Launchpad measurement and 0.2
+to 0.9 ms for visionOS's main pass on an Adreno 840. No reader in macOS
+paces frames by a buffer's GPU end. visionOS's render loop does: it takes a
+frame's GPU time from its own clock, as it encoded the last pass, to the
+command buffer's GPUEndTime, and holds half rate by it. A guest that places
+the record's end on its own clock would be told the GPU was done before it
+was.
+
+The record on the guest's ring is now the same run moved later, to end at
+the last part's own end. The completed handler reads that end whether the
+late-show lines are on or not, the post carries it to the completion's sink
+as before, and the sink moves the record's two times there. The decoder's
+merge and the host's own lines (cb_times, the late-show lines) read the run
+as they did. The length the guest reads is unchanged, so a bundle that
+answers GPUEndTime with its own clock answers what it answered.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../include/reims_graphics_wire.h             | 13 ++--
+ crates/reims-vgpu-graphics/src/wire.rs        | 13 ++--
+ crates/reims-vgpu/src/graphics.rs             |  4 ++
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 70 +++++++++++++++----
+ .../reims-vgpu/src/graphics/decode/split.rs   | 24 ++++---
+ crates/reims-vgpu/src/graphics/present.rs     | 47 +++++++++++--
+ docs/graphics-kext/design.md                  | 19 ++---
+ 7 files changed, 143 insertions(+), 47 deletions(-)
+
+diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+index e3fe8b2a25122577af4f5edf75bd408bd3d566ad..1ea5bb3d96378c7d6de0cd5ad79a3c672cf06d20 100644
+--- a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
++++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+@@ -4872,14 +4872,15 @@ typedef struct {
+   uint64_t cb_obj_id;
+   // The host's monotonic clock when the GPU started the work, in nanoseconds;
+   // 0 when unknown (e.g. a recovery victim). For a command buffer the host
+-  // committed in parts, its first part's start.
++  // committed in parts, `gpu_end_ns` less its parts' GPU time summed, so no
++  // earlier than its first part's start.
+   uint64_t gpu_start_ns;
+   // `gpu_start_ns` plus the GPU time of the work, in nanoseconds of the host's
+-  // monotonic clock: when the GPU finished the work, for a command buffer
+-  // committed whole; for one committed in parts, its parts' GPU time summed,
+-  // so no later than its last part's end. The guest reads only
+-  // `gpu_end_ns - gpu_start_ns`, as the run's length (docs/graphics-kext/design.md,
+-  // "Completion").
++  // monotonic clock: when the GPU finished the work, which for a command buffer
++  // committed in parts is its last part's own end. The guest reads
++  // `gpu_end_ns - gpu_start_ns` as the run's length (docs/graphics-kext/design.md,
++  // "Completion"), and the end as a time only where it can place the host's
++  // clock on its own.
+   uint64_t gpu_end_ns;
+   // An `RGFX_CB_*`.
+   uint32_t status;
+diff --git a/crates/reims-vgpu-graphics/src/wire.rs b/crates/reims-vgpu-graphics/src/wire.rs
+index 4700d7409d89a07556d6b962a8a6c54d3d03aff9..fd3d7210e4014709ded2e8a7baa1483a0b634e2c 100644
+--- a/crates/reims-vgpu-graphics/src/wire.rs
++++ b/crates/reims-vgpu-graphics/src/wire.rs
+@@ -3995,14 +3995,15 @@ pub struct RgfxCbComplete {
+     pub cb_obj_id: u64,
+     /// The host's monotonic clock when the GPU started the work, in nanoseconds;
+     /// 0 when unknown (e.g. a recovery victim). For a command buffer the host
+-    /// committed in parts, its first part's start.
++    /// committed in parts, `gpu_end_ns` less its parts' GPU time summed, so no
++    /// earlier than its first part's start.
+     pub gpu_start_ns: u64,
+     /// `gpu_start_ns` plus the GPU time of the work, in nanoseconds of the host's
+-    /// monotonic clock: when the GPU finished the work, for a command buffer
+-    /// committed whole; for one committed in parts, its parts' GPU time summed,
+-    /// so no later than its last part's end. The guest reads only
+-    /// `gpu_end_ns - gpu_start_ns`, as the run's length (docs/graphics-kext/design.md,
+-    /// "Completion").
++    /// monotonic clock: when the GPU finished the work, which for a command buffer
++    /// committed in parts is its last part's own end. The guest reads
++    /// `gpu_end_ns - gpu_start_ns` as the run's length (docs/graphics-kext/design.md,
++    /// "Completion"), and the end as a time only where it can place the host's
++    /// clock on its own.
+     pub gpu_end_ns: u64,
+     /// An `RGFX_CB_*`.
+     pub status: u32,
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index fbfdd053b4dd03e66d73b825a880aeb76fb199d8..3d4d0d889342aea38ddb599ebc6509705546b8dc 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -5192,6 +5192,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             let seqno = record.header.seqno;
+             let gpu = (record.gpu_start_ns, record.gpu_end_ns);
+             let handled = present::handled();
++            // The guest's record of a buffer committed in parts ends at its last part's own GPU
++            // end; the host's own lines below read the run as the decoder merged it.
++            let mut record = record;
++            (record.gpu_start_ns, record.gpu_end_ns) = handled.ends_at_its_last_part(gpu);
+             let (presents, poster) = (Arc::clone(&presents), queue_poster.clone());
+             let then: Then = Box::new(move || {
+                 // Its completion written: the answer's stamp, where it is on (`cb_times`).
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 63f41cea13c0fd4d0259f2888617ff3dc5657bc1..a0e227314b2b6de1e307afcf92db19b302764059 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -3152,22 +3152,18 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 .watch(cb_obj_id, seqno, context, events.waits)
+         });
+         Box::new(move |info: CompletedInfo| {
+-            // For the presents' late-show lines, where they are on: rt's host clock as the handler
+-            // enters, and, where the walk could cut the buffer into parts, its last part's own GPU
+-            // end, each on the clock the record's GPU times are placed on, which the post carries
+-            // to the completion's sink (`present::with_handled`).
+-            let handled = if present::late_lines() {
+-                let cut = match super::split::last_part_end() {
++            // Where the walk could cut the buffer into parts, its last part's own GPU end, on the
++            // clock the record's GPU times are placed on, which the post carries to the
++            // completion's sink (`present::with_handled`): the record on the guest's ring ends
++            // there (`present::Handled::ends_at_its_last_part`). And for the presents' late-show
++            // lines, where they are on, rt's host clock as the handler enters.
++            let handled = present::Handled {
++                entered: if present::late_lines() { rt_now() } else { 0 },
++                cut: match super::split::last_part_end() {
+                     None => present::Cut::Whole,
+                     Some(0) => present::Cut::Parts(None),
+                     Some(end) => present::Cut::Parts(Some(runtime::gpu_times((end, end)).1)),
+-                };
+-                present::Handled {
+-                    entered: rt_now(),
+-                    cut,
+-                }
+-            } else {
+-                present::Handled::NONE
++                },
+             };
+             // The trip's stamps (`super::super::trip`): rt's handler's entry, and this one's, and
+             // the buffer's GPU end for its queue's next take.
+@@ -15094,6 +15090,54 @@ mod tests {
+         );
+     }
+ 
++    /// The completion of a buffer committed in parts carries its last part's own GPU end to its
++    /// sink, the presents' late-show lines off, so that the record on the guest's ring ends
++    /// there, as long as the decoder merged it ([`present::Handled::ends_at_its_last_part`]). A
++    /// buffer committed whole carries none, and its record is its own.
++    #[test]
++    fn a_buffer_in_parts_tells_its_sink_its_last_part_s_end() {
++        let (p, mut dec) = setup();
++        dec.set_context(Some(0));
++        dec.set_cut_behind_work(true);
++        p.world().split_command_buffers();
++        let clock = Arc::clone(&p);
++        dec.set_walk_hook(Some(Arc::new(move |_| {
++            clock.virtual_clock().advance(SPLIT_AFTER);
++        })));
++        let sunk = Arc::new(Mutex::new(Vec::new()));
++        let into = Arc::clone(&sunk);
++        dec.set_completion_sink(Arc::new(move |m| {
++            let (handled, merged) = (present::handled(), (m.gpu_start_ns, m.gpu_end_ns));
++            (into.lock()).push((merged, handled.cut, handled.ends_at_its_last_part(merged)));
++        }));
++        let device = p.device();
++        let ops = [render_ops(), render_ops(), render_ops()].concat();
++        let message = command_buffer_message(310, 40, &ops);
++        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
++        let parts = p.world().committed();
++        assert_eq!(parts.len(), 3, "committed in its parts");
++        for (part, (start, end)) in parts.iter().zip([(10, 20), (25, 40), (45, 60)]) {
++            assert!(p.world().set_gpu_times(*part, start, end));
++        }
++        p.world().complete_all(CompleteOn::Caller);
++        assert_eq!(
++            *sunk.lock(),
++            [((10, 50), present::Cut::Parts(Some(60)), (20, 60))],
++            "10 + 15 + 15 of GPU time, up to the last part's own end"
++        );
++        sunk.lock().clear();
++        let message = command_buffer_message(311, 41, &render_ops());
++        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
++        let whole = p.world().committed();
++        assert_eq!(whole.len(), 1, "one encoder: committed whole");
++        assert!(p.world().set_gpu_times(whole[0], 100, 130));
++        p.world().complete_all(CompleteOn::Caller);
++        assert_eq!(
++            *sunk.lock(),
++            [((100, 130), present::Cut::Whole, (100, 130))]
++        );
++    }
++
+     /// A command buffer is committed whole where the platform keeps it whole, and where it could
+     /// not be committed when its encoders end: a ticket issued before its begin is out until its
+     /// last op.
+diff --git a/crates/reims-vgpu/src/graphics/decode/split.rs b/crates/reims-vgpu/src/graphics/decode/split.rs
+index 19229b6a7e7197af9f425d558d284cfd21535ebc..f7fb3b027c7ddfca83fb7c9fc21714a4fc2025dd 100644
+--- a/crates/reims-vgpu/src/graphics/decode/split.rs
++++ b/crates/reims-vgpu/src/graphics/decode/split.rs
+@@ -179,22 +179,26 @@
+ //! whole answers it. It never ends after the last part's end, where parts that overlap on the GPU
+ //! sum to more.
+ //!
+-//! So the record's end (`gpu_end_ns`) falls before the last part's own end by the GPU's waits
+-//! between parts, and no guest code reads it as a time: the bundle answers `GPUEndTime` with the
+-//! guest's own clock as it takes the record, and `GPUStartTime` with the record's end less its
+-//! start before that, no earlier than the buffer's post (`rgfxNoteGPUTimes:`, held by the bundle's
+-//! `test_reply_reader_completion`). The guest so sees the parts' GPU time summed as the buffer's
+-//! run, ending after its last part's end by the record's delivery, as a buffer committed whole
+-//! does. In steady Launchpad on a Radeon 780M (macOS 26.7.2, metal2vulkan 574223a971, 11-16), 63%
++//! So the merged run's end falls before the last part's own end by the GPU's waits between
++//! parts. The record on the guest's ring is that run moved later to end at the last part's own
++//! end, when the GPU was done with the buffer (`present::Handled::ends_at_its_last_part`, at
++//! the completion's sink): its length is the same, and a guest that reads its end as a time is
++//! never told that the GPU was done before it was. The host's own lines read the run as merged
++//! here. The bundle answers `GPUEndTime` with the guest's own clock as it takes the record, and
++//! `GPUStartTime` with the record's end less its start before that, no earlier than the
++//! buffer's post (`rgfxNoteGPUTimes:`, held by the bundle's `test_reply_reader_completion`). The
++//! guest so sees the parts' GPU time summed as the buffer's run, ending after its last part's
++//! end by the record's delivery, as a buffer committed whole does. In steady Launchpad on a Radeon 780M (macOS 26.7.2, metal2vulkan 574223a971, 11-16), 63%
+ //! of the guest's command buffers, all WindowServer's, were committed in parts (16 at the median,
+ //! 28 at most). Their gaps came to 2.3 to 2.6 ms at the median, and their records were posted 79
+ //! to 80 us after the last part's own end at the median and 0.44 to 0.95 ms at the 99th
+ //! percentile, against 66 to 69 and 115 us for a buffer committed whole (measured, lane splitend's
+ //! walk sb-base1, m3-max-35830). Of the readers of these times in macOS 27's frameworks
+ //! (QuartzCore's `CA::OGL::MetalContext` completed handlers, SkyLight's hitch telemetry and debug
+-//! HUD, RenderBox's frame statistics), none paces frames from them. The
+-//! handler the merge runs reads the last part's own GPU end ([`last_part_end`]), for the presents'
+-//! late-show lines (`graphics/present.rs`).
++//! HUD, RenderBox's frame statistics), none paces frames from them; visionOS's render loop
++//! does, by `GPUEndTime` less its own clock as it encoded the frame's last pass. The
++//! handler the merge runs reads the last part's own GPU end ([`last_part_end`]), for the
++//! guest's record and the presents' late-show lines (`graphics/present.rs`).
+ //!
+ //! **Its parts' completions.** Each part before the last is marked to join the next one's
+ //! completion as it is committed (`CommandBuffer::set_completion_joins_next`), so the platform may
+diff --git a/crates/reims-vgpu/src/graphics/present.rs b/crates/reims-vgpu/src/graphics/present.rs
+index addc9efbc0d6ba22697d3aff316cc0f6c2b65a17..71115dd24f2135ce565eff47f574f4bb1746999a 100644
+--- a/crates/reims-vgpu/src/graphics/present.rs
++++ b/crates/reims-vgpu/src/graphics/present.rs
+@@ -138,10 +138,11 @@
+ //! ([`Ran`]), when rt's completed handler of it entered ([`with_handled`]), and when its
+ //! completion was posted, against the present's take and on the host's monotonic clock, or says
+ //! that none of its writers finished after its take. A buffer its walk could cut into parts
+-//! (`decode/split.rs`) has a `CB_COMPLETE` that starts at its first part's start and ends its
+-//! parts' GPU time summed after that, before its last part's own end by the GPU's gaps between
+-//! its parts: its line gives its last part's own end and those gaps, and times its handler's
+-//! entry from that end ([`Cut`]); where its handler did not say whether it was cut, the line says
++//! (`decode/split.rs`) has a run, as the decoder merged it, that starts at its first part's start
++//! and ends its parts' GPU time summed after that, before its last part's own end by the GPU's
++//! gaps between its parts: its line gives its last part's own end and those gaps, and times its
++//! handler's entry from that end ([`Cut`]); the `CB_COMPLETE` on the guest's ring is that run
++//! moved later to end at its last part's own end ([`Handled::ends_at_its_last_part`]); where its handler did not say whether it was cut, the line says
+ //! what its `CB_COMPLETE`'s times are. And where the present waited for its
+ //! surface's fill, when that fill was seen done and the size of the surface's block. What it needs
+ //! is kept only where the line is on ([`Late`]). The guest's `CB_SUBMITTED` is no stamp of the
+@@ -1075,6 +1076,24 @@ impl Handled {
+         entered: 0,
+         cut: Cut::Unknown,
+     };
++
++    /// A `CB_COMPLETE`'s GPU start and end, `times`, as the record on the guest's ring gives
++    /// them: where the buffer's walk cut it into parts and the platform gave its last part's own
++    /// GPU end, the same run moved later to end there, when the GPU was done with the buffer.
++    /// The decoder's merge ends the run its parts' GPU time summed after its first part's start,
++    /// before that end by the GPU's waits between the parts (`decode/split.rs`, "Its GPU
++    /// times"), and a guest that paces its frames by `GPUEndTime` would take the GPU to have been
++    /// done so much earlier. Unchanged for a whole buffer, a run not known (a start of 0), and
++    /// one that ends no earlier than its last part.
++    pub(crate) fn ends_at_its_last_part(self, times: (u64, u64)) -> (u64, u64) {
++        let (start, end) = times;
++        match self.cut {
++            Cut::Parts(Some(last)) if start != 0 && end >= start && last > end => {
++                (start + (last - end), last)
++            }
++            _ => times,
++        }
++    }
+ }
+ 
+ thread_local! {
+@@ -2282,6 +2301,26 @@ mod tests {
+         assert_eq!(Ran::before(10_000_000, 7_000_000, 4_000_000, whole), None);
+     }
+ 
++    /// The guest's record of a buffer committed in parts ends at its last part's own GPU end, as
++    /// long a run as the decoder merged; a whole buffer's, one whose last part's end was not
++    /// given, and one with no run are as they were
++    #[test]
++    fn a_record_of_parts_ends_at_its_last_part_s_end() {
++        let handled = |cut| Handled { entered: 0, cut };
++        // Parts run 10 to 20, 25 to 40 and 45 to 60: merged, 10 to 50.
++        let parts = handled(Cut::Parts(Some(60)));
++        assert_eq!(parts.ends_at_its_last_part((10, 50)), (20, 60));
++        assert_eq!(parts.ends_at_its_last_part((30, 60)), (30, 60), "it ends there already");
++        assert_eq!(parts.ends_at_its_last_part((40, 70)), (40, 70), "never moved earlier");
++        assert_eq!(parts.ends_at_its_last_part((0, 0)), (0, 0), "no run known");
++        assert_eq!(parts.ends_at_its_last_part((0, 50)), (0, 50), "no start known");
++        assert_eq!(parts.ends_at_its_last_part((50, 10)), (50, 10), "no run");
++        for cut in [Cut::Whole, Cut::Unknown, Cut::Parts(None)] {
++            assert_eq!(handled(cut).ends_at_its_last_part((10, 50)), (10, 50));
++        }
++        assert_eq!(Handled::NONE.ends_at_its_last_part((10, 50)), (10, 50));
++    }
++
+     /// A completion's post carries what its completed handler read to its sink on whichever
+     /// thread runs it, and nothing outside it
+     #[test]
+diff --git a/docs/graphics-kext/design.md b/docs/graphics-kext/design.md
+index 96c8cc8205bf86b936f027f2a454e426f3efdfef..fe99172a9c4388dfb3f312b82063c7acba40866b 100644
+--- a/docs/graphics-kext/design.md
++++ b/docs/graphics-kext/design.md
+@@ -7270,8 +7270,8 @@ guest's own clock as it takes the record, and `GPUStartTime` with the record's
+ end less its start before that, no earlier than the buffer's post
+ (`rgfxNoteGPUTimes:`, held by `test_reply_reader_completion`); a buffer with
+ no times (a failed one) starts as it ends. A buffer committed in parts sends
+-its first part's start and its parts' GPU time summed, so its record's end
+-can fall before its last part's end ("A command buffer in parts"). The host
++its parts' GPU time summed as a run that ends at its last part's own end,
++when the GPU was done with it ("A command buffer in parts"). The host
+ places the platform's GPU times on the device's clock as it writes the record
+ (`reims-vgpu-graphics`'s `clock::runtime`), both by one paired read of the
+ two clocks, so the run's length stays the GPU's: unchanged while the platform
+@@ -8399,13 +8399,16 @@ commit. Each outcome the new design allows is one of those two:
+   times": the GPU's waits between parts are for the host's walk, which a
+   Mac's GPU, handed the whole buffer at its commit, never has; one buffer on
+   both x86 Macs spans its encoders' GPU time summed, and macOS's compositor
+-  reads a buffer's GPU times). The record's end so falls before the last
++  reads a buffer's GPU times). That run's end so falls before the last
+   part's own end by those waits (2.3 to 2.6 ms at the median in steady
+-  Launchpad on a Radeon 780M, 11-16), and the guest never reads it as a time:
+-  its `GPUEndTime` is when it took the record and its `GPUStartTime` the
+-  record's span before that ("Completion", below), so it sees the parts' GPU
+-  time summed as the run, ending after the last part's end by the record's
+-  delivery, as a whole buffer's does. While a buffer's parts are
++  Launchpad on a Radeon 780M, 11-16), so the record on the guest's ring is
++  the run moved later to end at the last part's own end, as long as it was:
++  a guest that reads the record's end as a time is never told the GPU was
++  done before it was. The bundle's `GPUEndTime` is when it took the record
++  and its `GPUStartTime` the record's span before that ("Completion", below),
++  so the guest sees the parts' GPU time summed as the run, ending after the
++  last part's end by the record's delivery, as a whole buffer's does. While a
++  buffer's parts are
+   out, from its first part's commit to its last, no other command buffer of
+   its context is committed (each waits at its commit, never at its walk), and
+   the context's range messages that come are carried out after its last
