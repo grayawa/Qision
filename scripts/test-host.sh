@@ -141,6 +141,8 @@ HOST_TESTS="
   stacklayouttest
 "
 
+. scripts/vision-host-tests.sh  # Pision: our tests behind the two lists, and how they are built
+
 have_prebuilt_tests() {
   for t in $PREBUILT_TESTS; do
     [ -f "build/host/$t" ] || return 1
@@ -198,7 +200,7 @@ if [ -x "$CXX" ]; then
   # Compile each shared kernel source once in parallel, then build all host tests in parallel.
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
-  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin device_id diskimage fileport hostlink \
+  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin device_id diskimage event_watch fileport host_stdio hostlink \
            identity iokit iosurface ipc kevent log memobj mig path proc rlimit sandbox scaler sem sensors shm signals \
            sysv_sem torch vm wifi; do
     # shellcheck disable=SC2086
@@ -210,6 +212,7 @@ if [ -x "$CXX" ]; then
     # shellcheck disable=SC2086
     spawn "$CXX" $KFLAGS -static -Wl,--gc-sections "$@" -o "build/host/$out"
   }
+  vision_link_tests  # Pision: our tests, with the NDK
   link_test locktest       tests/host/locktest.cpp "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_lock.o" "$OBJ/proc.o" "$OBJ/darwin.o"
   link_test proclifecycle  -Wl,--wrap=waitid -Wl,--wrap=waitpid -Wl,--wrap=wait4 tests/host/proclifecycle.cpp "$OBJ/fileport.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o" "$OBJ/sysv_sem.o"
   link_test procsignaltest -Wl,--wrap=kill tests/host/procsignaltest.cpp "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"
@@ -246,7 +249,7 @@ if [ -x "$CXX" ]; then
   link_test memobjsharedsnapshottest tests/host/memobjsharedsnapshottest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test identitytest   tests/host/identitytest.cpp "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o"
   link_test deviceidtest   tests/host/deviceidtest.cpp "$OBJ/device_id.o" "$OBJ/path.o" "$OBJ/darwin.o"
-  link_test iokittest      tests/host/iokittest.cpp "$OBJ/iokit.o" "$OBJ/device_id.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
+  link_test iokittest      tests/host/iokittest.cpp "$OBJ/iokit.o" kernel/vision_input.cpp kernel/vision_head.cpp kernel/vision_eyes.cpp kernel/vision_pose.cpp kernel/vision_tracking.cpp kernel/vision_imu.cpp "$OBJ/device_id.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test scalertest     tests/host/scalertest.cpp "$OBJ/scaler.o" "$OBJ/log.o"
   link_test signtest       tests/host/signtest.cpp
   link_test sigpendingtest tests/host/sigpendingtest.cpp
@@ -271,7 +274,7 @@ if [ -x "$CXX" ]; then
     tests/host/vulkanshimtest.c -o build/host/vulkanshimtest
   link_test gpuperftest    tests/host/gpuperftest.cpp
   link_test cputopotest    tests/host/cputopotest.cpp
-  link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o"
+  link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o" "$OBJ/event_watch.o"
   link_test avcseektest     tests/host/avcseektest.cpp
   link_test carplaytouchtest tests/host/carplaytouchtest.cpp
   link_test videosurfacetest tests/host/videosurfacetest.cpp kernel/bsd.cpp "$OBJ/log.o"
@@ -335,6 +338,7 @@ if [ "$TARGET" = local ]; then
     [ -f "$b" ] && chmod 755 "$b"
   done
 fi
+vision_local_tests  # Pision: our tests, where there is no NDK
 # fdtest, xattrtest and machotest need nothing of Android: without the NDK, this machine builds them.
 if [ "$TARGET" = local ] && [ ! -x build/host/fdtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -501,7 +505,7 @@ if [ "$TARGET" = local ] && [ ! -x build/host/cputopotest ]; then
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/iosurfacetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
+    tests/host/iosurfacetest.cpp kernel/iosurface.cpp kernel/event_watch.cpp -o build/host/iosurfacetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/avcseektest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -712,7 +716,7 @@ build_workqtest() {
     spawn "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -fno-stack-protector -c "$src" -o "$o"
   done
   wait_pool
-  "${CXX_HOST:-c++}" -static "$@" -o build/host/workqtest
+  "${CXX_HOST:-c++}" -static -Wl,--wrap=fopen "$@" -o build/host/workqtest
   rm -rf "$WQOBJ"
 }
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then

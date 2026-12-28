@@ -7,9 +7,12 @@
 #include <cstdint>
 
 #include <atomic>
+#include <initializer_list>
 #include <vector>
 
 #include "cred.h"
+#include "idle_exit.h"
+#include "memorystatus.h"
 #include "trap.h"
 
 struct rusage;
@@ -44,6 +47,8 @@ uint32_t pty_owner(unsigned n);
 // watch. Its own word, not one every process shares, so an event wakes only those it
 // concerns. Pid 1's is the table's word, which every process event bumps. Null before init.
 std::atomic<uint32_t>* events_word();
+// Has the process watchers (kevent.cpp) of these processes look again.
+void wake_watchers(const int32_t* pids, int n);
 struct ExitWatch;
 void unwatch_exit(ExitWatch* watch);
 // EVFILT_PROC: a process's counters. False if there is no such process.
@@ -197,6 +202,38 @@ struct MemoryPressure {
   }
 };
 MemoryPressure memory_pressure();
+// EVFILT_MEMORYSTATUS (memory_notes.h). kevent.cpp says which notes this process's watches ask
+// for, and reads the last note to it when its process watcher is woken; pid 1 sends them.
+struct MemoryNote {
+  uint32_t count;  // how many there were: a new one is told by it
+  uint32_t note;
+};
+void ask_memory_notes(uint32_t notes);
+MemoryNote memory_note();
+void take_memory_note(uint32_t count);  // this process has collected the note of that count
+uint32_t memory_level();  // the level now, as its note (kern.memorystatus_vm_pressure_level)
+// proc_info(PROC_INFO_CALL_DIRTYCONTROL): a service says whether it has nothing to do, so that it
+// may be ended when memory is short (idle_exit.h). Returns a Darwin errno; the caller has checked
+// that it may signal `pid`, where XNU does.
+int idle_control(int32_t pid, int flavor, uint32_t flags, uint32_t* answer);
+bool idle_state(int32_t pid, idle_exit::State* out);
+int idle_services(idle_exit::Service* out);  // those that enrolled, kMaxProcs at most
+// Ends one, if it still has nothing to do. The first process's.
+bool end_idle_service(const idle_exit::Service& s);
+// Whether somebody has asked it for something and waits, whatever it says itself (ipc.h).
+bool service_awaited(const idle_exit::Service& s);
+// Whether this kernel ended `pid` for want of memory, with XNU's number for the cause: launchd asks,
+// as a job that has gone this way did not fail and need not run again before somebody asks for it.
+bool jetsam_ended(int32_t pid, uint32_t* cause);
+// Per-process memorystatus state (limits and jetsam priority) and monotonic footprint peak.
+bool get_memorystatus(int32_t pid, memorystatus::State* out);
+bool set_jetsam_priority(int32_t pid, int32_t priority, uint64_t user_data);
+bool set_memlimit(int32_t pid, int32_t xnu_active_mb, int32_t xnu_inactive_mb);
+uint64_t update_footprint_peak(int32_t pid, uint64_t fp);
+// Incremented in this process on execve / POSIX_SPAWN_SETEXEC (same host PID, new image).
+uint32_t self_exec_gen();
+// The level is this note's, whatever the host's memory, until kNormal is forced and told.
+void force_memory_level(uint32_t level);
 inline int32_t memorystatus_level() { return memory_pressure().level; }
 bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
@@ -264,12 +301,15 @@ int guest_pids(int32_t (&out)[kMaxProcs]);
 int filter_pids(int type, uint32_t arg, int32_t (&out)[kMaxProcs]);
 
 struct Memory {
-  uint64_t size, resident, peak, anon, file, swap, locked, csw;
-  uint64_t footprint() const { return anon + swap; }
+  uint64_t size, resident, peak, anon, file, swap, phys_footprint, locked, csw;
+  uint64_t footprint() const { return phys_footprint ? phys_footprint : (anon + swap); }
 };
 // Sum of non-PROT_NONE mappings within the guest address range (excludes ikernel's reservation).
 uint64_t guest_vsize(int host_pid);
-bool memory(int host_pid, Memory& out, bool want_vsize = false);
+// Reads /proc/<host_pid>/status (VmRSS, VmHWM, RssAnon, VmSwap, context switches).
+// Walks /proc/<host_pid>/smaps_rollup (Pss_Anon + SwapPss) only when want_rollup is true, so
+// multi-process loops (coalition_resource_usage, taskinfo) stay on the cheap status path.
+bool memory(int host_pid, Memory& out, bool want_vsize = false, bool want_rollup = false);
 struct DiskIO {
   uint64_t read, written;
 };
@@ -439,6 +479,14 @@ bool container_of_pid(int32_t pid, char* out, size_t cap);
 bool self_container(char* out, size_t cap);
 // Lock-free check for whether the calling process currently has a non-empty container.
 bool has_container();
+// Whether this process is an app that was installed, or an extension of one.
+bool installed_app();
+// Whether the program at `path` (resolved) is none of the firmware's: it is on the data volume, as an installed app is and
+// whatever an app writes and then runs. The firmware's own apps there are told by fwprep's list (firmware_apps.go).
+bool outside_firmware(const char* path);
+// Whether this process may do what an entitlement of `keys` is for: it runs as root, or its program's
+// signature has one. An installed app's does not count: nothing here checked who signed it.
+bool entitled(std::initializer_list<const char*> keys);
 // Per-task dyld_all_image_infos for SET_DYLD_IMAGES and TASK_DYLD_INFO.
 bool update_dyld_info(uint64_t addr, uint64_t size);
 bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);

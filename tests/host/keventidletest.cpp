@@ -55,6 +55,9 @@ std::atomic<uint32_t>* events_word() {
 }
 void post_signal(int32_t, int) {}
 uint32_t signal_posts(int32_t, int) { return 0; }
+void ask_memory_notes(uint32_t) {}
+MemoryNote memory_note() { return {}; }
+void take_memory_note(uint32_t) {}
 void set_signal_watched(bool) {}
 uint32_t watch_signal(int32_t) { return 0; }
 void unwatch_exit(ExitWatch*) {}

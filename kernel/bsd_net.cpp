@@ -4896,7 +4896,8 @@ void necp_after_fork() { g_meta_lock.unlock(); g_ctl_lock.unlock(); g_necp_lock.
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 void necp_reset(NecpReset how) {
   if (how != NecpReset::Exec) {
-    for (auto& w : g_local_dgram_state) w.store(0, std::memory_order_relaxed);
+    for (auto& w : g_local_dgram_state)  // (a store alone copies the parent's page)
+      if (w.load(std::memory_order_relaxed)) w.store(0, std::memory_order_relaxed);
   } else {
     for (size_t w = 0; w < kInertBits / 32; ++w) {
       uint64_t word = g_local_dgram_state[w].load(std::memory_order_relaxed);

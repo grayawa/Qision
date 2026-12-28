@@ -61,6 +61,9 @@ uint32_t signal_posts(int32_t pid, int dsig) {
 static std::atomic<int> g_watched{-1};
 static std::atomic<uint32_t> g_sig_reads{0}, g_state_reads{0}, g_state_pids{0}, g_bad_pids{0};
 static std::atomic<uint32_t> g_execs{0};
+void ask_memory_notes(uint32_t) {}
+MemoryNote memory_note() { return {}; }
+void take_memory_note(uint32_t) {}
 void set_signal_watched(bool on) { g_watched.store(on ? 1 : 0); }
 uint32_t watch_signal(int32_t dsig) {
   g_watched.store(1);

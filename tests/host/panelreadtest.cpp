@@ -186,6 +186,11 @@ int main() {
       {0x424b4449u, 188},  // IDKB keyboard: header, 40-byte UUID, 128-byte name
       {0x444d4449u, 188},  // IDMD mouse device
       {0x44474449u, 188},  // IDGD gamepad device
+      {0x494e5849u, 88},   // IXNI natural input
+      {0x50485849u, 68},   // IXHP head pose
+      {0x52545849u, 2304}, // IXTR the headset's tracking
+      {0x57545849u, 20},   // IXTW its opt-in
+      {0x57565849u, 20},   // IXVW whether the headset is worn
   };
   for (int i = 0; i < 16; ++i) {
     for (const Record& record : kRecords) {

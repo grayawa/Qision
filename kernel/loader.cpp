@@ -37,6 +37,7 @@
 #include "path.h"
 #include "signals.h"
 #include "trap.h"
+#include "vision_tables.h"  // Pision
 #include "vm.h"
 
 namespace idroid::loader {
@@ -227,6 +228,7 @@ void map_cache_file(const char* host_path, bool first) {
     ILOG(kLoad, "cache %s: %#llx+%#llx prot %u", strrchr(host_path, '/') + 1,
          (unsigned long long)cm.addr, (unsigned long long)cm.size, cm.init_prot);
   }
+  if (vision::g_tables) vision::tables_cache_file(host_path, fd);  // Pision
   if (first) {
     memcpy(g_cache.uuid, hdr + 0x58, 16);
     // dyldInCacheMH / dyldInCacheEntry (dyld_cache_header offsets 0x78/0x80, dyld-1378)
@@ -1003,6 +1005,7 @@ void map_shared_cache(const char* guest_dir) {
   g_cache_ready = false;
   g_cache_overflow = false;
   g_nexec_maps = 0;
+  vision::tables_cache_files_reset();  // Pision
   snprintf(g_cache_dir, sizeof g_cache_dir, "%s", guest_dir);
   char host[path::kMax];
   if (path::resolve(guest_dir, true, host) != 0) fatal("cache dir %s", guest_dir);

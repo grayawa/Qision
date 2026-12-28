@@ -46,6 +46,8 @@
 #include "../../kernel/scaler.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/trap.h"
+#include "../../kernel/vision_picture.h"
+#include "../../kernel/vision_tracking.h"
 #include "../../kernel/vm.h"
 
 // The rest of the kernel is not part of this unit: the host hooks iokit.cpp links against
@@ -78,6 +80,11 @@ int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
     *addr = reinterpret_cast<uint64_t>(frame_info_queue);
     return 0;
   }
+  if (size == vision_tracking::kMemoryBytes) {
+    void* p = mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    *addr = reinterpret_cast<uint64_t>(p);
+    return p == MAP_FAILED;
+  }
   if (size != sizeof queues[0] || used == 8) return 1;
   *addr = reinterpret_cast<uint64_t>(queues[used++]);
   return 0;
@@ -98,7 +105,7 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 }
 }  // namespace trap
 
-static bool g_test_mac = false;
+static bool g_test_mac = false, g_test_vision = false;
 static bool g_test_tv = false;
 static bool g_test_homeview = false;
 
@@ -108,11 +115,28 @@ bool mac() { return g_test_mac; }
 bool homeview() { return g_test_homeview; }
 bool tv() { return g_test_tv || homeview(); }
 bool phone() { return !g_test_mac && !tv(); }
+bool vision() { return g_test_vision; }
 const Identity& get() {
   static Identity i;
   return i;
 }
 }  // namespace identity
+
+namespace fileport {
+uint64_t keep(int fd) { return static_cast<uint64_t>(dup(fd)); }
+int copy(uint64_t key) { return dup(static_cast<int>(key)); }
+void port_gone(uint64_t key) { close(static_cast<int>(key)); }
+}  // namespace fileport
+
+namespace ipc {
+void defer_fileport(uint64_t) {}  // of a reader of the tracking that is gone: tests/host/visiontrackingtest.cpp
+}  // namespace ipc
+
+namespace vision {
+void picture_shown(uint32_t, const hostlink::Picture&) {}
+bool picture_now(const hostlink::Picture&) { return false; }
+void home_watch(void (*)(bool), bool (*)()) {}
+}  // namespace vision
 
 namespace proc {
 Transfers& transfers() {
@@ -121,6 +145,8 @@ Transfers& transfers() {
 }
 bool g_sileo_enabled = true;  // the packages' IOKit services are published
 int32_t self_pid() { return 4242; }
+static bool g_entitled = true;
+bool entitled(std::initializer_list<const char*>) { return g_entitled; }
 }  // namespace proc
 
 namespace commpage {
@@ -196,6 +222,11 @@ int32_t event_method(uint64_t name, uint32_t, std::span<const uint64_t> in, std:
   return 0;
 }
 bool event_wait(uint64_t, uint64_t, uint32_t) { return true; }
+bool event_wait_for(uint64_t, uint64_t, uint32_t, uint64_t* now, int) {
+  if (now) *now = 0;
+  return true;
+}
+void event_signal_for(uint64_t, uint64_t) {}
 void event_signal(uint64_t name, uint64_t value) {
   if (!g_swap_track_presents) return;
   {
@@ -208,7 +239,7 @@ gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_
                                  uint32_t, uint64_t) {
   return gpulink::SwapResult::Separate;
 }
-bool present_surface(uint32_t, bool*, uint64_t, uint64_t, uint32_t, uint64_t) { return false; }
+bool present_surface(uint32_t, bool*, uint64_t, uint64_t, uint32_t, uint64_t, const FrameView&) { return false; }
 // The swaps shown, then a host with no display: the thread that carries them ends.
 int shown(int*, Shown* out, int max, uint32_t, unsigned) {
   if (shown_swaps.empty()) return -2;
@@ -249,6 +280,8 @@ void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
 void brightness(uint32_t) {}
 void color_matrix(const float[9]) {}
+static uint32_t g_tracking = 0;
+void tracking(uint32_t kinds) { g_tracking = kinds; }
 static uint32_t g_sensor_rates[hostlink::kSensors + 1] = {};
 static bool g_sensor_rate_seen[hostlink::kSensors + 1] = {};
 void sensor_interval(Sensor s, uint32_t us) {
@@ -265,6 +298,11 @@ bool sensor_interval_of(Sensor s, uint32_t* out_us) {
   return true;
 }
 void set_scanout(bool (*)(Picture*), void (*)()) {}
+void publish_front(uint32_t, bool, bool) {}
+uint32_t published_front(bool* ours) {
+  *ours = true;
+  return 0;
+}
 static void (*g_changed_hook)() = nullptr;
 void changed(bool) {
   ++g_changed_calls;
@@ -403,6 +441,7 @@ void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&
 }  // namespace scaler
 
 namespace ipc {
+int current_task() { return 0; }
 uint64_t io_interest_create(uint32_t, uint64_t) { abort(); }
 uint64_t io_matching_create(uint32_t, uint32_t) { abort(); }
 bool io_interest_alive(uint64_t) { abort(); }
@@ -612,6 +651,11 @@ static mig::ReplySpec hid_request(uint32_t routine, mig::Kobj kind, uint64_t obj
 }
 
 static uint32_t* open_hid_queue(uint64_t node, uint64_t& conn) {
+  // Refused without the entitlement, whoever asks; nothing is left open.
+  idroid::proc::g_entitled = false;
+  auto refused = hid_request(2862, mig::Kobj::kIoObject, node, 0x65737563 /* esuc */);
+  idroid::proc::g_entitled = true;
+  if (static_cast<uint32_t>(refused.ret) != 0xe00002e2 || !refused.ports.empty()) return nullptr;
   auto opened = hid_request(2862, mig::Kobj::kIoObject, node, 0x65737563 /* esuc */);
   if (opened.ret || opened.ports.size() != 1) return nullptr;
   if (ipc::kobject_of(opened.ports[0], &conn) == mig::Kobj::kNone) return nullptr;
@@ -1628,6 +1672,17 @@ static void test_aks_ref_key_dispatch() {
                logged.find("AppleKeyStore type 0 selector 11") != std::string::npos &&
                logged.find("AppleKeyStore type 0 selector 43") != std::string::npos,
            1);
+    // Pision: of visionOS's calls no body at all, for they can carry the head, the hands and the gaze.
+    auto plain_call = [&] { call_method(aks_conn, 63, {0x5ec7e7}, wrap_secret, sizeof wrap_secret, 0); };
+    const std::string phones = capture_missing_log(plain_call, cap_ok);
+    g_test_vision = true;
+    const std::string visions = capture_missing_log(plain_call, cap_ok);
+    g_test_vision = false;
+    expect("--log missing shows a call's body, and visionOS's never",
+           phones.find("io_connect_method body") != std::string::npos &&
+               visions.find("io_connect_method body") == std::string::npos &&
+               visions.find("AppleKeyStore type 0 selector 63") != std::string::npos,
+           1);
     expect("AKS selector 10 wraps 16B key to 24B ciphertext without leaking plaintext",
            unwrap_in.size() == 24 &&
                memmem(unwrap_in.data(), unwrap_in.size(), wrap_secret, sizeof wrap_secret) == nullptr,
@@ -1697,6 +1752,83 @@ static int32_t acm_call(uint64_t conn, const std::string& command, uint32_t room
   fclose(capture);
   reply.assign(out.payload.begin(), out.payload.end());
   return served ? out.ret : 0x7fffffff;
+}
+
+// io_connect_method with scalars, and the log it writes.
+static int32_t scalar_call(uint64_t conn, uint32_t selector, std::initializer_list<uint64_t> in, uint32_t room, uint64_t* first) {
+  std::string data;
+  put32(data, selector);
+  put32(data, static_cast<uint32_t>(in.size()));
+  for (uint64_t v : in) data.append(reinterpret_cast<const char*>(&v), 8);
+  put32(data, 0);      // no struct
+  data.append(16, 0);  // none out of line
+  put32(data, 0);
+  put32(data, room);
+  data.append(16, 0);
+  mig::Request rq{};
+  rq.id = 2865;
+  rq.kobj_data = conn;
+  rq.data = rq.body = reinterpret_cast<const uint8_t*>(data.data());
+  rq.data_size = static_cast<uint32_t>(data.size());
+  rq.size = 24 + rq.data_size;
+  mig::ReplySpec out;
+  if (!iokit::serve(mig::Kobj::kIoConnect, rq, out)) return 0x7fffffff;
+  // No struct (its count), then the count of scalars and they.
+  if (!out.ret && out.payload.size() >= 16) memcpy(first, out.payload.data() + 8, 8);
+  return out.ret;
+}
+
+static void test_tracking(bool there) {
+  constexpr int32_t kNotPermitted = static_cast<int32_t>(0xe00002e2), kBadArgument = static_cast<int32_t>(0xe00002c2);
+  std::string match;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>PisionTracking</string></dict>");
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, ask_port(2804, mig::Kobj::kIoObject, 0, match));
+  expect("in the registry", node != ~0ull, there);
+  if (node == ~0ull) return;
+  // Not for who is another program.
+  snprintf(g_exe_path, sizeof g_exe_path, "/usr/libexec/backboardd");
+  expect("open by another", hid_request(2862, mig::Kobj::kIoObject, node, 2).ret, kNotPermitted);
+  expect("which asks for nothing", hostlink::g_tracking, 0);
+  snprintf(g_exe_path, sizeof g_exe_path, "/usr/libexec/arkitd");
+  expect("open for no kind", hid_request(2862, mig::Kobj::kIoObject, node, 0).ret, kBadArgument);
+  auto opened = hid_request(2862, mig::Kobj::kIoObject, node, 2);
+  uint64_t conn = 0;
+  if (opened.ret || opened.ports.size() != 1 || ipc::kobject_of(opened.ports[0], &conn) == mig::Kobj::kNone) {
+    expect("open by arkitd", 1, 0);
+    return;
+  }
+  expect("asks for hands and head", hostlink::g_tracking, 3);
+  auto mapped = [&](uint32_t type, uint32_t flags) {
+    struct __attribute__((packed)) {
+      uint32_t type;
+      uint64_t address, size;
+      uint32_t flags;
+    } body{type, 0, 0, flags};
+    mig::Request rq{};
+    rq.id = 2863;
+    rq.kobj_data = conn;
+    rq.data = reinterpret_cast<const uint8_t*>(&body);
+    rq.data_size = sizeof body;
+    mig::ReplySpec out;
+    if (!iokit::serve(mig::Kobj::kIoConnect, rq, out)) out.ret = 0x7fffffff;
+    return out;
+  };
+  expect("map to write", mapped(0, 1).ret, kNotPermitted);
+  expect("map something else", mapped(1, 0x1001).ret, kBadArgument);
+  auto map = mapped(0, 0x1001);
+  uint64_t at[2] = {};
+  if (map.payload.size() == sizeof at) memcpy(at, map.payload.data(), sizeof at);
+  expect("map to read", !map.ret && at[1] == vision_tracking::kMemoryBytes, 1);
+  if (!at[0]) return;
+  expect("its memory", *reinterpret_cast<const uint32_t*>(at[0]), kIdtmMagic);
+  uint64_t newest = 99;
+  expect("wait in vain", scalar_call(conn, 0, {0, 1}, 1, &newest), static_cast<int32_t>(0xe00002d6));
+  expect("another call", scalar_call(conn, 1, {0, 1}, 1, &newest), kBadArgument);
+  expect("no room for the number", scalar_call(conn, 0, {0, 1}, 0, &newest), kBadArgument);
+  hid_request(2816, mig::Kobj::kIoConnect, conn);
+  expect("the last close asks for nothing", hostlink::g_tracking, 0);
+  expect("a closed connection waits for nothing", scalar_call(conn, 0, {0, 1}, 1, &newest), kBadArgument);
+  expect("nor is it mapped again", mapped(0, 0x1001).ret, kBadArgument);
 }
 
 static void test_credential_manager() {
@@ -2389,6 +2521,20 @@ int main() {
     }
     int status = 0;
     expect("GPU parent PCI IDs", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+  // The headset's tracking: there only in visionOS, and only for arkitd.
+  for (bool with : {false, true}) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      g_test_vision = with;
+      vision_tracking::init();
+      test_tracking(with);
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("the tracking service", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   }
   // The registry loads once per process. Check the camera's class chain on
   // separate boots, including a GPU available only to wallpaper providers.

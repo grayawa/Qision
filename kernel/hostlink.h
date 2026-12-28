@@ -34,10 +34,43 @@
 //     u32 (w_u16 | h_u16 << 16), u32 ((visible ? 0x80000000 : 0) | panel_w | (panel_h << 16))
 //     in framebuffer pixels (sent immediately without the CPU scanout frame rate cap);
 //   a display colour matrix: u32 'IDCX', u32 sequence, two zero words, then nine
-//     row-major f32 coefficients acting on linear RGB. Sent to opted-in clients.
-// Client to server, 20 bytes each but 'IDDM', 'IDKB', 'IDMD', 'IDMR', 'IDGD', 'IDGT' and 'IDGP':
+//     row-major f32 coefficients acting on linear RGB. Sent to opted-in clients;
+//   which tracking visionOS wants (Pision, vision_tracking.h): u32 'IXTW', u32 kinds (1 head, worn
+//     and tracking state, 2 hands, 4 gaze, 8 the head now, 'IXHN'; 0: none), u32 the record's version, u32 0. Sent to
+//     opted-in clients when it changes. Nothing is wanted until it says so.
+// Client to server, 20 bytes each but 'IDDM', 'IDKB', 'IDMD', 'IDMR', 'IDGD', 'IDGT', 'IDGP', 'IXNI', 'IXHP', 'IXTR' and 'IXHN':
 //   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
-//     f32 y (0..1 across the panel, origin top left);
+//     f32 y (0..1 across the panel, origin top left). visionOS has no touch screen: a touch is
+//     a look and a pinch there (vision_input.h), and two more phases, 4 a pointer hovering
+//     and 5 its end, are a look alone; elsewhere they do nothing;
+//   visionOS's natural input (Pision, vision_input.h), 88 bytes: u32 'IXNI', u32 flags (bit 0
+//     the right hand is tracked, 1 it pinches, 2 and 3 the left hand's, 4 the sender's last,
+//     5 the sender does not know where the head is: it speaks of one that has not moved, 6 it
+//     speaks of its room, in the axes of the 'IXHP' it sends, 7 it is the wearer's own eyes and
+//     fingers, which the 'IXTR' it sends have too; without that flag it is a controller's or a
+//     test's, and arkitd finds it in the 'IXTR' in place of the wearer's),
+//     f32 gaze origin[3], direction[3], then for the right and the left hand f32 position[3],
+//     orientation[4] (quaternion x, y, z, w). Metres in visionOS's world: x right, y up,
+//     -z ahead of a head that has not turned. The whole state each time; other systems have
+//     no such input and drop it;
+//   visionOS's head pose (Pision, vision_pose.h), 68 bytes: u32 'IXHP', u32 flags (bit 0 the
+//     sender's origin is not where it was: visionOS's head goes on from where it is, 1 the
+//     sender's last, 2 the pose is in visionOS's world itself, for tests), u64 nanoseconds of
+//     CLOCK_MONOTONIC the pose is for (0: now), then f32 position[3], orientation[4] (quaternion
+//     x, y, z, w), velocity[3], angular velocity[3] (metres and radians a second). In axes of the
+//     sender's own, y up: ikernel sets them on visionOS's world, whose origin is the head as
+//     visionOS first asks for it. Without a sender the head rests there;
+//   the headset's tracking for one frame (Pision), 2304 bytes: u32 'IXTR' and what follows in
+//     vision_tracking_layout.h. Only the kinds that 'IXTW' names, and none while it names none.
+//     It is for arkitd alone; 'IXNI' and 'IXHP' go on beside it. One with the flag "last" ends them until the next, and
+//     may come alone, to say that the headset was taken off;
+//   the head as it is now (Pision), 72 bytes, while 'IXTW' names 8, about 200 a second: u32 'IXHN', u32 a pose's
+//     flags (vision_tracking_layout.h), u64 nanoseconds of CLOCK_MONOTONIC, u32 the room as in 'IXTR', then
+//     f32 position[3], orientation[4], velocity[3], angular velocity[3], as the head's in 'IXTR'. From the
+//     connection that sends 'IXTR';
+//   a test's word on whether the headset is worn, until it says otherwise (Pision, vision_tracking.h, play_worn()): u32
+//     'IXVW', u32 2 taken off, 3 as the headset's host says, 4 worn, then zeros;
+//   tracking opt-in: u32 'IXTW', u32 the version of 'IXTR' the client sends (1), then zeros;
 //   a relative trackpad contact: 'IDTP', same fields as 'IDTC', normalized across the trackpad;
 //   when the touch, keyboard, mouse, gamepad and sensor samples that follow happened: u32 'IDTM', u64
 //     nanoseconds of the host's monotonic clock (CLOCK_MONOTONIC, which Android's input
@@ -179,22 +212,26 @@ void keyboard_leds(unsigned slot, int source, uint32_t mask);
 struct Input {
   enum Kind : uint32_t { kTouch, kTrackpad, kKey, kStylus, kDisconnected, kWheel, kSensor, kDeviceMotion, kGamepad, kMouse,
                          kMouseDevice, kKeyboard, kKeyboardKey, kGamepadDevice, kPadSensor, kPadTouch, kPointer,
-                         kCompassMotion } kind;
+                         kCompassMotion, kNaturalInput, kHeadPose, kTracking, kTrackingAsked, kHeadNow, kVisionWorn } kind;
   unsigned slot;
   const DeviceInfo* device;  // device inventory, valid for the synchronous sink call
+  const uint8_t* record;  // kTracking: the whole record ('IXTR'), valid for the call
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; gamepad: buttons; pointer: buttons, flags; compass: 0, cal_flags
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; gamepad: buttons; pointer: buttons, flags; compass: 0, cal_flags; natural input: flags; wheel: 1 for a Digital Crown
   float x, y, z;  // touch: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
   float pressure;  // stylus tip pressure (0..1)
   float altitude;  // stylus tilt from vertical in radians (0..pi/2, 0 = perpendicular)
   float azimuth;   // stylus azimuth angle in radians (0..2*pi, 0 = +X right, pi/2 = +Y down)
-  float motion[18];  // device motion [0..9], gamepad/mouse axes, or compass motion [0..17]
+  float motion[20];  // device motion [0..9], gamepad/mouse axes, compass motion [0..17], natural input [0..19] or the head now [0..12]
   uint64_t time_ns;  // host monotonic clock (0: now)
 };
 using InputSink = void (*)(const Input&);
 
 // Starts serving (once per process). Input goes to the sink, on the link's thread.
 void start();
+// Whether start() does anything in this process. An installed app never serves the link: its client
+// would then hand it everybody's input.
+void may_serve(bool yes);
 void set_input_sink(InputSink sink);
 
 // Serves the battery link from the first process, which lives as long as the system: the
@@ -253,6 +290,9 @@ void brightness(uint32_t slider);
 
 // How often iOS wants a motion sensor's samples (microseconds between them, 0: none).
 void sensor_interval(Sensor sensor, uint32_t us);
+// Pision: which kinds of the headset's tracking are wanted ('IXTW'), from any process. The process that
+// serves the link gives its sink a kTrackingAsked once a client has been told.
+void tracking(uint32_t kinds);
 // True once the guest has explicitly configured ReportInterval for `sensor`, storing the
 // latest interval (microseconds, 0: off) in *out_us.
 bool sensor_interval_of(Sensor sensor, uint32_t* out_us);
@@ -304,6 +344,15 @@ struct ScanPacer {
   }
 };
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());
+// The display shows the last swap, whichever process made it, but the panel link is served by
+// one process (the first to open a HID service) and its scanout reads that process's front
+// buffer. Where another process owns the framebuffer (visionOS: backboardd serves the link,
+// wakeboardd swaps), each swap is published here, and the serving process reads the published
+// surface itself. `shown_by_host`: the GPU's host shows this one itself. It is told only while a
+// client takes those too, and then a few times a second, or where it stands `still`.
+void publish_front(uint32_t surface, bool shown_by_host = false, bool still = false);
+// The surface of the last publish (0: none), and in `ours` whether this process made it.
+uint32_t published_front(bool* ours);
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.
 void changed(bool shown_by_host = false);

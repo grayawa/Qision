@@ -21,6 +21,7 @@
 #include <initializer_list>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <new>
 #include <string_view>
 
@@ -32,6 +33,8 @@
 #include "path.h"
 #include "pidfd.h"
 #include "shm.h"
+#include "vision_home.h"
+#include "vision_memory.h"
 #include "signals.h"
 #include "vm.h"
 
@@ -71,6 +74,7 @@ constexpr uint32_t kRgfxSelectorMap = 1;
 constexpr uint32_t kRgfxSelFeatures = 3;
 constexpr uint32_t kRgfxSelOpenContext = 0x100;
 constexpr uint32_t kRgfxSelFree = 0x102;
+constexpr uint32_t kRgfxSelSubmit = 0x105;  // object creates and destroys
 constexpr uint32_t kRgfxSelWaitCompletions = 0x107;
 constexpr uint32_t kRgfxSelSurfaceBlock = 0x109;
 constexpr uint32_t kRgfxSelDeviceInfo = 0x10b;
@@ -310,7 +314,7 @@ void note_call(uint32_t selector, int32_t result, uint64_t now_us, uint64_t us) 
     ++s.calls;
     s.calls_us += us;
     if (result != 0) ++s.failed;
-    if (selector == 0x105) ++s.submits, s.submits_us += us;  // object creates and destroys
+    if (selector == kRgfxSelSubmit) ++s.submits, s.submits_us += us;
     if (s.calls == 1 || us > s.longest_us) {
       s.longest_us = us;
       s.longest_selector = selector;
@@ -347,23 +351,30 @@ int dial() {
     errno = error;
     return -1;
   }
+  if (fd >= 0) vision::memory_host(fd);  // Pision
   return fd;
 }
 
 // One request and its reply. The reply's bytes past its header land in `bytes`, a file it
 // carries in *passed.
 bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink::Reply& rp,
-              std::vector<uint8_t>& bytes, int* passed = nullptr, bool* submitted = nullptr) {
+              std::vector<uint8_t>& bytes, int* passed = nullptr, bool* submitted = nullptr, int kick = -1) {
   iovec out[2] = {{const_cast<gpulink::Request*>(&rq), sizeof rq},
                   {const_cast<void*>(struct_in), rq.struct_in_size}};
   msghdr msg{};
   msg.msg_iov = out;
   msg.msg_iovlen = rq.struct_in_size ? 2 : 1;
   ssize_t n;
-  do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+  do n = sendmsg(fd, &msg, MSG_NOSIGNAL | (kick >= 0 ? MSG_DONTWAIT : 0));
   while (n < 0 && errno == EINTR && !thread_ending());
   if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) return false;
   if (submitted) *submitted = true;
+  if (kick >= 0) {  // given up once `kick` is readable: the caller closes the connection
+    pollfd p[2] = {{fd, POLLIN, 0}, {kick, POLLIN, 0}};
+    while (poll(p, 2, -1) < 0)
+      if (errno != EINTR) return false;
+    if (!p[0].revents) return false;
+  }
   const bool small_reply = rq.op != gpulink::kHello && rq.struct_out_max <= 256;
   alignas(gpulink::Reply) uint8_t small_buf[sizeof rp + 256];
   uint8_t* recv_buf = small_buf;
@@ -384,7 +395,7 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   reply.msg_controllen = sizeof control;
   // WaitCompletions can sleep indefinitely when exec has stopped the
   // submitting threads. Discard the connection along with its pending reply.
-  do n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC);
+  do n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC | (kick >= 0 ? MSG_DONTWAIT : 0));
   while (n < 0 && errno == EINTR && !thread_ending());
   if (n < 0) return false;  // No control message was received.
   int got = -1;
@@ -536,7 +547,8 @@ GonePorts* g_gone = nullptr;
 
 // A request of no client's, on `fd`: the reply's result, kIOReturnNotReady where the host is
 // gone.
-int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
+int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr,
+                   int kick = -1) {
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
   rq.op = op;
@@ -544,7 +556,7 @@ int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in, u
   if (op == gpulink::kSurfaceClientGone) rq.scalars_out = 1;
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
-  if (!exchange(fd, rq, nullptr, rp, bytes)) return kIOReturnNotReady;
+  if (!exchange(fd, rq, nullptr, rp, bytes, nullptr, nullptr, kick)) return kIOReturnNotReady;
   if (op == gpulink::kSurfaceClientGone && (rp.scalars_out != 1 || rp.struct_out_size))
     return kIOReturnNotReady;
   if (out0) *out0 = rp.out[0];
@@ -581,7 +593,7 @@ int prefer_private(int fd) {
   return high;
 }
 
-int take_plain() {
+int take_plain(bool interruptible = false) {
   int fd;
   {
     std::lock_guard<std::mutex> hold(g_plain_lock);
@@ -591,22 +603,23 @@ int take_plain() {
       return fd;
     }
     // fork 必须看到所有已创建的连接，包括正在连接或等回复的。收发期间不持锁。
-    fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    // The event watcher must also be able to stop with a full listen queue.
+    fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | (interruptible ? SOCK_NONBLOCK : 0), 0);
     if (fd < 0) return -1;
     // A low fd can serve this call but cannot be cached across spawn's CLOEXEC_DEFAULT.
     fd = prefer_private(fd);
     g_plain_all.push_back(fd);
   }
-  if (connect_host(fd)) return fd;
+  if (connect_host(fd) && (!interruptible || fcntl(fd, F_SETFL, 0) == 0)) return fd;
   give_plain(fd, false);
   return -1;
 }
 
-int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
+int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr, int kick = -1) {
   if (g_host.empty()) return kIOReturnUnsupported;
-  const int fd = take_plain();
+  const int fd = take_plain(kick >= 0);
   if (fd < 0) return kIOReturnNotReady;
-  const int32_t r = plain_call(fd, op, in, out0);
+  const int32_t r = plain_call(fd, op, in, out0, kick);
   // 断链时主机可能已经分配了事件名，不可重发同一请求。
   give_plain(fd, r != kIOReturnNotReady);
   return r;
@@ -635,10 +648,16 @@ void tell_gone_ports() {
   if (fd >= 0) give_plain(fd, true);
 }
 
+// A surface's registration under way: the client that asked, and whether its answer was lost.
+struct SurfaceAsk {
+  uint64_t client = 0;
+  bool lost = false;
+};
+
 int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::string& struct_in,
                     uint64_t struct_out_max, std::span<uint64_t> out,
                     std::vector<uint8_t>& struct_out, gpulink::Op op = gpulink::kMethod,
-                    bool require_open = false, uint64_t* unconfirmed = nullptr) {
+                    bool require_open = false, SurfaceAsk* surface_ask = nullptr) {
   const bool bad_args = in.size() > gpulink::kScalars || out.size() > gpulink::kScalars ||
                         struct_in.size() > gpulink::kStructMax;
   const bool need_surface_prep =
@@ -656,10 +675,10 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &at, &length))
       return kIOReturnUnsupported;
     const uint64_t more[] = {in[0], in[1], in[2], in[3], in[4], in[5], at, length};
-    uint64_t client = 0;
+    SurfaceAsk ask;
     const int32_t result = host_method(selector, more, struct_in, struct_out_max, out, struct_out,
-                                       op, require_open, &client);
-    iosurface::registration_done(static_cast<uint32_t>(in[4]), client);
+                                       op, require_open, &ask);
+    iosurface::registration_done(static_cast<uint32_t>(in[4]), ask.client, ask.lost);
     return result;
   }
   if (selector == kRgfxSelFree && in.size() == 1) {
@@ -692,12 +711,15 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   for (size_t i = 0; i < in.size(); ++i) rq.in[i] = in[i];
   gpulink::Reply rp{};
   bool submitted = false;
+  if (surface_ask) {
+    surface_ask->client = owner;
+    iosurface::registration_asked(static_cast<uint32_t>(in[4]), owner);
+  }
   const bool answered = exchange(fd, rq, struct_in.data(), rp, struct_out, nullptr, &submitted);
   // Closing the accelerator shuts down the socket even if the host has
   // not yet entered surface_block. Remember this connection's client id,
   // not the possibly reopened client. A failed send cannot have queued a packet.
-  if (unconfirmed && submitted && (!answered || rp.result == kIOReturnAborted))
-    *unconfirmed = owner;
+  if (surface_ask) surface_ask->lost = submitted && (!answered || rp.result == kIOReturnAborted);
   give_connection(fd, generation, answered);
   if (!answered) {
     // The client ended under the call (its close here, or the host's end).
@@ -990,6 +1012,8 @@ void reset_after_fork() {
   g_opens = 0;
 }
 
+#include "vision_gpu.inc"  // Pision: shared textures' tokens, events for a watcher, purged surfaces
+
 int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
                const std::string& struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
                std::vector<uint8_t>& struct_out) {
@@ -1014,6 +1038,9 @@ int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
   }
 
   if (!g_host.empty()) {
+    std::optional<ExportToken> exported;
+    if (!shared_texture_token(selector, in, exported)) return kIOReturnNotFound;  // Pision (vision_gpu.inc)
+    const vision::HomeWork work(selector == kRgfxSelSubmit);  // Pision (vision_home.h)
     if (!log_on(Log::kFrames) || selector == kRgfxSelWaitCompletions)
       return host_method(selector, in, struct_in, struct_out_max, out, struct_out, gpulink::kMethod,
                          true);
@@ -1207,10 +1234,16 @@ void frame_thread(bool compositor) {
 }
 
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns, uint32_t swap,
-                     uint64_t not_before_ns) {
+                     uint64_t not_before_ns, const FrameView& view) {
   uint64_t out = 0;
+  uint64_t v[4];
+  static_assert(sizeof v == sizeof view);
+  memcpy(v, &view, sizeof v);
   const bool shown =
-      display_call(gpulink::kPresent, {surface, since_ns, period_ns, swap, not_before_ns}, &out) == 0;
+      (view.kind == kFrameViewNone
+           ? display_call(gpulink::kPresent, {surface, since_ns, period_ns, swap, not_before_ns}, &out)
+           : display_call(gpulink::kPresent,
+                          {surface, since_ns, period_ns, swap, not_before_ns, v[0], v[1], v[2], v[3]}, &out)) == 0;
   if (copied) *copied = shown && out == 1;
   return shown;
 }

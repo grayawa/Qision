@@ -175,6 +175,21 @@ fragment float4 route_fetch(float4 prior [[color(0)]]) {
   return float4(prior.g, prior.r, prior.b, 1);
 }
 
+// metaladdress's: words read, and written, through the pointer an argument buffer holds.
+struct AddressArguments {
+  device uint* words [[id(0)]];
+};
+
+kernel void address_read(constant AddressArguments& a [[buffer(0)]], device uint* out [[buffer(1)]],
+                         uint i [[thread_position_in_grid]]) {
+  out[i] = a.words[i];
+}
+
+kernel void address_write(constant AddressArguments& a [[buffer(0)]], constant uint& seed [[buffer(1)]],
+                          uint i [[thread_position_in_grid]]) {
+  a.words[i] = i * 5 + seed;
+}
+
 struct PhotoPlanes {
   texture2d<float> source [[id(0)]];
   texture2d<float, access::write> dest [[id(1)]];

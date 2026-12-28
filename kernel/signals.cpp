@@ -132,10 +132,14 @@ namespace {
 
 // The blocks (a thread's ThreadHost and the stack its traps run on) of threads that have
 // ended. A thread cannot unmap the stack it is ending on, so its block waits here until
-// the thread is gone and the next new thread takes it over.
+// the thread is gone and the next new thread takes it over. What it holds meanwhile is
+// only its addresses: the next thread to end gives its pages back to the host (a block is
+// mostly the deepest its thread's traps ever went, and of no use to the thread after it).
+// The addresses stay, because a thread that looked a peer up may still read the peer's block.
 struct Retired {
   uint64_t base;
   int32_t tid;
+  bool empty;  // its pages went back
 };
 constexpr int kMaxRetired = 256;
 Retired g_retired[kMaxRetired];
@@ -1094,16 +1098,37 @@ void thread_retire() {
       }
     }
   }
-  if (g_nretired < kMaxRetired) g_retired[g_nretired++] = {reinterpret_cast<uint64_t>(th), static_cast<int32_t>(gettid())};
+  for (int i = 0; i < g_nretired; ++i) {
+    if (g_retired[i].empty || !thread_gone(g_retired[i].tid)) continue;
+    madvise(reinterpret_cast<void*>(g_retired[i].base), ThreadHost::kStackSize, MADV_DONTNEED);
+    g_retired[i].empty = true;
+  }
+  if (g_nretired < kMaxRetired)
+    g_retired[g_nretired++] = {reinterpret_cast<uint64_t>(th), static_cast<int32_t>(gettid()), false};
 }
 
 void threads_retired_reset() {
   // After fork: the list's lock may have been held by a thread that is not here. The
   // blocks listed are threads' of the parent, gone here: the next new threads take them.
   new (&g_retired_lock) Lock();
-  // The threads of the parent but this one are not here.
-  for (auto& slot : g_live)
-    if (slot.load() != g_tls_th) slot.store(nullptr);
+  auto empty = [](uint64_t base) {
+    // The child's share of what the parent's thread wrote there: nobody reads it here, and
+    // kept, it would outlive the parent's thread for as long as this process lives.
+    madvise(reinterpret_cast<void*>(base), ThreadHost::kStackSize, MADV_DONTNEED);
+  };
+  for (int i = 0; i < g_nretired; ++i) {
+    if (!g_retired[i].empty) empty(g_retired[i].base);
+    g_retired[i].empty = true;
+  }
+  // The threads of the parent but this one are not here: their blocks are free ones too.
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load();
+    if (!th || th == g_tls_th) continue;
+    slot.store(nullptr);
+    const int32_t tid = th->host_tid;
+    empty(reinterpret_cast<uint64_t>(th));
+    if (g_nretired < kMaxRetired) g_retired[g_nretired++] = {reinterpret_cast<uint64_t>(th), tid, true};
+  }
   g_unregistered.store(0);
   if (g_tls_th && !live_has(g_tls_th)) live_add(g_tls_th);
 }
@@ -1834,9 +1859,16 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   }
   if (!vm::in_guest(pc)) {
     // A fault in the kernel itself: report and die with the default action.
-    logf("ikernel: host fault signal %d pc %#llx lr %#llx addr %#llx (%s)", sig, (unsigned long long)pc,
-         (unsigned long long)uc->uc_mcontext.regs[30],
-         (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr), g_exe_path);
+    if (si->si_code <= 0) {
+      // Sent by a process, so no fault: si_addr would only show the sender's pid and uid as an address.
+      logf("ikernel: host signal %d sent by host pid %d uid %d (code %d) pc %#llx lr %#llx (%s)", sig, si->si_pid,
+           static_cast<int>(si->si_uid), si->si_code, (unsigned long long)pc,
+           (unsigned long long)uc->uc_mcontext.regs[30], g_exe_path);
+    } else {
+      logf("ikernel: host fault signal %d pc %#llx lr %#llx addr %#llx (%s)", sig, (unsigned long long)pc,
+           (unsigned long long)uc->uc_mcontext.regs[30],
+           (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr), g_exe_path);
+    }
     // Host frame chain (symbolize with llvm-addr2line -e build/android/ikernel).
     uint64_t fp = uc->uc_mcontext.regs[29];
     for (int i = 0; i < 12 && fp && !(fp & 7); ++i) {

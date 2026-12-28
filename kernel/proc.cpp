@@ -59,6 +59,8 @@
 #include "threads.h"
 #include "vm.h"
 
+#include "vision_proc.h"  // Pision: the headers of our parts
+
 namespace idroid {
 extern char g_exe_path[1024];
 }
@@ -109,8 +111,10 @@ pid_t fork_guest() {
   int saved_errno;
   {
     auto placement = home_cores::before_clone();
+    host_stdio::before_fork();
     child = ::fork();
     saved_errno = errno;
+    host_stdio::after_fork();
   }
   vm::share_after_fork();
   probes_after_fork();
@@ -195,6 +199,13 @@ struct Proc {
   bool sigchld_posted;            // SIGCHLD for this child has been posted (once per child)
   uint32_t sig_posted[32];        // EVFILT_SIGNAL: signals posted to it, by number
   bool sig_watched;               // it has an EVFILT_SIGNAL watch (posts then wake it)
+  uint32_t memory_asked;          // EVFILT_MEMORYSTATUS: the notes its watches ask for (memory_notes.h)
+  uint32_t memory_told;           // the pressure levels it was told of and not released from
+  MemoryNote memory_note;         // the last note to it, and how many there were
+  uint32_t memory_taken;          // the count of the last one that a thread of it collected
+  idle_exit::State idle;          // whether it has said that it has nothing to do (idle_exit.h)
+  memorystatus::State jetsam;     // per-process jetsam priority and non-fatal memory limits
+  std::atomic<uint64_t> footprint_peak;  // monotonic peak phys_footprint (Pss_Anon + SwapPss)
   bool killed;                    // sent SIGKILL: its parent's observer looks for it soon
   // Its process watcher (kevent's proc_main) sleeps on this word unless it is pid 1: bumped
   // and futex-woken only by the events it follows (see Wakes).
@@ -243,6 +254,8 @@ struct Table {
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
   std::atomic<MemoryPressure> pressure;  // shared percentage and sample validity
+  std::atomic<uint32_t> memory_level;    // the level of memory_notes.h that this stands for
+  std::atomic<uint32_t> memory_forced;   // kern.memorypressure_manual_trigger's (0: none)
   std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
   std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
   bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
@@ -265,6 +278,7 @@ static_assert(std::atomic<MemoryPressure>::is_always_lock_free);
 static_assert(sizeof(std::atomic<MemoryPressure>) == sizeof(std::atomic<int32_t>));
 Table* g;
 int g_self = 0;  // slot (== task) of this process
+std::atomic<uint32_t> g_exec_gen{0};  // bumped in this process on execve / POSIX_SPAWN_SETEXEC
 
 Proc& self() { return g->procs[g_self]; }
 
@@ -330,7 +344,7 @@ constexpr char kAppsDir[] = "/var/containers/Bundle/Application/";
 // to see whether it fails, and a child that was made all the same cannot use the frameworks of its
 // parent and ends on a fault. An app whose signature asks for no sandbox may.
 bool may_fork() {
-  if (!strstr(self().path, kAppsDir)) return true;
+  if (!installed_app()) return true;
   char value[16];
   return trap::entitlement(self().path, "com.apple.private.security.no-sandbox", value, sizeof value);
 }
@@ -420,6 +434,7 @@ void finish_cleanup(int slot, int task, int32_t pid) {
     const Proc& p = g->procs[slot];
     if (p.pid != pid || (p.task_gone && !p.cleanup_pending)) return;
   }
+  if (ipc::pid_of_task(task) == pid) iosurface::task_gone(task);
   ipc::task_destroy(task, pid);
   shm::Hold h(g->lock);
   Proc& p = g->procs[slot];
@@ -492,6 +507,7 @@ Proc* by_pid(int32_t pid) {
 
 // Proc::killed_by for a process this kernel's jetsam shed: it says so as it sheds it.
 constexpr int32_t kKilledByJetsam = -1;
+constexpr int32_t kKilledForIdleness = -2;  // the same, of a service with nothing to do (idle_exit.h)
 
 // Sends SIGKILL to guest `gpid` (host `hpid`) for `sender`, a guest pid or kKilledByJetsam,
 // and records the sender first, so the parent that finds the process dead (poll_children)
@@ -840,6 +856,7 @@ void init_first(int32_t pid) {
     logf("ikernel: child subreaper unavailable: %s", strerror(errno));
   g->next_pid = pid + 1;
   g->pressure.store({80, false});  // until the first pressure sample
+  g->memory_level.store(memory_notes::kNormal);
   shared_slot("personas", 32 * 1024);
   shared_slot("audit", 16 * 1024);
   shared_slot("loopback", sizeof(shm::Lock));
@@ -1306,7 +1323,11 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   ipc::set_reclaim_buffer(0, 0);
   char resolved[path::kMax];
   record_exec_image(path_buf, resolved, sizeof resolved, argc, argv);
+  vision_tracking::image(g_exe_path, resolved);  // Pision: who may read the headset's tracking
+  vision_imu::image();
+  vision::started(resolved, argc > 1 ? argv[1] : nullptr);  // Pision
   exec_affinity(resolved);
+  wait_trace::exec(resolved, wait_trace::g_programs && program_matches(resolved, wait_trace::g_programs));  // Pision
   snprintf(g_exe_path, 1024, "%s", resolved);
   // Opt-in rootless ElleKit / TweakInject injection into SpringBoard, UIKit apps and the
   // daemons tweaks name (load_tweak_daemons). Disabled by default. Both --sileo and --tweaks must be enabled; a guest process
@@ -1531,6 +1552,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   if (trap::entitlement(resolved, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
   if (profile) set_sandboxed();
   sandbox::on_exec(resolved);
+  hostlink::may_serve(!strstr(resolved, kAppsDir));
   probes_enable(only_matches(resolved));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
@@ -1649,6 +1671,7 @@ void note_tweak_culprit(const char* dylib_name, bool from_backtrace) {
 void on_exit(int status) {
   int none = 0;
   if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
+  vision::ended(status);  // Pision
   if (g) {
     if (self().pid == 1 || log_on(Log::kLoad))
       logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
@@ -1872,6 +1895,9 @@ bool is_protected_daemon(const char* path) {
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
       "launchservicesd",      "coreservicesd",       "secinitd",         "coreauthd",
       "amfid",                "pboard",              "xpcproxy",
+      // Pision: visionOS's picture and input: the compositor, the tracking and its scheduler, and
+      // the service SurfBoard waits for (docs/vision/memory.md).
+      "wakeboardd",           "arkitd",              "polarisd",         "userexperiencemanagerd",
   };
   for (std::string_view k : kCore)
     if (base == k) return true;
@@ -1991,16 +2017,18 @@ void ShedHistory::shed(const char* path, int64_t now_ns) {
   *to = {h, now_ns, 0};
 }
 
+#include "vision_proc_memory.inc"  // Pision: who is told that memory runs low, and the looks between
+
 namespace {
 
-void shed_under_pressure() {
+void shed_under_pressure(bool at_once = false) {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now().time_since_epoch())
                           .count();
   // Stamp only when sampling, so a stream of child events cannot postpone the next look.
   int64_t last = last_ns.load();
-  if (now - last < 1000000000LL) return;
+  if (!at_once && now - last < 1000000000LL) return;
   if (!last_ns.compare_exchange_strong(last, now)) return;
 
   long total_kb = 0, avail_kb = -1, swap_total_kb = 0, swap_free_kb = 0;
@@ -2045,6 +2073,11 @@ void shed_under_pressure() {
   }
   const int budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
   g->pressure.store({static_cast<int16_t>(budget && pct >= 20 ? 20 : pct), false});
+  tell_of_memory(pct, budget != 0, now);
+  if (const uint64_t need = memory_notes::missing(g_memory_now.level(), total_kb, avail_kb, memory_notes::kLevels))
+    iosurface::empty_volatile(need);  // Pision
+  if (self().pid != 1) return;  // a program run without launchd: nobody would start again what is shed
+  if (identity::vision()) vision::end_idle_services(pct, g_memory_told.critical_for(now), now);  // (iOS has not been tried with it)
   if (!budget) return;
 
   struct Victim {
@@ -2083,6 +2116,7 @@ void shed_under_pressure() {
       history.shed(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
            victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb);
+      vision::memory_killed(victims[i].path, vision::MemoryKill::kShed, memorystatus_level());  // Pision
     }
   }
 }
@@ -2129,22 +2163,30 @@ int copy_spawn_file_actions(uint64_t fa, uint64_t fa_size, std::vector<uint8_t>*
 
 }  // namespace
 
-int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type) {
+int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type,
+                    memorystatus::SpawnJetsam* jetsam) {
   constexpr uint64_t kMinAttr = 16;
   proc_type = 0;
+  if (jetsam) *jetsam = {};
   if (attr_size == 0) return 0;
   if (attr_size < kMinAttr) return d::EINVAL_;
-  // XNU bsd/sys/spawn_internal.h: psa_apptype follows psa_binprefs and psa_pcontrol.
+  // XNU bsd/sys/spawn_internal.h: psa_apptype at +36, psa_jetsam_flags/priority/memlimits at +64..+79.
   constexpr size_t kAppType = 36;
-  uint8_t buf[kAppType + sizeof(proc_type)];
-  const bool has_type = attr_size >= sizeof buf;
-  if (!attr || !trap::copy_in(buf, attr, has_type ? sizeof buf : kMinAttr)) return d::EFAULT_;
+  constexpr size_t kAppTypeEnd = kAppType + sizeof(proc_type);
+  uint8_t buf[memorystatus::kSpawnAttrJetsamEnd];
+  const size_t want = attr_size >= sizeof buf ? sizeof buf : (attr_size >= kAppTypeEnd ? kAppTypeEnd : kMinAttr);
+  if (!attr || !trap::copy_in(buf, attr, want)) return d::EFAULT_;
   memcpy(out, buf, kMinAttr);
-  if (has_type) {
+  if (want >= kAppTypeEnd) {
     memcpy(&proc_type, buf + kAppType, sizeof proc_type);
     proc_type &= 0x0f00;  // POSIX_SPAWN_PROC_TYPE_MASK
   }
+  if (jetsam && want >= memorystatus::kSpawnAttrJetsamEnd) *jetsam = memorystatus::parse_spawn_jetsam(buf, want);
   return 0;
+}
+
+int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type) {
+  return read_spawn_attr(attr, attr_size, out, proc_type, nullptr);
 }
 
 int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
@@ -2372,9 +2414,10 @@ static bool poll_children(bool* exiting = nullptr) {
             const Proc* sender = by_pid(p.killed_by);
             logf("ikernel: pid %d (%s, host %d) ended by pid %d (%s): signal %d", p.pid, p.path,
                  kids[i].host, p.killed_by, sender ? sender->comm : "gone", si.si_status);
-          } else if (!(signaled && p.killed_by == kKilledByJetsam)) {
+          } else if (!(signaled && p.killed_by < 0)) {
             logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
                  signaled ? "host signal" : "exit status", si.si_status);
+            if (signaled) vision::memory_killed(p.path, vision::MemoryKill::kHost, si.si_status);  // Pision
           }
         }
         // A guest abort reports SIGABRT before the host calls _exit(134).
@@ -2415,7 +2458,7 @@ static bool poll_children(bool* exiting = nullptr) {
       w.send();
     }
   }
-  if (self().pid == 1) shed_under_pressure();
+  if (g_self == 0) shed_under_pressure();
   return running;
 }
 
@@ -2430,7 +2473,8 @@ void* reap_children(void*) {
     bool children = poll_children(&exiting);
     // on_exit may run just before waitid can see the status. Retry briefly
     // then back off to the normal one-second check for silent host deaths.
-    shm::wait(word, seq, !children ? -1 : exiting ? retry : kIdleNs);
+    if (!waited_looking(word, seq, children, exiting, kIdleNs))  // Pision (vision_proc_memory.inc)
+      shm::wait(word, seq, !children ? -1 : exiting ? retry : kIdleNs);
     retry = exiting && children ? std::min(retry * 2, kIdleNs) : 1000000;
   }
   return nullptr;
@@ -2506,6 +2550,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   uint32_t sigmask = 0;
   int32_t spawn_pgroup = 0;
   uint32_t spawn_proc_type = 0;
+  memorystatus::SpawnJetsam spawn_jetsam{};
   if (a[2]) {
     if (!trap::copy_in(desc, a[2], sizeof desc)) return trap::Sys::fail(d::EFAULT_);
     const uint64_t attr_size = desc[0];
@@ -2514,7 +2559,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     fa = desc[3];
     pa = desc[5];
     uint8_t attr_buf[16] = {};
-    if (int e = read_spawn_attr(attr, attr_size, attr_buf, spawn_proc_type)) return trap::Sys::fail(e);
+    if (int e = read_spawn_attr(attr, attr_size, attr_buf, spawn_proc_type, &spawn_jetsam)) return trap::Sys::fail(e);
     if (attr_size != 0) {
       // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
       memcpy(&flags, attr_buf, 2);
@@ -2735,6 +2780,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       snprintf(self().container, sizeof self().container, "%s", spawn_container);
       self().has_container.store(true, std::memory_order_release);
     }
+    {
+      shm::Hold h(g->lock);
+      self().footprint_peak.store(0, std::memory_order_relaxed);
+      g_exec_gen.fetch_add(1, std::memory_order_relaxed);
+      if (spawn_jetsam.set) memorystatus::apply_spawn_jetsam(&self().jetsam, spawn_jetsam);
+    }
   } else {
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
     shm::Hold h(g->lock);
@@ -2779,6 +2830,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
     p.suspended_spawn = (flags & 0x80) != 0;
     p.spawn_pending = p.suspended_spawn || want_setpgroup;
+    if (spawn_jetsam.set) memorystatus::apply_spawn_jetsam(&p.jetsam, spawn_jetsam);
     snprintf(p.path, sizeof p.path, "%s", spawn_path);
     set_comm(p, spawn_path);
   }
@@ -2872,6 +2924,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     stay_if_ending();
     threads::kill_others();
     trap::reset_sync_after_fork();
+    eventwatch::stop();  // SETEXEC replaces a live image, just as execve does
     gpu::reset_after_fork();
     // Collapse any per-thread __pthread_chdir into the process cwd before PSFA_CHDIR runs.
     path::fork_child();
@@ -3012,6 +3065,7 @@ trap::Sys fork() {
     p.asid = self().asid ? self().asid : 100000;
     p.coalition_id[0] = self().coalition_id[0] ? self().coalition_id[0] : 1;
     p.coalition_id[1] = self().coalition_id[1] ? self().coalition_id[1] : 2;
+    p.jetsam = self().jetsam;
     p.start_abstime = commpage::absolute_time();
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
@@ -3082,7 +3136,10 @@ static void prepare_exec_replace() {
   // Other threads of the old image end with it (exec keeps only the calling thread).
   stay_if_ending();
   threads::kill_others();
+  self().footprint_peak.store(0, std::memory_order_relaxed);
+  g_exec_gen.fetch_add(1, std::memory_order_relaxed);
   kevent::reset_after_exec();
+  eventwatch::stop();  // before the connection it waits on and the memory it writes to go
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
@@ -3243,6 +3300,12 @@ bool set_container(int32_t pid, const char* path) {
 
 void issue_container(int32_t pid, const char* path) {
   if (pid <= 0 || path[0] != '/' || strlen(path) >= sizeof(Proc::pending_container)) return;
+  // Not a daemon's data container (containermanagerd's class InternalDaemon). A daemon opens it by
+  // request, as any container it may use; the firmware tells the kernel of a process's own one at
+  // spawn or by call 0x42, which containermanagerd makes for the container a process is started
+  // in. Were it the daemon's own, lsd would take the daemon for an app and keep the LaunchServices
+  // database from it (-54): pkd, installd and locationd have such a container and need the database.
+  if (strstr(path, "/Containers/Data/InternalDaemon/")) return;
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (p) snprintf(p->pending_container, sizeof p->pending_container, "%s", path);
@@ -3401,7 +3464,7 @@ uint64_t guest_vsize(int host_pid) {
 // Host page sizes vary. /proc reports KiB, while Mach and libproc use bytes.
 // Charge anonymous memory (including swapped pages) to the task, excluding
 // shared file mappings such as the dyld cache from its footprint.
-bool memory(int host_pid, Memory& out, bool want_vsize) {
+bool memory(int host_pid, Memory& out, bool want_vsize, bool want_rollup) {
   if (host_pid <= 0) return false;
   char path[64], line[256];
   path::format_proc_pid(path, sizeof path, host_pid, "/status");
@@ -3425,6 +3488,25 @@ bool memory(int host_pid, Memory& out, bool want_vsize) {
   }
   fclose(f);
   if (!host_vmsize && !out.resident) return false;
+  out.phys_footprint = out.anon + out.swap;
+  if (want_rollup) {
+    // Prefer Pss_Anon + SwapPss from smaps_rollup so fork-shared CoW pages inherited from launchd
+    // (~15 MiB per daemon) are not charged in full to every child; fall back to RssAnon + VmSwap.
+    path::format_proc_pid(path, sizeof path, host_pid, "/smaps_rollup");
+    if (FILE* rf = fopen(path, "re")) {
+      uint64_t pss_anon = 0, swap_pss = 0;
+      bool have_pss_anon = false;
+      while (fgets(line, sizeof line, rf)) {
+        char key[40];
+        unsigned long long val;
+        if (sscanf(line, "%39s %llu", key, &val) != 2) continue;
+        if (!strcmp(key, "Pss_Anon:")) { pss_anon = val * 1024; have_pss_anon = true; }
+        else if (!strcmp(key, "SwapPss:")) swap_pss = val * 1024;
+      }
+      fclose(rf);
+      if (have_pss_anon) out.phys_footprint = pss_anon + swap_pss;
+    }
+  }
   if (want_vsize) {
     uint64_t gv = guest_vsize(host_pid);
     out.size = gv ? gv : out.resident;
@@ -4090,8 +4172,8 @@ static void wake_after_kill(int32_t gpid, pid_t hpid) {
 
 // The action of XNU's proc_terminate(pid, &sig): it sends the chosen signal and its caller
 // (launchd) then waits for the process to exit; libproc takes the signal from proc_info's
-// return value. iDroid has no memorystatus dirty state, so use the clean-process SIGKILL
-// path that launchd takes for the loginwindow prelogin jobs.
+// return value. It is SIGKILL for a dirty process, too: the path that launchd takes for the
+// loginwindow prelogin jobs.
 int terminate_process(int32_t gpid) {
   pid_t hpid;
   {
@@ -4388,5 +4470,7 @@ int task_suspend_resume(int task, bool suspend) {
   trap::Sys r = suspend_resume(pid, suspend);
   return r.err ? 4 : 0;
 }
+
+#include "vision_proc.inc"  // Pision: our functions of proc.h that need this file's table
 
 }  // namespace idroid::proc

@@ -19,6 +19,10 @@ constexpr uint32_t kGamepadDeviceMagic = 0x44474449; // 'IDGD'
 constexpr uint32_t kMouseDeviceMagic = 0x444d4449;   // 'IDMD'
 constexpr uint32_t kMouseMagic = 0x524d4449;         // 'IDMR'
 constexpr uint32_t kPadTouchMagic = 0x54474449;      // 'IDGT'
+constexpr uint32_t kNaturalInputMagic = 0x494e5849;  // 'IXNI'
+constexpr uint32_t kHeadPoseMagic = 0x50485849;      // 'IXHP'
+constexpr uint32_t kTrackingMagic = 0x52545849;      // 'IXTR'
+constexpr uint32_t kHeadNowMagic = 0x4e485849;       // 'IXHN'
 // An external device's record: the 20-byte header, then DeviceInfo's uuid and name.
 constexpr size_t kDeviceRecordSize = 20 + 40 + 128;
 
@@ -26,6 +30,10 @@ constexpr size_t kDeviceRecordSize = 20 + 40 + 128;
 constexpr size_t record_size(uint32_t magic) {
   switch (magic) {
     case kCompassMotionMagic: return 80;  // magic + 18 floats + cal_flags
+    case kNaturalInputMagic: return 88;   // magic, flags + 20 floats
+    case kHeadPoseMagic: return 68;       // magic, flags, time + 13 floats
+    case kTrackingMagic: return 2304;     // vision_tracking_layout.h
+    case kHeadNowMagic: return 72;        // magic, flags, time, room + 13 floats
     case kDeviceMotionMagic: return 48;   // magic + 10 floats + padding
     case kMouseMagic:
     case kGamepadMagic: return 32;
@@ -67,7 +75,7 @@ class PanelReader {
   }
 
  private:
-  uint8_t data_[512];
+  uint8_t data_[4096];
   size_t start_ = 0, end_ = 0;
 };
 

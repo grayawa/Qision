@@ -446,57 +446,101 @@ uint64_t host_page_size() {
   return cached;
 }
 
-// Stack-only /proc/<pid>/status reader for RSS and peak RSS (VmHWM), paired with
-// vm::mapped_bytes() for guest virtual_size (excluding vm::reserve_all()'s PROT_NONE
-// reservation). Self queries cache RSS/peak for 50 ms keyed by host PID (reset on fork).
-void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_t* rss_peak_out) {
+struct TaskMem {
+  uint64_t vsize;
+  uint64_t rss;
+  uint64_t rss_peak;
+  uint64_t fp;
+  uint64_t fp_peak;
+};
+
+// Stack-only /proc/<pid>/status + /proc/<pid>/smaps_rollup reader.
+// resident_size stays VmRSS (VmHWM for peak), while phys_footprint matches XNU's private dirty +
+// compressed memory via Pss_Anon + SwapPss (fallback RssAnon + VmSwap when smaps_rollup is
+// unavailable). Queries that do not report footprint (TASK_BASIC_INFO, MACH_TASK_BASIC_INFO)
+// never touch smaps_rollup. Self footprint queries walk smaps_rollup at most once per second
+// (plus on the first footprint query and after fork or exec); in between, footprint is computed
+// from /proc/self/status only as last_rollup_fp + delta(RssAnon + VmSwap), clamped at 0.
+void read_task_mem(int32_t hpid, int32_t guest_pid, TaskMem* out, bool want_fp = true) {
   static std::atomic<pid_t> s_cached_pid{0};
+  static std::atomic<uint32_t> s_cached_exec{0};
   static std::atomic<uint64_t> s_last_ms{0};
   static std::atomic<uint64_t> s_rss{0};
   static std::atomic<uint64_t> s_rss_peak{0};
+  static std::atomic<uint64_t> s_fp{0};
+  static std::atomic<uint64_t> s_fp_peak{0};
+  static std::atomic<uint64_t> s_rollup_ms{0};
+  static std::atomic<uint64_t> s_rollup_fp{0};
+  static std::atomic<uint64_t> s_rollup_anon_swap{0};
+  static std::atomic<bool> s_rollup_valid{false};
   const pid_t self_pid = hpid <= 0 ? getpid() : 0;
+  const uint32_t exec_gen = hpid <= 0 ? proc::self_exec_gen() : 0;
+  const int32_t target_pid = guest_pid > 0 ? guest_pid : (hpid <= 0 ? proc::self_pid() : 0);
   uint64_t now_ms = 0;
+  bool same_proc = false;
+  bool need_rollup = want_fp;
   if (hpid <= 0) {
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
     now_ms = static_cast<uint64_t>(ts.tv_sec) * 1000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
-    if (s_cached_pid.load(std::memory_order_relaxed) == self_pid) {
-      uint64_t prev = s_last_ms.load(std::memory_order_relaxed);
-      if (prev && now_ms - prev < 50) {
-        uint64_t rss = s_rss.load(std::memory_order_relaxed);
-        uint64_t peak = s_rss_peak.load(std::memory_order_relaxed);
-        uint64_t vsize = vm::mapped_bytes();
-        if (vsize < rss) vsize = rss;
-        *vsize_out = vsize;
-        *rss_out = rss;
-        *rss_peak_out = peak;
-        return;
+    same_proc = s_cached_pid.load(std::memory_order_relaxed) == self_pid &&
+                s_cached_exec.load(std::memory_order_relaxed) == exec_gen;
+    const uint64_t prev_status = s_last_ms.load(std::memory_order_relaxed);
+    const bool status_fresh = same_proc && prev_status && now_ms - prev_status < 50;
+    if (want_fp) {
+      const uint64_t prev_rollup = s_rollup_ms.load(std::memory_order_relaxed);
+      const bool rollup_fresh = same_proc && s_rollup_valid.load(std::memory_order_acquire) &&
+                                prev_rollup && now_ms - prev_rollup < memorystatus::kSelfRollupIntervalMs;
+      need_rollup = !rollup_fresh;
+    } else {
+      need_rollup = false;
+    }
+    if (status_fresh && !need_rollup) {
+      uint64_t rss = s_rss.load(std::memory_order_relaxed);
+      uint64_t peak = s_rss_peak.load(std::memory_order_relaxed);
+      uint64_t fp = 0, fp_peak = 0;
+      if (want_fp) {
+        fp = s_fp.load(std::memory_order_relaxed);
+        fp_peak = s_fp_peak.load(std::memory_order_relaxed);
+        if (target_pid > 0) {
+          uint64_t shared_peak = proc::update_footprint_peak(target_pid, fp);
+          if (shared_peak > fp_peak) fp_peak = shared_peak;
+        }
       }
+      uint64_t vsize = vm::mapped_bytes();
+      if (vsize < rss) vsize = rss;
+      *out = {vsize, rss, peak, fp, fp_peak};
+      return;
     }
   }
-  uint64_t host_vsize = 0, rss = 0, hwm = 0;
+  auto parse_kb = [](const char* buf, const char* key, bool* found = nullptr) -> uint64_t {
+    const char* p = strstr(buf, key);
+    if (!p) return 0;
+    if (found) *found = true;
+    p += strlen(key);
+    while (*p == ' ' || *p == '\t') ++p;
+    uint64_t kb = 0;
+    while (*p >= '0' && *p <= '9') kb = kb * 10 + static_cast<uint64_t>(*p++ - '0');
+    return kb * 1024ull;
+  };
+  uint64_t host_vsize = 0, rss = 0, hwm = 0, rss_anon = 0, vm_swap = 0;
+  bool have_status = false;
   char path[48];
   if (hpid > 0) path::format_proc_pid(path, sizeof path, hpid, "/status");
   else memcpy(path, "/proc/self/status", 18);
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd >= 0) {
-    char buf[2048];
+    char buf[4096];
     ssize_t n = read(fd, buf, sizeof buf - 1);
     close(fd);
     if (n > 0) {
       buf[n] = '\0';
-      auto parse_kb = [&](const char* key) -> uint64_t {
-        const char* p = strstr(buf, key);
-        if (!p) return 0;
-        p += strlen(key);
-        while (*p == ' ' || *p == '\t') ++p;
-        uint64_t kb = 0;
-        while (*p >= '0' && *p <= '9') kb = kb * 10 + static_cast<uint64_t>(*p++ - '0');
-        return kb * 1024ull;
-      };
-      host_vsize = parse_kb("\nVmSize:");
-      hwm = parse_kb("\nVmHWM:");
-      rss = parse_kb("\nVmRSS:");
+      have_status = true;
+      host_vsize = parse_kb(buf, "\nVmSize:");
+      hwm = parse_kb(buf, "\nVmHWM:");
+      rss = parse_kb(buf, "\nVmRSS:");
+      rss_anon = parse_kb(buf, "\nRssAnon:");
+      vm_swap = parse_kb(buf, "\nVmSwap:");
     }
   }
   if (!rss) {
@@ -524,19 +568,72 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
       }
     }
   }
+  const uint64_t cur_anon_swap = have_status ? (rss_anon + vm_swap) : rss;
+  uint64_t fp = 0;
+  if (want_fp) {
+    if (need_rollup) {
+      fp = cur_anon_swap;
+      if (hpid > 0) path::format_proc_pid(path, sizeof path, hpid, "/smaps_rollup");
+      else memcpy(path, "/proc/self/smaps_rollup", 24);
+      int rfd = open(path, O_RDONLY | O_CLOEXEC);
+      if (rfd >= 0) {
+        char rbuf[2048];
+        ssize_t n = read(rfd, rbuf, sizeof rbuf - 1);
+        close(rfd);
+        if (n > 0) {
+          rbuf[n] = '\0';
+          bool have_pss_anon = false;
+          uint64_t pss_anon = parse_kb(rbuf, "\nPss_Anon:", &have_pss_anon);
+          uint64_t swap_pss = parse_kb(rbuf, "\nSwapPss:");
+          if (have_pss_anon) fp = pss_anon + swap_pss;
+        }
+      }
+      if (hpid <= 0) {
+        s_rollup_fp.store(fp, std::memory_order_relaxed);
+        s_rollup_anon_swap.store(cur_anon_swap, std::memory_order_relaxed);
+        s_rollup_ms.store(now_ms ? now_ms : 1, std::memory_order_relaxed);
+        s_rollup_valid.store(true, std::memory_order_release);
+      }
+    } else {
+      // Self query within 1 s of the last rollup walk: adjust by status RssAnon + VmSwap delta.
+      fp = memorystatus::footprint_with_delta(s_rollup_fp.load(std::memory_order_relaxed),
+                                              s_rollup_anon_swap.load(std::memory_order_relaxed), cur_anon_swap);
+    }
+  }
   uint64_t peak = hwm > rss ? hwm : rss;
+  uint64_t fp_peak = want_fp ? (target_pid > 0 ? proc::update_footprint_peak(target_pid, fp) : fp) : 0;
   uint64_t vsize = 0;
   if (hpid <= 0) {
-    if (s_cached_pid.exchange(self_pid, std::memory_order_relaxed) != self_pid) {
+    if (!same_proc) {
+      s_cached_pid.store(self_pid, std::memory_order_relaxed);
+      s_cached_exec.store(exec_gen, std::memory_order_relaxed);
       s_rss_peak.store(peak, std::memory_order_relaxed);
+      s_fp_peak.store(fp_peak, std::memory_order_relaxed);
+      if (!want_fp) {
+        s_rollup_valid.store(false, std::memory_order_release);
+        s_rollup_ms.store(0, std::memory_order_relaxed);
+      }
     } else {
       uint64_t prev_peak = s_rss_peak.load(std::memory_order_relaxed);
       while (peak > prev_peak &&
              !s_rss_peak.compare_exchange_weak(prev_peak, peak, std::memory_order_relaxed)) {}
       if (prev_peak > peak) peak = prev_peak;
+      if (want_fp) {
+        uint64_t prev_fp = s_fp_peak.load(std::memory_order_relaxed);
+        while (fp_peak > prev_fp &&
+               !s_fp_peak.compare_exchange_weak(prev_fp, fp_peak, std::memory_order_relaxed)) {}
+        if (prev_fp > fp_peak) fp_peak = prev_fp;
+      }
     }
     s_rss.store(rss, std::memory_order_relaxed);
-    s_last_ms.store(now_ms, std::memory_order_relaxed);
+    if (want_fp) {
+      s_fp.store(fp, std::memory_order_relaxed);
+    } else if (same_proc && s_rollup_valid.load(std::memory_order_acquire)) {
+      s_fp.store(memorystatus::footprint_with_delta(s_rollup_fp.load(std::memory_order_relaxed),
+                                                    s_rollup_anon_swap.load(std::memory_order_relaxed), cur_anon_swap),
+                 std::memory_order_relaxed);
+    }
+    s_last_ms.store(now_ms ? now_ms : 1, std::memory_order_relaxed);
     vsize = vm::mapped_bytes();
     if (vsize < rss) vsize = rss;
   } else {
@@ -545,9 +642,7 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
     vsize = host_vsize > reserved ? host_vsize - reserved : rss;
     if (vsize < rss) vsize = rss;
   }
-  *vsize_out = vsize;
-  *rss_out = rss;
-  *rss_peak_out = peak;
+  *out = {vsize, rss, peak, fp, fp_peak};
 }
 
 // HOST_VM_INFO64 reports counts in guest pages (16 KiB), even on 4 KiB hosts.
@@ -653,11 +748,9 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
   }
 }
 
-uint64_t limit_bytes_remaining_for_rss(uint64_t rss) {
-  uint64_t total = memsize();
-  uint64_t limit = total / 2;
-  if (limit < (1536ull << 20)) limit = 1536ull << 20;
-  uint64_t remaining = limit > rss ? limit - rss : 0;
+uint64_t limit_bytes_remaining_for_footprint(uint64_t fp, int32_t pid) {
+  uint64_t limit = process_limit_bytes(pid);
+  uint64_t remaining = limit > fp ? limit - fp : 0;
   const auto pressure = proc::memory_pressure();
   if (pressure.incomplete || pressure.level < 25) {
     uint64_t host_avail = 0;
@@ -707,8 +800,9 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
     case 5:    // TASK_BASIC_INFO_64 (legacy 64-bit, 10 integer_t = 40 bytes, pack(4))
     case 18: { // TASK_BASIC_INFO_64_2 (arm64 TASK_BASIC_INFO / TASK_BASIC_INFO_64, 10 integer_t = 40 bytes, pack(4))
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
-      uint64_t vsize = 0, rss = 0, rss_peak = 0;
-      read_task_mem(hpid, &vsize, &rss, &rss_peak);
+      TaskMem tm{};
+      read_task_mem(hpid, pid, &tm, /*want_fp=*/false);
+      const uint64_t vsize = tm.vsize, rss = tm.rss;
       rusage ru{};
       if (hpid <= 0) getrusage(RUSAGE_SELF, &ru);
       uint8_t raw[40] = {};
@@ -780,8 +874,9 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       return cap < 8 ? 0 : 8;
     case 20: {  // MACH_TASK_BASIC_INFO (12 integer_t = 48 bytes)
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
-      uint64_t vsize = 0, rss = 0, rss_peak = 0;
-      read_task_mem(hpid, &vsize, &rss, &rss_peak);
+      TaskMem tm{};
+      read_task_mem(hpid, pid, &tm, /*want_fp=*/false);
+      const uint64_t vsize = tm.vsize, rss = tm.rss, rss_peak = tm.rss_peak;
       rusage ru{};
       if (hpid <= 0) getrusage(RUSAGE_SELF, &ru);
       uint8_t raw[48] = {};
@@ -799,24 +894,25 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       return n;
     }
     case 22: case 23: {  // TASK_VM_INFO[_PURGEABLE] (osfmk/mach/task_info.h, 93 words / 372 bytes, pack(4))
+      const int32_t target_pid = pid > 0 ? pid : proc::self_pid();
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
-      uint64_t vsize = 0, rss = 0, rss_peak = 0;
-      read_task_mem(hpid, &vsize, &rss, &rss_peak);
-      uint64_t remaining = limit_bytes_remaining_for_rss(rss);
+      TaskMem tm{};
+      read_task_mem(hpid, target_pid, &tm, /*want_fp=*/true);
+      uint64_t remaining = limit_bytes_remaining_for_footprint(tm.fp, target_pid);
       uint8_t raw[372] = {};
       auto put64 = [&](size_t off, uint64_t val) { memcpy(raw + off, &val, 8); };
       auto put32 = [&](size_t off, uint32_t val) { memcpy(raw + off, &val, 4); };
-      put64(0, vsize);            // virtual_size
+      put64(0, tm.vsize);         // virtual_size
       put32(8, 256);              // region_count
       put32(12, vm::kPage);       // page_size
-      put64(16, rss);             // resident_size
-      put64(24, rss_peak);        // resident_size_peak
-      put64(48, rss);             // internal
-      put64(56, rss_peak);        // internal_peak
-      put64(144, rss);            // phys_footprint
+      put64(16, tm.rss);          // resident_size (VmRSS)
+      put64(24, tm.rss_peak);     // resident_size_peak (VmHWM)
+      put64(48, tm.fp);           // internal (private dirty + compressed)
+      put64(56, tm.fp_peak);      // internal_peak
+      put64(144, tm.fp);          // phys_footprint
       put64(152, vm::kGuestLo);   // min_address
       put64(160, vm::guest_hi()); // max_address
-      put64(168, rss_peak);       // ledger_phys_footprint_peak
+      put64(168, tm.fp_peak);     // ledger_phys_footprint_peak
       put64(336, remaining);      // limit_bytes_remaining
       uint32_t n = cap < 93 ? cap : 93;
       memcpy(out, raw, n * 4);
@@ -863,10 +959,32 @@ uint32_t resident_pages(uint64_t lo, uint64_t hi, uint64_t scan_limit) {
 
 }  // namespace
 
+uint64_t memsize_bytes() { return memsize(); }
+
+uint64_t task_limit_bytes() {
+  uint64_t limit = memsize() / 2;
+  if (limit < (1536ull << 20)) limit = 1536ull << 20;
+  return limit;
+}
+
+uint64_t process_limit_bytes(int32_t pid) {
+  memorystatus::State st{};
+  if (pid <= 0 || !proc::get_memorystatus(pid, &st)) return task_limit_bytes();
+  const int32_t def_mb = static_cast<int32_t>(task_limit_bytes() >> 20);
+  const int32_t mem_mb = static_cast<int32_t>(memsize() >> 20);
+  return static_cast<uint64_t>(memorystatus::resolve_stored_mb(st.active_mb, def_mb, mem_mb)) << 20;
+}
+
+uint64_t task_footprint_bytes(int32_t host_pid) {
+  TaskMem tm{};
+  read_task_mem(host_pid, 0, &tm, /*want_fp=*/true);
+  return tm.fp;
+}
+
 uint64_t self_limit_bytes_remaining() {
-  uint64_t vsize = 0, rss = 0, rss_peak = 0;
-  read_task_mem(0, &vsize, &rss, &rss_peak);
-  return limit_bytes_remaining_for_rss(rss);
+  TaskMem tm{};
+  read_task_mem(0, proc::self_pid(), &tm, /*want_fp=*/true);
+  return limit_bytes_remaining_for_footprint(tm.fp, proc::self_pid());
 }
 
 bool parse(Request& rq) {
@@ -898,6 +1016,29 @@ bool parse(Request& rq) {
 
 Kobj kobject(uint32_t name) { return ipc::kobject_of(name); }
 
+// The routines that take the task's index from the port alone (see serve()); the others look at its kind.
+static bool acts_on_task(uint32_t id) {
+  switch (id) {
+    case gen::MIG_task_get_special_port_from_user:
+    case gen::MIG_task_set_special_port_from_user:
+    case gen::MIG_mach_ports_lookup:
+    case gen::MIG_mach_ports_register:
+    case gen::MIG_task_suspend:
+    case gen::MIG_task_resume:
+    case gen::MIG_vm_map:
+    case gen::MIG_vm_map_64:
+    case gen::MIG_mach_vm_map:
+    case gen::MIG_vm_remap:
+    case gen::MIG_mach_vm_remap:
+    case gen::MIG_vm_copy:
+    case gen::MIG_mach_vm_copy:
+    case gen::MIG_mach_vm_read:
+      return true;
+    default:
+      return false;
+  }
+}
+
 uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
                uint32_t* out_size, uint64_t* reply_notifier) {
   Reply r(rq, out, cap);
@@ -927,6 +1068,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   // mach_port_extract_right on one is KERN_INVALID_TASK, below, as XNU answers.
   if (kind == Kobj::kTaskName && rq.id != gen::MIG_task_info_from_user &&
       rq.id != gen::MIG_mach_port_extract_right) {
+    n = r.simple(KERN_INVALID_ARGUMENT);
+    return 0;
+  }
+  // These act on the task the port names, by its index. Of another object the number means something
+  // else (the host port's is 0, which is a task's index too), so they need a task's own port.
+  if (kind != Kobj::kTask && acts_on_task(rq.id)) {
+    ILOG(kMissing, "routine %u wants a task port, not a port of kind %d", rq.id, static_cast<int>(kind));
     n = r.simple(KERN_INVALID_ARGUMENT);
     return 0;
   }

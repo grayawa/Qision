@@ -108,6 +108,7 @@ void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool 
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
+void reset_inode_paths_after_fork();
 bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap,
                      const char* stale = nullptr);
 

@@ -32,10 +32,13 @@
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
+#include "memory_notes.h"
 #include "proc.h"
 #include "shm.h"
 #include "signals.h"
 #include "threads.h"
+#include "vision_early_swap.h"  // Pision
+#include "vision_tables.h"  // Pision
 #include "vm.h"
 
 namespace idroid::kevent {
@@ -94,9 +97,10 @@ struct Knote {
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   proc::ExitWatch* exit_watch;
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
-  uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
+  uint32_t p_pending;         // EVFILT_PROC, EVFILT_MEMORYSTATUS: NOTE_* bits not yet delivered
   int32_t p_status;           // its exit status
-  uint32_t sig_total;           // EVFILT_SIGNAL: its last delivered count of posted signals
+  uint32_t sig_total;           // EVFILT_SIGNAL: its last delivered count of posted signals;
+                              // EVFILT_MEMORYSTATUS: the count of notes seen
   bool busy;                  // being produced (g_lock may be dropped meanwhile)
   bool dying;                 // being dropped (g_lock may be dropped meanwhile)
   bool defer_delete;          // a delete was answered EINPROGRESS (the owner acknowledges)
@@ -764,7 +768,16 @@ void attach_knote(int i, int kq) {
   g_kqs[kq].knote_head = static_cast<uint16_t>(i + 1);
 }
 
-// Lists EVFILT_PROC/EVFILT_SIGNAL knote i (registered, kev.filter set) for proc_scan.
+// Says which memory notes the listed EVFILT_MEMORYSTATUS knotes ask for (g_lock held).
+void ask_memory_notes() {
+  uint32_t notes = 0;
+  for (uint16_t cur = g_pw_head; cur; cur = g_knotes[cur - 1].pw_next)
+    if (g_knotes[cur - 1].kev.filter == EVFILT_MEMORYSTATUS) notes |= g_knotes[cur - 1].kev.fflags;
+  proc::ask_memory_notes(notes);
+}
+
+// Lists EVFILT_PROC/EVFILT_SIGNAL/EVFILT_MEMORYSTATUS knote i (registered, kev.filter set) for
+// proc_scan.
 void pw_add(int i) {
   Knote& k = g_knotes[i];
   if (k.pw_listed) return;
@@ -789,6 +802,10 @@ void pw_remove(int i) {
   k.pw_listed = false;
   if (k.kev.filter == EVFILT_SIGNAL) {
     --g_pw_signals;
+    return;
+  }
+  if (k.kev.filter == EVFILT_MEMORYSTATUS) {
+    ask_memory_notes();
     return;
   }
   // The last EVFILT_PROC knote of this process on its pid: the target's events stop waking
@@ -1002,10 +1019,21 @@ void sig_apply(int i, const uint32_t (&posts)[32]) {
   activate(i);
 }
 
-// Brings this process's EVFILT_PROC and EVFILT_SIGNAL knotes up to date after a process
-// event. It walks only those knotes (g_pw_head), not the whole knote table, and reads the
-// shared process table in one lock hold per batch of them (none without them), not one a
-// knote. Called with g_lock held; activate() does not drop it, so the indices stay valid.
+// Gives EVFILT_MEMORYSTATUS knote i the note `m` if it is a new one and one it asks for. A note
+// not collected yet is replaced (XNU keeps the last). Called with g_lock held.
+void memory_apply(int i, const proc::MemoryNote& m) {
+  Knote& k = g_knotes[i];
+  if (m.count == k.sig_total) return;
+  k.sig_total = m.count;
+  if (!(k.kev.fflags & m.note)) return;
+  k.p_pending = m.note;
+  activate(i);
+}
+
+// Brings this process's EVFILT_PROC, EVFILT_SIGNAL and EVFILT_MEMORYSTATUS knotes up to date
+// after a process event. It walks only those knotes (g_pw_head), not the whole knote table, and
+// reads the shared process table in one lock hold per batch of them (none without them), not one
+// a knote. Called with g_lock held; activate() does not drop it, so the indices stay valid.
 void proc_scan() {
   if (!g_pw_head) return;
   constexpr int kBatch = 64;
@@ -1018,7 +1046,8 @@ void proc_scan() {
     n = 0;
   };
   uint32_t posts[32];
-  bool have_posts = false;
+  bool have_posts = false, have_note = false;
+  proc::MemoryNote note{};
   for (uint16_t cur = g_pw_head; cur; cur = g_knotes[cur - 1].pw_next) {
     const int i = cur - 1;
     const Knote& k = g_knotes[i];
@@ -1036,6 +1065,10 @@ void proc_scan() {
         have_posts = true;
       }
       sig_apply(i, posts);
+    } else if (k.kev.filter == EVFILT_MEMORYSTATUS) {
+      if (!have_note) note = proc::memory_note();
+      have_note = true;
+      memory_apply(i, note);
     }
   }
   if (n) flush();
@@ -1065,6 +1098,8 @@ void* proc_main(void*) {
       KevHold h;
       proc_scan();
     }
+    vision::early_swap_check(pid);  // Pision
+    vision::tables_check(pid);  // Pision
     shm::wait(w, seq, -1);
   }
   return nullptr;
@@ -1366,6 +1401,18 @@ int apply(int kq, const Kev& c) {
         pw_add(i);
         watch_processes();  // this process's watcher consumes the counts under g_lock
         break;
+      case EVFILT_MEMORYSTATUS:
+        // XNU (filt_memorystatusattach): EV_CLEAR is set by the kernel, data is ignored, and a
+        // note it does not know is refused. A watch does not hear of the level that is: only of
+        // the notes from now on.
+        if (c.fflags & ~memory_notes::kAllNotes) { detach_knote(i); return d::ENOTSUP_; }
+        k.kev.flags |= EV_CLEAR;
+        k.kev.data = 0;
+        k.sig_total = proc::memory_note().count;
+        pw_add(i);
+        ask_memory_notes();
+        watch_processes();  // this process's watcher brings the notes
+        break;
       case EVFILT_USER:
         if (c.fflags & NOTE_TRIGGER) activate(i);
         break;
@@ -1434,6 +1481,11 @@ int apply(int kq, const Kev& c) {
       k.kev.fflags = c.fflags;
       k.kev.data = c.data;
       timer_set(i);
+    }
+    if (c.filter == EVFILT_MEMORYSTATUS) {
+      k.kev.flags |= EV_CLEAR;
+      k.kev.fflags = c.fflags & memory_notes::kAllNotes;  // XNU (filt_memorystatustouch): no error here
+      ask_memory_notes();
     }
     // A descriptor knote re-added with EV_ADD is watched again if it is still enabled
     // and inactive (epoll_arm is a no-op if already armed or edge-watched).
@@ -1647,6 +1699,16 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       out->data = pending;
       break;
     }
+    case EVFILT_MEMORYSTATUS:
+      out->fflags = k.p_pending;
+      k.p_pending = 0;
+      k.active = false;
+      if (!out->fflags) {
+        active_list_remove(i);
+        return false;
+      }
+      proc::take_memory_note(k.sig_total);
+      break;
     case EVFILT_PROC: {
       uint32_t notes = k.p_pending;
       k.p_pending = 0;
@@ -2403,6 +2465,7 @@ static void reset_queues(bool exec) {
   }
   for (int i = 0; i < g_edge_fd_count; ++i) close(g_edge_fds[i]);
   g_edge_fd_count = 0;
+  if (exec) proc::ask_memory_notes(0);  // the new image has asked for none yet
   g_pw_head = g_pw_tail = 0;
   g_pw_signals = 0;
   const pid_t pid = getpid();

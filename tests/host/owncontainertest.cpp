@@ -3,7 +3,7 @@
 // Host test of consuming com.apple.sandbox.container tokens (kernel/bsd.cpp calls 5 and 6):
 // the first token assigns a process's own container; a second valid token for another app's
 // container keeps the original own container, acts only as a sandbox extension, and leaves a
-// third container denied.
+// third container denied. A daemon's data container is never a process's own.
 //   scripts/test-host.sh
 #include <unistd.h>
 
@@ -93,6 +93,19 @@ int main() {
   char got[sandbox::kMaxPathLen] = {};
 
   check(!proc::has_container(), "process starts without a container");
+
+  // A daemon's data container is one it opens by request: its token makes it no own container,
+  // so nothing takes the daemon for an app in a container (lsd asks, before it shares its database).
+  static constexpr char kDaemon[] = "/private/var/mobile/Containers/Data/InternalDaemon/UUID-D";
+  static constexpr char kDaemonNoFollow[] =
+      "/.nofollow/private/var/mobile/Containers/Data/InternalDaemon/UUID-D";
+  int64_t h_d = -1;
+  check(issue_and_consume_container(pid, kDaemon, &h_d) && h_d > 0,
+        "issue and consume a daemon container token");
+  check(!proc::has_container() && !proc::container_of_pid(pid, got, sizeof got),
+        "a daemon container token sets no own container");
+  check(issue_and_consume_container(pid, kDaemonNoFollow, &h_d) && h_d > 0 && !proc::has_container(),
+        "nor does one for its /.nofollow path");
 
   // First container token assigns the process's own container.
   int64_t h_a = -1;

@@ -26,7 +26,9 @@
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
+#include "mig.h"
 #include "path.h"
+#include "memory_notes.h"
 #include "proc.h"
 #include "sensors.h"
 #include "sysctl_reply.h"
@@ -53,6 +55,8 @@ struct Value {
 };
 
 using Getter = Value (*)();
+
+constexpr char kMemoryTriggerName[] = "kern.memorypressure_manual_trigger";
 
 struct Entry {
   const char* name;
@@ -109,9 +113,10 @@ const Entry kEntries[] = {
     {"kern.osreleasetype", {0}, [] { return str("User"); }},
     {"kern.secure_kernel", {0}, [] { return i32(1); }},
     // Without a controller bluetoothd would exit on chip boot failure and
-    // launchd would restart it forever. In a VM it stays up, idle (#1128).
+    // launchd would restart it forever. In a VM it stays up, idle (#1128). visionOS's does the
+    // same, about every 40 s, and never has the Bluetooth link.
     {"kern.hv_vmm_present", {0}, [] {
-      return i32(identity::ios() && bluetooth::daemon(g_exe_path) && !bluetooth::socket_path);
+      return i32((identity::ios() || identity::vision()) && bluetooth::daemon(g_exe_path) && !bluetooth::socket_path);
     }},
     {"kern.willshutdown", {0}, [] { return i32(0); }},
     {"kern.development", {0}, [] { return i32(0); }},
@@ -152,6 +157,7 @@ const Entry kEntries[] = {
     {"vm.ecc.enabled", {0}, [] { return i32(0); }},
     {"kern.bootobjectspath", {0}, [] { return str(""); }},
     {"kern.memorystatus_level", {0}, [] { return i32(proc::memorystatus_level()); }},
+    {"kern.max_task_pmem", {0}, [] { return i32(static_cast<int32_t>(mig::task_limit_bytes() >> 20)); }},
     {"hw.machine", {6, 1}, [] { return str(loader::is_macos() ? "arm64" : identity::get().machine); }},
     {"hw.model", {6, 2}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().board); }},
     {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},
@@ -233,10 +239,8 @@ const Entry kEntries[] = {
     {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(hwcap(HWCAP_PACA)); }},
     {"hw.optional.amx_version", {0}, [] { return i32(0); }},
     {"vm.memory_pressure", {0}, [] { return i32(proc::memorystatus_level() < 25 ? 1 : 0); }},
-    {"kern.memorystatus_vm_pressure_level", {0}, [] {
-      int32_t lvl = proc::memorystatus_level();
-      return i32(lvl >= 25 ? 1 : lvl >= 12 ? 2 : 4);
-    }},
+    {"kern.memorystatus_vm_pressure_level", {0}, [] { return i32(static_cast<int32_t>(proc::memory_level())); }},
+    {kMemoryTriggerName, {0}, [] { return i32(static_cast<int32_t>(proc::memory_level())); }},
     {"vm.swapusage", {2, 5}, [] {
       struct SwapUsage { uint64_t total, avail, used; uint32_t page_size, encrypted; };
       static thread_local SwapUsage swap;
@@ -704,6 +708,20 @@ Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) 
 
 }  // namespace
 
+// Writes are accepted and ignored, but for the level of memory pressure, which root sets by hand
+// (XNU's sysctl for testing it, which memory_pressure -S uses): 1 normal, 2 warning, 4 critical.
+Sys write_value(const Entry& e, uint64_t newp, uint64_t newlen) {
+  if (strcmp(e.name, kMemoryTriggerName) != 0) return Sys::ok();
+  int32_t level;
+  if (proc::cred().euid != 0) return Sys::fail(d::EPERM_);
+  if (newlen != sizeof level) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&level, newp, sizeof level)) return Sys::fail(d::EFAULT_);
+  if (level != memory_notes::kNormal && level != memory_notes::kWarn && level != memory_notes::kCritical)
+    return Sys::fail(d::EINVAL_);
+  proc::force_memory_level(static_cast<uint32_t>(level));
+  return Sys::ok();
+}
+
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 Sys sysctl(Ctx& c, const uint64_t* a) {
   const int* name = reinterpret_cast<const int*>(a[0]);
@@ -805,7 +823,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     ILOG(kMissing, "sysctl oid %d.%d (%u)", n > 0 ? name[0] : -1, n > 1 ? name[1] : -1, n);
     return Sys::fail(d::ENOENT_);
   }
-  if (a[4]) return Sys::ok();  // writes are accepted and ignored
+  if (a[4]) return write_value(*e, a[4], a[5]);
   return read_value(*e, a[2], a[3]);
 }
 
@@ -844,7 +862,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
     ILOG(kMissing, "sysctlbyname %.*s", static_cast<int>(a[1]), nm);
     return Sys::fail(d::ENOENT_);
   }
-  if (a[4]) return Sys::ok();
+  if (a[4]) return write_value(*e, a[4], a[5]);
   return read_value(*e, a[2], a[3]);
 }
 

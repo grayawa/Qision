@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from pathlib import Path
 import shutil
@@ -15,6 +16,7 @@ from unittest.mock import patch
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEST_GUEST_SH = REPO_ROOT / "scripts" / "test-guest.sh"
 TEST_HOST_SH = REPO_ROOT / "scripts" / "test-host.sh"
+VISION_HOST_TESTS_SH = REPO_ROOT / "scripts" / "vision-host-tests.sh"
 
 EXPECTED_HOST_ORDER = [
     "machotest",
@@ -119,6 +121,13 @@ EXPECTED_HOST_ORDER = [
 ]
 
 
+# Insert our groups in iDroid's expected order, independently of the shell loop.
+vision_tests = VISION_HOST_TESTS_SH.read_text(encoding="utf-8")
+for predecessor, group in re.findall(r'^vision_after (\w+) "\n(.*?)^"$', vision_tests, re.M | re.S):
+    index = EXPECTED_HOST_ORDER.index(predecessor) + 1
+    EXPECTED_HOST_ORDER[index:index] = group.split()
+
+
 def write_executable(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
@@ -126,6 +135,10 @@ def write_executable(path: Path, content: str) -> None:
 
 
 class HostWrapperTest(unittest.TestCase):
+    def test_list_names_each_test_once(self):
+        self.assertGreater(len(EXPECTED_HOST_ORDER), 100)
+        self.assertEqual(len(EXPECTED_HOST_ORDER), len(set(EXPECTED_HOST_ORDER)))
+
     def make_workspace(
         self,
         *,
@@ -143,6 +156,7 @@ class HostWrapperTest(unittest.TestCase):
         shutil.copy2(TEST_GUEST_SH, root / "scripts" / "test-guest.sh")
         if custom_test_host is None:
             shutil.copy2(TEST_HOST_SH, root / "scripts" / "test-host.sh")
+            shutil.copy2(VISION_HOST_TESTS_SH, root / "scripts" / "vision-host-tests.sh")
         else:
             write_executable(root / "scripts" / "test-host.sh", custom_test_host)
 
@@ -204,7 +218,7 @@ class HostWrapperTest(unittest.TestCase):
 
     def test_missing_prebuilt_uses_native_fallback(self):
         root, log_path = self.make_workspace()
-        for name in ("memobjsparsetest", "tsdtest", "workqtest"):
+        for name in ("memobjsparsetest", "tsdtest", "workqtest", "visionhometest"):
             (root / "build" / "host" / name).unlink()
         # The workqtest fallback links objects from the caller's temporary directory.
         tmpdir = root / "Build Temp"

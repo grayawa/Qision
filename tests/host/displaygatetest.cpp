@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "../../gpu/host/display_gate.hpp"
+#include "../../gpu/host/display_pictures.hpp"
 #include "../../kernel/display_link.h"
 
 namespace {
@@ -28,6 +29,72 @@ int64_t ms_since(std::chrono::steady_clock::time_point start) {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now() - start)
       .count();
+}
+
+void test_picture_retirement() {
+  DisplayPictures cache;
+  const DisplayPacket current = {kDisplayShowing, 1, 1, kDisplayVersion, kDisplayRetiresBuffers};
+  const uint64_t id = 0x123400000011ULL;
+  int sent = 0;
+  uint64_t last = 0;
+  auto send = [&](const DisplayPacket& p) {
+    ++sent;
+    last = (uint64_t(p.b) << 32) | p.a;
+    check(p.magic == kDisplayRetire && !p.c && !p.d, "retire carries just a picture id");
+    return true;
+  };
+  cache.showing({kDisplayShowing, 1, 1, kDisplayVersion, kDisplayTakesViews});
+  cache.shown(id);
+  cache.released(id, send);
+  cache.handoff(send);
+  check(!sent && cache.known(id), "no new packets to an old app");
+  cache.retire(id, send);
+  check(!sent && !cache.known(id), "reader removal forgets an old app's handle locally");
+  cache.showing(current);
+  cache.shown(id);
+  cache.shown(id + 1);
+  cache.released(id + 1, send);
+  cache.handoff(send);
+  check(sent == 1 && last == id + 1 && !cache.known(id + 1), "idle handle retires before the new pool");
+  cache.retire(id, send);
+  cache.handoff(send);
+  check(sent == 1 && cache.known(id), "Leave and quick return preserve a picture still on show");
+  cache.released(id, send);
+  cache.retire(id, send);
+  check(sent == 2 && last == id && !cache.known(id), "last release retires once, next use needs IDBF");
+  cache.shown(id);
+  cache.handoff(send);
+  cache.disconnect();
+  cache.released(id, send);
+  check(sent == 2 && !cache.known(id), "disconnect clears a pending retirement");
+  cache.showing(current);
+  cache.shown(id);
+  cache.released(id, send);
+  check(cache.known(id) && sent == 2, "reconnected reader owns its new delivery");
+  cache.retire(id, send);
+  check(!cache.known(id) && sent == 3, "reader removal after the handoff retires a late image");
+  for (int i = 0; i < kDisplayKnownBuffers; ++i) cache.shown(id + i);
+  check(!cache.make_room(send) && sent == 3, "no eviction of a held picture");
+  cache.released(id + 3, send);
+  check(!cache.make_room([](const DisplayPacket&) { return false; }) && cache.known(id + 3),
+        "a failed retirement keeps both caches in sync");
+  check(cache.make_room(send) && last == id + 3 && !cache.known(id + 3),
+        "explicitly retire the free slot before another handle");
+
+  cache.disconnect();
+  cache.showing(current);
+  int forgotten = 0;
+  auto count = [&](const DisplayPacket&) { ++forgotten; return true; };
+  for (int mode = 0; mode < 20; ++mode) {
+    const uint64_t pool = id + mode * 7;
+    for (int i = 0; i < 7; ++i) {
+      cache.shown(pool + i);
+      if (i) cache.released(pool + i, count);
+    }
+    cache.handoff(count);
+    cache.released(pool, count);
+  }
+  check(forgotten == 140, "ten round trips retire twenty pools, including their last pictures");
 }
 
 void test_classify_states() {
@@ -188,6 +255,7 @@ void test_fallback_wakes_hidden_waiter_immediately() {
 }  // namespace
 
 int main() {
+  test_picture_retirement();
   test_classify_states();
   test_fallback_never_paces();
   test_hidden_wait_sleeps_cadence();

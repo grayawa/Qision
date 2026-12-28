@@ -50,6 +50,8 @@
 #include "memobj.h"
 #include "vm.h"
 
+#include "vision_main.h"  // Pision: the headers of our lines below, and init()
+
 using namespace idroid;
 
 namespace idroid {
@@ -62,11 +64,11 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--direct-lookup] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--vision-eyes default|L;R] [--early-swap PCT[,SECONDS]] [--idle-exit N] [--idle-early PCT[,PER_SECOND[,STAY[,START]]]] [--services-log] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--bluetooth-socket PATH] [--carplay-bluetooth] [--carplay] [--casefold-volume PATH] "
           "[--scratch DIR] [--pacga-trap] [--rcv-spin US] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
-          "[--p-cores PROGRAMS] [--e-cores PROGRAMS] "
+          "[--p-cores PROGRAMS] [--e-cores PROGRAMS] [--trace-waits PROGRAMS] "
           "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
           "/guest/program [args...]\n");
   exit(2);
@@ -177,11 +179,14 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--panel") && i + 1 < argc) {
       unsigned pw = 0, ph = 0, ppi = 0;
       const int n = sscanf(argv[++i], "%ux%u@%u", &pw, &ph, &ppi);
-      if (n >= 2 && pw >= 320 && pw <= 4096 && ph >= 320 && ph <= 4096) {
+      if (n >= 2 && pw >= 320 && pw <= 8192 && ph >= 320 && ph <= 4096) {
         iokit::g_panel_width = pw;
         iokit::g_panel_height = ph;
         if (n == 3 && ppi >= 120 && ppi <= 1000) iokit::g_panel_ppi = ppi;
       }
+    }
+    else if (!strcmp(argv[i], "--vision-eyes") && i + 1 < argc) {  // Pision
+      if (!vision_eyes::parse(argv[++i], &vision_head::g_eyes)) usage();
     }
     else if (!strcmp(argv[i], "--bluetooth-socket") && i + 1 < argc) bluetooth::socket_path = argv[++i];
     else if (!strcmp(argv[i], "--carplay")) g_carplay = true;
@@ -240,7 +245,19 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--tweaks")) proc::g_tweaks_enabled = true;
     else if (!strcmp(argv[i], "--p-cores") && i + 1 < argc) proc::g_p_core_programs = argv[++i];
     else if (!strcmp(argv[i], "--e-cores") && i + 1 < argc) proc::g_e_core_programs = argv[++i];
+    else if (!strcmp(argv[i], "--trace-waits") && i + 1 < argc) wait_trace::g_programs = argv[++i];  // Pision
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
+    else if (!strcmp(argv[i], "--no-memory-notes")) memory_notes::g_enabled = false;
+    else if (!strcmp(argv[i], "--idle-exit") && i + 1 < argc) {
+      if (!idle_exit::parse_pace(argv[++i], &idle_exit::g_critical_pace)) usage();
+    }
+    else if (!strcmp(argv[i], "--idle-early") && i + 1 < argc) {
+      if (!idle_exit::parse_early(argv[++i], &idle_exit::g_early)) usage();
+    }
+    else if (!strcmp(argv[i], "--services-log")) vision::g_services_log = true;  // Pision
+    else if (!strcmp(argv[i], "--early-swap") && i + 1 < argc) {  // Pision
+      if (!vision::parse_early_swap(argv[++i], &vision::g_early_swap_pct, &vision::g_early_swap_idle_s)) usage();
+    }
     else if (!strcmp(argv[i], "--rcv-spin") && i + 1 < argc) {
       const int us = atoi(argv[++i]);
       shm::g_spin_cap_us = us <= 0 ? 0 : us > 10000 ? 10000 : static_cast<uint32_t>(us);
@@ -285,6 +302,8 @@ int main(int argc, char** argv) {
                 !strcmp(program, "/sbin/launchd");
     if (g_carplay) bluetooth::wireless_iap = true;
   }
+  // Pision: visionOS draws a picture for each eye, always.
+  if (identity::vision() && !vision_head::g_eyes.two) vision_eyes::parse("default", &vision_head::g_eyes);
   if (display) {
     if (!identity::configure_display(display)) usage();
     // 和 --panel 共用显示时序更新，避免缩放后仍上报固件的原始尺寸。
@@ -371,6 +390,7 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  vision_main::init();  // Pision
   if (home_placement && cpu_topo::info().heterogeneous && cpu_topo::info().p_cpus >= 2)
     home_cores::until = shm::make<std::atomic<uint32_t>>();
   sandbox::init();
@@ -399,6 +419,7 @@ int main(int argc, char** argv) {
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
+  ipc::g_log_bytes = !identity::vision();
   ipc::init(first_pid);
   proc::init_first(first_pid);
   sysv_sem::init();
@@ -420,6 +441,8 @@ int main(int argc, char** argv) {
     if (wait_wifi && !wifi::wait_for_report_until(deadline))
       logf("ikernel: wifi link: no initial reading");
   }
+  if (first_pid == 1) vision::memory_record();  // Pision
+  if (first_pid == 1) vision::early_swap_watch();  // Pision
   install_signal_handlers();
   install_seccomp();
   char* gargv[64];

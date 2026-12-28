@@ -45,12 +45,18 @@ add_executable(ikernel
   kernel/bsd_net.cpp
   kernel/bsd_if.cpp
   kernel/bsd_misc.cpp
+  kernel/event_watch.cpp
   kernel/fileport.cpp
   kernel/codesign.cpp
   kernel/mach.cpp
   kernel/mig.cpp
   kernel/ipc.cpp
   kernel/iosurface.cpp
+  kernel/vision_input.cpp
+  kernel/vision_pose.cpp
+  kernel/vision_claims.cpp
+  kernel/vision_eyes.cpp
+  kernel/vision_head.cpp
   kernel/scaler.cpp
   kernel/gpu.cpp
   kernel/shm.cpp
@@ -59,15 +65,28 @@ add_executable(ikernel
   kernel/proc.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
+  kernel/vision_home.cpp
+  kernel/vision_early_swap.cpp
+  kernel/vision_tables.cpp
+  kernel/vision_idle.cpp
+  kernel/vision_memory.cpp
+  kernel/vision_picture.cpp
+  kernel/vision_services.cpp
+  kernel/vision_services_asker.cpp
+  kernel/wait_trace.cpp
+  kernel/vision_tracking.cpp
+  kernel/vision_imu.cpp
   kernel/battery.cpp
   kernel/bluetooth.cpp
   kernel/bluetooth_audio.cpp
   kernel/sensors.cpp
   kernel/torch.cpp
   kernel/wifi.cpp
+  kernel/host_stdio.cpp
   kernel/hostlink.cpp
   kernel/threads.cpp
   kernel/kevent.cpp
 )
 target_include_directories(ikernel PRIVATE kernel)
-target_link_options(ikernel PRIVATE -static)
+# host_stdio.h: every fopen, bionic's own included, keeps clear of a guest fork.
+target_link_options(ikernel PRIVATE -static -Wl,--wrap=fopen)

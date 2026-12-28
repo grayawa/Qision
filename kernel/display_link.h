@@ -6,7 +6,7 @@
 // gives it to SurfaceFlinger as its panel layer's buffer and says when it is off the screen, so
 // the swapchain takes it back.
 //
-// A SOCK_SEQPACKET unix socket the app listens on, in the abstract namespace (IDROID_DISPLAY_LINK_NAME):
+// A SOCK_SEQPACKET unix socket the app listens on, in the abstract namespace (display_link_name):
 // one message a packet, 32-bit little-endian words. An app and a host of different users (a
 // host run from adb's shell) cannot connect to each other; then a relay of the app's user
 // carries the packets and their file descriptors between them (tools/display-relay.c).
@@ -14,7 +14,10 @@
 // Host to app:
 //   a buffer:  'IDBF', id low, id high, width, height. The next packet is the buffer's handle,
 //              as AHardwareBuffer_sendHandleToUnixSocket writes it. Sent once a buffer, before
-//              its first frame.
+//              its first frame and again before any use after retirement.
+//   retire:    'IXRT', id low, id high, 0, 0. Only to a kDisplayRetiresBuffers app.
+//              Ends that handle's cache lifetime on this link after its last IDRL.
+//              Does not release a frame or change the meaning of a release fence.
 //   a frame:   'IDFR', id low, id high, sequence, flags. Bit 0 says the packet carries an
 //              acquire fence. Bit 1 says this host accepts release fences and retains frames
 //              until they are released even if the app's layer goes away. Bit 2 asks when the
@@ -32,6 +35,13 @@
 //              refreshes after it (kernel/frame_pace.h). A frame ready early then waits for
 //              its refresh, where it would else be shown a refresh early in place of the frame
 //              before it. A frame with no time ahead of it is shown as soon as it can be.
+//   its view:  'IXVP', x, y, z, kind | flags << 8 | room << 16, then 'IXVQ', the quaternion x, y,
+//              z, w (Pision: a FrameView, kernel/frame_view.h, the numbers as the bits of floats). Ahead of the frame they
+//              are of, to an app that says it takes them: from where visionOS drew the picture.
+//   making:    'IXMK', milliseconds. To an app that says it takes it (Pision): for so much of the last
+//              second the GPU's driver was making pipelines, for which a picture may have to wait.
+//   a picture in an image of the app's: 'IXXF', set, index, sequence, flags, as a frame's (Pision;
+//              below). Nothing of the host's is held for it, so it is not released.
 // App to host:
 //   released:  'IDRL', sequence, flags. Bit 0 says exactly one release fence is attached.
 //              With flags 0 the frame is already safe to reuse. A mismatched packet never
@@ -43,7 +53,9 @@
 //              flags: kDisplayShowingHidden is set when the app intentionally has no Android
 //              surface (distinct from a foreground layer-creation fallback);
 //              kDisplayTellsGlassTimes, when the app tells when frames are on the glass
-//              ('IDPT'); kDisplayPacesFrames, when it keeps frames to their times ('IDTM').
+//              ('IDPT'); kDisplayPacesFrames, when it keeps frames to their times ('IDTM');
+//              kDisplayTakesViews, when it takes from where a frame was drawn ('IXVP');
+//              kDisplayTakesMaking, when it is to hear of the pipelines being made ('IXMK').
 //   refresh:   'IDRR', period_ns low, period_ns high. The physical display's live presented refresh
 //              period in nanoseconds, bounded by its active mode. Sent at connection and when the
 //              effective rate changes so host ADPF targets follow thermal or power caps without
@@ -59,14 +71,36 @@
 //              iOS by it (kernel/iokit.cpp, the display's frame info). A frame the compositor
 //              never took (a later one replaced it first) gets no answer.
 //
+// The app's own images (Pision). A frame above is a buffer of the host's, which an app that shows
+// it through a compositor of its own (the OpenXR host) has to copy. A host that says so with each
+// frame (kDisplayTakesImages) can draw its pictures into images of the app's instead:
+//   their driver: 'IXXU', its device's UUID, then 'IXXV', the driver's. Ahead of the images.
+//   the images: 'IXXB', set, count, width, height, with `count` files: the memory of each, in the
+//              order of their indices (gpu/host/direct_image.h says of what images). Count 0,
+//              without a file: no more images. `set` is the app's own number, never 0.
+//   an offer:  'IXXO', set, index, the sequence of the frame that came last. The host may
+//              draw a picture into that image. It draws into none that is not offered, takes the
+//              offer as void once it has sent a frame the app did not name with it, and so does
+//              the app as that frame arrives (gpu/host/direct_offer.h). One offer at a time.
+//              Without one, the picture comes as a frame.
+//
 // Plain C, so the app's native side, the relay and the host all include it.
 #pragma once
 #include <stdint.h>
+#include <stdio.h>
 
-#define IDROID_DISPLAY_LINK_NAME "idroid-display"
+// Every app on the device shares the abstract namespace, so the name has the user id of the app that
+// listens, which no other installed app has: two copies of the app, or Pision and iDroid, run side by
+// side. The app, the GPU's host and the relay are all of that user. The name's length; `out` has room for
+// kDisplayLinkName bytes.
+enum { kDisplayLinkName = 32 };
+static inline int display_link_name(char out[kDisplayLinkName], unsigned uid) {
+  return snprintf(out, kDisplayLinkName, "idroid-display.%u", uid);
+}
 
 enum {
   kDisplayBuffer = 0x46424449,    // 'IDBF'
+  kDisplayRetire = 0x54525849,    // 'IXRT'
   kDisplayFrame = 0x52464449,     // 'IDFR'
   kDisplayReleased = 0x4c524449,  // 'IDRL'
   kDisplayShowing = 0x48534449,   // 'IDSH'
@@ -77,6 +111,21 @@ enum {
   kDisplaySlack = 0x4c534449,       // 'IDSL'
   kDisplayOnGlass = 0x54504449,   // 'IDPT'
   kDisplayFrameTime = 0x4d544449,  // 'IDTM'
+  kDisplayViewPlace = 0x50565849,  // 'IXVP' (Pision)
+  kDisplayViewTurn = 0x51565849,   // 'IXVQ' (Pision)
+  kDisplayImageFrame = 0x46585849,   // 'IXXF' (Pision, as those below)
+  kDisplayImageDevice = 0x55585849,  // 'IXXU'
+  kDisplayImageDriver = 0x56585849,  // 'IXXV'
+  kDisplayImages = 0x42585849,       // 'IXXB'
+  kDisplayImageOffer = 0x4f585849,   // 'IXXO'
+  kDisplayMaking = 0x4b4d5849,       // 'IXMK' (Pision)
+  // Pision display handoff. App to host: maximum hold in ms (0 resumes), request
+  // number (0 asks for no answer). Host to app: request number, drained flag.
+  kDisplayHandoff = 0x48475849,      // 'IXGH'
+  // Pision: the pictures' pace. App to host: the least time from one picture to the next in ms
+  // (0: the full pace), and for how many ms the word holds unless it is said again. A present
+  // that comes sooner waits, and the guest's swap with it (gpu/host/display_slow.h).
+  kDisplaySlow = 0x57535849,         // 'IXSW'
 };
 
 enum {
@@ -85,13 +134,17 @@ enum {
   kDisplayGlassTime = 1u << 2,
   kDisplayTimeline = 1u << 3,  // ask for Android deadline feedback with IDPT
   kDisplayMeasure = 1u << 4,   // ask for buffer readiness even without a timeline
+  kDisplayTakesImages = 1u << 5,  // Pision: this host can draw into the app's images
   kDisplayReleaseFence = 1u << 0,
   kDisplayShowingHidden = 1u << 0,    // of 'IDSH''s last word, as the two after it
   kDisplayTellsGlassTimes = 1u << 1,
   kDisplayPacesFrames = 1u << 2,
+  kDisplayTakesViews = 1u << 3,  // Pision
+  kDisplayRetiresBuffers = 1u << 4,  // IDSH: accepts IXRT
+  kDisplayTakesMaking = 1u << 5,     // Pision, IDSH: takes IXMK
 };
 
-enum { kDisplayVersion = 1 };
+enum { kDisplayVersion = 1, kDisplayMostImages = 8, kDisplayKnownBuffers = 16 };
 
 enum {
   kDisplayRefreshMinHz = 30,

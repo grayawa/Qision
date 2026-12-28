@@ -18,12 +18,10 @@ scripts/test-abi.sh xnu [test...]      # on a Mac: do the kept records still hol
 scripts/test-abi.sh [test...]          # under ikernel (device, emulator or IDROID_TARGET=local)
 ```
 
-CI runs the last two (`.github/workflows/test.yml`): the comparison with `ikernel` on every
-pull request, beside the guest tests, and `xnu` on the Mac that builds the guest programs.
-That build is kept, and the Mac is not taken again until a test, a kept record or a script
-that builds or compares them changes: the kept records are checked against a real XNU each
-time one of those does. A macOS that answers differently from the one they were written on
-shows up there, at the next such change, not as a failure of `ikernel`.
+Nothing runs these by itself. Run the last one after a change of `ikernel`, and `xnu` when a
+test, a kept record or a script that builds or compares them changes. A macOS that answers
+differently from the one the records were written on shows up there, not as a failure of
+`ikernel`.
 
 ## Writing a test
 

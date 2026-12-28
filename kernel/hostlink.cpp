@@ -42,6 +42,7 @@
 #include "pidfd.h"
 #include "shm.h"
 #include "torch.h"
+#include "vision_tracking_record.h"
 #include "wifi.h"
 
 namespace idroid::hostlink {
@@ -59,6 +60,7 @@ namespace {
 
 // Whether there is a panel link at all: a TCP port or a Unix socket.
 bool served() { return g_port > 0 || g_panel_socket; }
+std::atomic<bool> g_may_serve{true};
 
 // A Unix socket's client is one of the app's processes: its user is ikernel's. Only those
 // can reach the socket in the app's private directory; this says so of each connection.
@@ -93,6 +95,8 @@ constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kCursorOptInMagic = 0x55434449;  // 'IDCU'
 constexpr uint32_t kColorMatrixMagic = 0x58434449;  // 'IDCX': then 9 floats, row-major, linear light
 constexpr uint32_t kColorOptInMagic = 0x4f434449;   // 'IDCO'
+constexpr uint32_t kTrackingWantMagic = 0x57545849;  // 'IXTW'
+constexpr uint32_t kVisionWornMagic = 0x57565849;     // 'IXVW'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
 constexpr uint32_t kStylusAttrMagic = 0x41504449;    // 'IDPA'
@@ -137,9 +141,22 @@ uint32_t g_sensor_set_mask = 0;
 struct SharedSensorRates {
   std::atomic<uint32_t> us[kSensors + 1];
   std::atomic<uint32_t> set_mask{0};
+  std::atomic<uint32_t> tracking{0};  // the kinds wanted (tracking())
   std::atomic<uint32_t> gen{0};
 };
 SharedSensorRates* g_shared_sensors = nullptr;
+// The last swap, from any process (publish_front).
+struct SharedFront {
+  std::atomic<uint64_t> front{0};     // the publisher's pid << 32 | its surface
+  std::atomic<uint32_t> gen{0};       // bumps on every publish the serving process is told of
+  std::atomic<uint32_t> link_gen{0};  // on those of pictures only the link shows, before `gen`
+  std::atomic<int32_t> takers{0};     // clients that take the pictures the GPU's host shows too
+  std::atomic<uint64_t> told_us{0};   // the last sample offered to those clients, including on connect
+};
+SharedFront* g_shared_front = nullptr;
+// How often clients are told of a picture the GPU's host shows, from another process: reading one
+// back is the GPU's work, and such a client is a tool that looks, not the screen.
+constexpr uint64_t kHostFrontPeriodUs = 200000;
 
 uint32_t desired_sensor_us(int s) {
   if (g_shared_sensors) return g_shared_sensors->us[s].load(std::memory_order_acquire);
@@ -161,6 +178,26 @@ void* sensor_watch_main(void*) {
   }
   return nullptr;
 }
+// In the serving process: another process's publish is a change of the picture, as a swap of
+// its own is (changed()).
+void* front_watch_main(void*) {
+  uint32_t seen = g_shared_front->gen.load(std::memory_order_acquire);
+  uint32_t seen_link = g_shared_front->link_gen.load(std::memory_order_acquire);
+  for (;;) {
+    shm::wait(&g_shared_front->gen, seen, -1);
+    seen = g_shared_front->gen.load(std::memory_order_acquire);
+    const uint32_t link = g_shared_front->link_gen.load(std::memory_order_acquire);
+    const bool shown_by_host = link == seen_link;
+    seen_link = link;
+    if (static_cast<pid_t>(g_shared_front->front.load(std::memory_order_acquire) >> 32) == getpid()) continue;
+    pthread_mutex_lock(&g_lock);
+    ++g_changes;
+    if (shown_by_host) ++g_host_changes;
+    pthread_cond_broadcast(&g_cond);
+    pthread_mutex_unlock(&g_lock);
+  }
+  return nullptr;
+}
 uint32_t g_cursor_img_seq = 0;  // under g_lock
 uint32_t g_cursor_w = 0, g_cursor_h = 0;  // under g_lock
 std::vector<uint8_t> g_cursor_rgba;  // under g_lock
@@ -177,7 +214,11 @@ struct PanelClient {
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
   bool wants_cursor = false;  // opted into 'IDCB'/'IDCP' via 'IDCU' (under g_lock)
   bool wants_color = false;  // opted into 'IDCX' via 'IDCO' (under g_lock)
+  bool tracks = false;  // opted into 'IXTW' via its own (under g_lock)
 };
+void count_taker(int by) {
+  if (g_shared_front) g_shared_front->takers.fetch_add(by, std::memory_order_acq_rel);
+}
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
 
@@ -281,6 +322,28 @@ void* touch_main(void* arg) {
       memcpy(in.motion, pkt + 4, 72);  // 80-byte record: magic + 18 floats + cal_flags
       memcpy(&in.b, pkt + 76, 4);
       in.time_ns = at;
+    } else if (magic == kNaturalInputMagic) {  // 88-byte record: flags, 20 floats
+      in.kind = Input::kNaturalInput;
+      in.a = w[0];
+      memcpy(in.motion, pkt + 8, 80);
+      in.time_ns = at;
+    } else if (magic == kHeadPoseMagic) {  // 68-byte record: flags, its own time, 13 floats
+      in.kind = Input::kHeadPose;
+      in.a = w[0];
+      memcpy(&in.time_ns, pkt + 8, 8);
+      memcpy(in.motion, pkt + 16, 52);
+    } else if (magic == kHeadNowMagic) {  // 72-byte record: flags, its own time, the room, 13 floats
+      in.kind = Input::kHeadNow;
+      in.a = w[0];
+      memcpy(&in.time_ns, pkt + 8, 8);
+      memcpy(&in.b, pkt + 16, 4);
+      memcpy(in.motion, pkt + 20, 52);
+    } else if (magic == kVisionWornMagic) {
+      in.kind = Input::kVisionWorn;
+      in.a = w[0];
+    } else if (magic == kTrackingMagic) {
+      in.kind = Input::kTracking;
+      in.record = pkt;
     } else if (magic == kMouseMagic) {  // 32-byte record: slot, buttons, 4 floats
       if (w[0] >= kMice || w[1] > 255) break;
       in.kind = Input::kMouse;
@@ -349,14 +412,24 @@ void* touch_main(void* arg) {
       in.kind = Input::kWheel;
       memcpy(&in.y, &w[0], 4);
       memcpy(&in.x, &w[1], 4);
+      in.a = w[2];
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
-      client->host_shown = w[0] == 0;
+      if (client->host_shown != (w[0] == 0)) {
+        client->host_shown = w[0] == 0;
+        count_taker(client->host_shown ? 1 : -1);
+      }
       pthread_mutex_unlock(&g_lock);
       continue;
     } else if (magic == kCursorOptInMagic) {
       pthread_mutex_lock(&g_lock);
       client->wants_cursor = w[0] != 0;
+      pthread_cond_broadcast(&g_cond);
+      pthread_mutex_unlock(&g_lock);
+      continue;
+    } else if (magic == kTrackingWantMagic) {
+      pthread_mutex_lock(&g_lock);
+      client->tracks = w[0] == vision_tracking::kVersion;
       pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
       continue;
@@ -488,9 +561,18 @@ void* serve_client(void* arg) {
     return kGamepads;
   };
   pthread_mutex_unlock(&g_lock);
+  // The first reader already takes the current front. Count that sample
+  // just like one offered by publish_front, or a swap during its copy
+  // immediately queues a second read for a client taking one screenshot.
+  // A new reader must not restart the interval for an existing stream.
+  if (g_shared_front && !g_shared_front->takers.load(std::memory_order_acquire) &&
+      static_cast<uint32_t>(g_shared_front->front.load(std::memory_order_acquire)))
+    g_shared_front->told_us.store(now_us(), std::memory_order_release);
+  count_taker(1);
   pthread_t reader;
   const int err = create_host_thread(&reader, nullptr, touch_main, &client);
   if (err != 0) {
+    count_taker(-1);
     // 只有输入线程会报告对端断开。创建失败后不能等待它或 join 未初始化的句柄。
     logf("ikernel: panel link: cannot start input reader: errno %d", err);
     close(fd);
@@ -510,6 +592,7 @@ void* serve_client(void* arg) {
   uint32_t sent_cursor_img = 0;
   uint32_t sent_cursor_pos = 0;
   uint32_t sent_color = 0;
+  uint32_t sent_tracking = 0;  // a new client sends nothing
   auto sensor_changed = [&]() {
     for (int s = 1; s <= kSensors; ++s)
       if (sent_sensor_us[s] != desired_sensor_us(s)) return s;
@@ -524,6 +607,8 @@ void* serve_client(void* arg) {
     bool cursor_img = false;
     bool cursor_pos_changed = false;
     bool color_changed = false;
+    bool tracking_changed = false;
+    uint32_t tracking = 0;
     float color[9];
     int scan_cap_fps = kMaxFps;
 
@@ -537,7 +622,9 @@ void* serve_client(void* arg) {
       cursor_pos_changed = !gone && !power_changed && !sensor && !cursor_img &&
                            client.wants_cursor && sent_cursor_pos != g_cursor_pos_seq;
       color_changed = client.wants_color && sent_color != g_color_seq;
-      if (gone || power_changed || client.sample_clock || sensor || cursor_img || cursor_pos_changed ||
+      tracking = client.tracks && g_shared_sensors ? g_shared_sensors->tracking.load(std::memory_order_acquire) : 0;
+      tracking_changed = tracking != sent_tracking;
+      if (gone || power_changed || client.sample_clock || sensor || tracking_changed || cursor_img || cursor_pos_changed ||
           color_changed || changed_pad() != kGamepads || changed_led() != kKeyboards) break;
 
       if (g_changes == seen) {
@@ -585,6 +672,12 @@ void* serve_client(void* arg) {
       hdr[0] = kSensorRateMagic;
       hdr[1] = static_cast<uint32_t>(sensor);
       hdr[2] = target_us;
+    } else if (tracking_changed) {
+      cursor_img = false;
+      sent_tracking = tracking;
+      hdr[0] = kTrackingWantMagic;
+      hdr[1] = tracking;
+      hdr[2] = vision_tracking::kVersion;
     } else if (cursor_img) {
       sent_cursor_img = g_cursor_img_seq;
       hdr[0] = kCursorImageMagic;
@@ -647,6 +740,13 @@ void* serve_client(void* arg) {
     if (hdr[0] && hdr[0] != kCursorImageMagic) {
       if (!write_all(fd, hdr, sizeof hdr)) break;
       if (hdr[0] == kColorMatrixMagic && !write_all(fd, color, sizeof color)) break;
+      if (hdr[0] == kTrackingWantMagic) {
+        Input in{};
+        in.kind = Input::kTrackingAsked;
+        in.source = fd;
+        in.a = hdr[1];
+        if (InputSink sink = g_sink.load()) sink(in);
+      }
       continue;
     }
     if (cursor_img) {
@@ -668,6 +768,7 @@ void* serve_client(void* arg) {
   }
   shutdown(fd, SHUT_RDWR);
   pthread_join(reader, nullptr);
+  if (client.host_shown) count_taker(-1);  // (its reader is gone: nothing changes it now)
   close(fd);
   return nullptr;
 }
@@ -734,6 +835,11 @@ void* listen_main(void*) {
   if (g_shared_sensors) {
     pthread_t watcher;
     if (create_host_thread(&watcher, nullptr, sensor_watch_main, nullptr) == 0)
+      pthread_detach(watcher);
+  }
+  if (g_shared_front) {
+    pthread_t watcher;
+    if (create_host_thread(&watcher, nullptr, front_watch_main, nullptr) == 0)
       pthread_detach(watcher);
   }
   while (true) {
@@ -1559,8 +1665,10 @@ int volume_open(bool cloexec) {
   return pair[1];
 }
 
+void may_serve(bool yes) { g_may_serve = yes; }
+
 void start() {
-  if (!served() || g_started.exchange(true)) return;
+  if (!served() || !g_may_serve || g_started.exchange(true)) return;
   // changed() 每帧都可能调用。仅获得启动权的线程读写重试时间，避免失败时逐帧创建线程和刷日志。
   static uint64_t retry_at = 0;
   if (retry_at && now_ms() < retry_at) {
@@ -2057,6 +2165,13 @@ void init() {
   if (!g_shared_sensors) {
     g_shared_sensors = new (shm::alloc(sizeof(SharedSensorRates))) SharedSensorRates();
   }
+  if (!g_shared_front) g_shared_front = new (shm::alloc(sizeof(SharedFront))) SharedFront();
+}
+
+void tracking(uint32_t kinds) {
+  if (!g_shared_sensors || g_shared_sensors->tracking.exchange(kinds, std::memory_order_acq_rel) == kinds) return;
+  g_shared_sensors->gen.fetch_add(1, std::memory_order_release);
+  shm::futex_wake_all(&g_shared_sensors->gen);
 }
 
 void sensor_interval(Sensor sensor, uint32_t us) {
@@ -2099,6 +2214,30 @@ bool sensor_interval_of(Sensor sensor, uint32_t* out_us) {
 void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
   g_scanout_lock.store(lock);
   g_scanout_unlock.store(unlock);
+}
+
+void publish_front(uint32_t surface, bool shown_by_host, bool still) {
+  if (!g_shared_front) return;
+  const uint64_t front = static_cast<uint64_t>(static_cast<uint32_t>(getpid())) << 32 | surface;
+  g_shared_front->front.store(front, std::memory_order_release);
+  if (shown_by_host) {
+    // One that connects later reads what is stored here: it is told of nothing meanwhile.
+    if (g_shared_front->takers.load(std::memory_order_acquire) <= 0) return;
+    const uint64_t now = now_us();
+    const uint64_t told = g_shared_front->told_us.load(std::memory_order_acquire);
+    if (!still && (now < told || now - told < kHostFrontPeriodUs)) return;
+    g_shared_front->told_us.store(now, std::memory_order_release);
+  } else {
+    g_shared_front->link_gen.fetch_add(1, std::memory_order_release);
+  }
+  g_shared_front->gen.fetch_add(1, std::memory_order_release);
+  shm::futex_wake_all(&g_shared_front->gen);
+}
+
+uint32_t published_front(bool* ours) {
+  const uint64_t front = g_shared_front ? g_shared_front->front.load(std::memory_order_acquire) : 0;
+  *ours = static_cast<pid_t>(front >> 32) == getpid();
+  return static_cast<uint32_t>(front);
 }
 
 void changed(bool shown_by_host) {

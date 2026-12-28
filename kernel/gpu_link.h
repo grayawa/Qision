@@ -67,7 +67,8 @@ enum Op : uint32_t {
   // nonzero, is the swap's id: kShown names the swap by it once its picture is on the screen.
   // in[4], where nonzero, is the time the screen is not to show the picture before
   // (CLOCK_MONOTONIC nanoseconds, kernel/frame_pace.h): the host sends it on with the frame
-  // (kernel/display_link.h's 'IDTM').
+  // (kernel/display_link.h's 'IDTM'). Pision: in[5..8], where given, from where the picture was
+  // drawn, a FrameView's bytes (kernel/frame_view.h), which goes on with the frame too ('IXVP').
   kPresent = 11,
 
   // Surfaces in place: the GPU works on an IOSurface's own pages (reims-vgpu's surface blocks,
@@ -136,6 +137,23 @@ enum Op : uint32_t {
   // A CPU published surface in[0] while still writing it. Invalidate a clean
   // device copy only; this is not a lock or a request for the GPU's pixels.
   kSurfacePublish = 20,
+
+  // Pision: private GPU operations (0x1000 to 0x1fff), see docs/vision/development.md, "Numbers on the host links".
+  //
+  // One wait for several events. Of no client. The bytes after the request are EventAsks, at most
+  // kEventAsksMax: returns once an event is past the value asked for, or after in[0] milliseconds
+  // (kIOReturnTimeout). The reply's bytes are every event's value now, a u64 each in the order
+  // asked, 0 for one the host does not know (yet, or any more).
+  kEventWaitAny = 0x1000,
+  // The surface in[0], a shared texture's token (kMethod, the kext's selector 23), is gone
+  // from every process, so no import can name the texture any more. Of no client; at once.
+  kTextureUnname = 0x1001,
+  // Throws away the contents of the surface in[0], which its programs let the system take
+  // (iosurface.cpp, "Purgeable"): its pixels are the in[2] bytes from in[1] in the surface RAM, whole
+  // pages. out[0] the bytes of memory its pages gave back, out[1] those of the GPU's images of it,
+  // out[2] those the GPU holds still. kIOReturnBusy, with nothing done, where the GPU works on it. Of
+  // no client; waits for no work of the GPU's.
+  kSurfacePurge = 0x1002,
 };
 inline constexpr unsigned kSurfacePolling = 1u;
 inline constexpr unsigned kTimeline = 1u, kTransit = 2u;
@@ -195,6 +213,12 @@ int32_t ask_swap(Ask ask, int32_t refused, bool* plain) {
   if (again != refused) *plain = true;
   return again;
 }
+
+struct EventAsk {
+  uint64_t name;
+  uint64_t past;
+};
+inline constexpr uint32_t kEventAsksMax = 1024;
 
 struct Request {
   uint32_t magic;

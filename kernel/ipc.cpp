@@ -28,6 +28,7 @@
 #include "vm.h"
 
 namespace idroid::ipc {
+bool g_log_bytes = true;
 namespace {
 
 // ---- shared tables ---------------------------------------------------------------------
@@ -1900,7 +1901,7 @@ uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint6
     char hex[3 * 96 + 1] = {};
     uint32_t nshow = meta.size < 96 ? meta.size : 96;
     for (uint32_t i = 0; i < nshow; ++i) snprintf(hex + 3 * i, 4, "%02x ", out[i]);
-    logf("  rcv id %u size %u: %s", m->id, meta.size, hex);
+    logf("  rcv id %u size %u: %s", m->id, meta.size, g_log_bytes ? hex : "(bytes left out)");
     // XPC errors: the keys with their values (type word + value) in hex.
     if (m->body && m->body_len > 16) {
       const char* key = "ErrorPOSIXErrno";
@@ -2373,6 +2374,10 @@ void become_task(int t) {
   g_timers_by_id = false;
 }
 
+void defer_fileport(uint64_t key) {
+  g_gone_handles->push(GoneHandles::kFileport | key);
+}
+
 void task_destroy(int t, int32_t pid) {
   IpcHold h;
   if (t < 0 || t >= kMaxTasks) return;
@@ -2444,6 +2449,7 @@ void task_destroy(int t, int32_t pid) {
   if (tk.task_name_port) kill_port(consume(tk.task_name_port));
   tk.used = false;
   memobj::task_gone(t);
+  if (g_on_task_gone) g_on_task_gone(pid);  // Pision
 }
 
 void set_reclaim_buffer(uint64_t addr, uint64_t size) {
@@ -2495,6 +2501,24 @@ int32_t pid_of_task(int t) {
   IpcHold h;
   if (t < 0 || t >= kMaxTasks || !g->tasks[t].used) return -1;
   return g->tasks[t].pid;
+}
+
+bool task_awaited(int t, int32_t pid) {
+  IpcHold h;
+  if (t < 0 || t >= kMaxTasks || !g->tasks[t].used || g->tasks[t].pid != pid) return false;
+  const Entry* tbl = names(t);
+  for (uint32_t i = 0x10; i < g->tasks[t].name_hi && i < kMaxNames; ++i) {
+    const Entry& e = tbl[i];
+    if (!e.used || e.pset || (!e.recv && !e.sonce) || !port_alive(e.port, e.port_gen)) continue;
+    const Port& p = g->ports[e.port];
+    if (e.sonce && p.recv_task >= 0 && p.recv_task != t) return true;
+    if (!e.recv || !p.count) continue;
+    // Where somebody listens it is read at once. Elsewhere a one-way note may lie for ever: 56 services had the same one.
+    if (p.nsets || p.hook_task == t) return true;
+    for (const Msg* m = p.head; m; m = m->next)
+      if (m->reply_port) return true;
+  }
+  return false;
 }
 
 void set_task_comm(int task, const char* path_or_comm) {

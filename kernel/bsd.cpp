@@ -80,6 +80,8 @@
 #include "kevent.h"
 #include "proc.h"
 #include "trap.h"
+#include "vision_services.h"
+#include "vision_tracking.h"
 #include "vm.h"
 #include "gen/trap_names.inc"
 
@@ -1221,6 +1223,9 @@ Sys do_mmap(const uint64_t* a) {
   int64_t off = static_cast<int64_t>(a[5]);
   if (len == 0) return Sys::fail(d::EINVAL_);
   bool anon = flags & d::MAP_ANON_;
+  // One JIT region a program. WebKit relies on the refusal: for a page without JIT it maps and unmaps the region, and
+  // ends its process if it can map another one (JSC's ExecutableAllocator::disableJIT). macOS allows more.
+  if (anon && (flags & d::MAP_JIT_) && !identity::mac() && !vm::first_jit_region()) return Sys::fail(d::EINVAL_);
   if (flags & d::MAP_FIXED_) {
     if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
     vm::note_ro_cache_write(addr, len);
@@ -2134,20 +2139,29 @@ struct MutexGrant {
   std::atomic<uint32_t> grants{0};
 };
 constexpr int kMutexSlots = 4096;
+// The first page's worth: most processes have few mutexes that anything waited for, and spread
+// over the table those few wrote every page of it.
+constexpr int kNearMutexSlots = 256, kNearMutexProbes = 32;
 MutexGrant g_mutex_grants[kMutexSlots];
 
 MutexGrant* mutex_slot(uint64_t m) {
-  uint32_t h = static_cast<uint32_t>((m >> 3) * 2654435761u) % kMutexSlots;
-  for (int i = 0; i < kMutexSlots; ++i) {
-    MutexGrant& g = g_mutex_grants[(h + i) % kMutexSlots];
-    uint64_t cur = g.addr.load();
-    if (cur == m) return &g;
-    if (cur == 0) {
-      uint64_t zero = 0;
-      if (g.addr.compare_exchange_strong(zero, m) || zero == m) return &g;
+  const uint32_t h = static_cast<uint32_t>((m >> 3) * 2654435761u);
+  // A slot once taken stays so: a mutex past the near ones finds them taken each time.
+  auto probe = [&](uint32_t from, uint32_t slots, uint32_t tries) -> MutexGrant* {
+    for (uint32_t i = 0; i < tries; ++i) {
+      MutexGrant& g = g_mutex_grants[from + (h + i) % slots];
+      uint64_t cur = g.addr.load();
+      if (cur == m) return &g;
+      if (cur == 0) {
+        uint64_t zero = 0;
+        if (g.addr.compare_exchange_strong(zero, m) || zero == m) return &g;
+      }
     }
-  }
-  return nullptr;
+    return nullptr;
+  };
+  if (MutexGrant* g = probe(0, kNearMutexSlots, kNearMutexProbes)) return g;
+  constexpr uint32_t kFar = kMutexSlots - kNearMutexSlots;
+  return probe(kNearMutexSlots, kFar, kFar);
 }
 
 // psynch read-write locks. libpthread keeps the lock's L/S/U sequence words and comes here
@@ -2618,11 +2632,14 @@ void reset_sync_after_fork() {
   bsd_aio::reset();
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
-  for (auto& w : g_ulock_waiters) w = {0, 0};
+  reset_inode_paths_after_fork();
+  // Only what is set: a store of the same zero is a page of the parent's copied for nothing.
+  for (auto& w : g_ulock_waiters)
+    if (w.addr || w.n) w = {0, 0};
   new (&g_ulock_waiters_lock) Lock();
   for (auto& g : g_mutex_grants) {
-    g.addr.store(0);
-    g.grants.store(0);
+    if (g.addr.load()) g.addr.store(0);
+    if (g.grants.load()) g.grants.store(0);
   }
   for (auto& q : g_rw_queues) q = RwQueue{};
   new (&g_rw_lock) Lock();
@@ -3561,7 +3578,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       uint64_t addr = a[0], len = 0;
       if (!vm::mprotect_range(addr, a[1], &len)) return Sys::fail(d::EINVAL_);
       int prot = linux_prot(a[2]);
+      if ((prot & PROT_WRITE) && vision_tracking::meets(addr, len)) return Sys::fail(d::EACCES_);  // Pision
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
+      else vm::note_ro_cache_change(addr, len);  // Pision
       memobj::on_protect(addr, len, prot);
       Sys r = host(mprotect(reinterpret_cast<void*>(addr), len, prot));
       memobj::bump_maps_gen();
@@ -3914,6 +3933,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (int e = copy_in_str(args[2], op, sizeof op)) return Sys::fail(e);
           const bool is_read = strncmp(op, "file-read", 9) == 0;
           const bool is_write = strncmp(op, "file-write", 10) == 0;
+          if (strcmp(op, "mach-lookup") == 0) {
+            // Pision: launchd asks this for each lookup; the filter's argument is the service's name.
+            uint64_t extra[2] = {};
+            char service[128];
+            if (copy_in(extra, a[2] + sizeof args, sizeof extra) && (extra[0] & 0xffu) && extra[1] &&
+                copy_in_str(extra[1], service, sizeof service) == 0 &&
+                !vision_services::may_look_up(target_pid, service))
+              result = 1;
+          }
           if (is_read || is_write) {
             uint64_t extra[2] = {};
             if (copy_in(extra, a[2] + sizeof args, sizeof extra) &&
@@ -4215,8 +4243,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (n == B_terminate_with_payload && static_cast<int32_t>(a[0]) != proc::self_pid()) {
         // terminate_with_payload(pid, namespace, code, payload, size, reason_string, flags):
         // another process (RunningBoard ending an app or extension): SIGKILL with a reason.
-        ILOG(kMissing, "terminate_with_payload: pid %d ends pid %d: %s", proc::self_pid(),
-             static_cast<int32_t>(a[0]), str ? gstr(str) : "");
+        // Always said: the only trace of a watchdog's kill (FrontBoard's 0x8badf00d) outside iOS's own log.
+        logf("ikernel: terminate_with_payload: pid %d ends pid %d, namespace %llu code %#llx: %.300s", proc::self_pid(),
+             static_cast<int32_t>(a[0]), (unsigned long long)a[1], (unsigned long long)a[2], str ? gstr(str) : "");
         const uint64_t k[3] = {a[0], 9, 0};
         return proc::kill(c, k);
       }

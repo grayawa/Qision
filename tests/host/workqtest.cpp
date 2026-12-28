@@ -9,6 +9,7 @@
 //    and continues draining ready events on WQOPS_THREAD_WORKLOOP_RETURN.
 // 5. Repeated drop-and-return cycles (with and without thread_self_trap) reuse the worker's
 //    underlying kThread port so processor_set_counts and port-name usage stay bounded.
+// 6. Idle workers end as XNU's do (kernel/workqueue_idle.h): all but the last one parked.
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
@@ -1269,6 +1270,92 @@ bool test_nonblocking_socket_preserves_cap() {
   return ok;
 }
 
+// Idle workers end as XNU's do: all but the one parked last, each through the exit upcall
+// (event count -1), and its place among the workers and its thread go with it.
+std::atomic<int> g_idle_ran{0}, g_idle_ended{0}, g_idle_bad{0};
+std::atomic<uint32_t> g_idle_go{0};
+
+[[noreturn]] void idle_worker_upcall(uint64_t self, uint64_t kport, uint64_t stack_low,
+                                     const uint64_t*, uint64_t flags, uint64_t nkevents) {
+  using namespace idroid::gen;
+  if (static_cast<int32_t>(nkevents) == -1 /* WORKQ_EXIT_THREAD_NKEVENT */) {
+    // What XNU sends with it: NEWSPI, REUSE (the thread has run before), a QoS, no event flags.
+    if ((flags & 0x00060000) != 0x00060000 || !(flags & 0x00004000) || (flags & 0x00590000))
+      g_idle_bad.fetch_add(1, std::memory_order_release);
+    g_idle_ended.fetch_add(1, std::memory_order_release);
+    // As libpthread does: what the kernel mapped for the thread (guard, stack, pthread_t) and its port.
+    const uint64_t base = stack_low - 16384;
+    guest_darwin_trap(B_bsdthread_terminate, base, self + 16384 - base, kport, 0);
+    g_idle_bad.fetch_add(1, std::memory_order_release);  // it does not come back
+    for (;;) asm volatile("wfe");
+  }
+  g_idle_ran.fetch_add(1, std::memory_order_release);
+  // Stay until all have started, so that every request has a thread of its own.
+  while (!g_idle_go.load(std::memory_order_acquire)) asm volatile("yield");
+  guest_darwin_trap(B_workq_kernreturn, 0x004 /* WQOPS_THREAD_RETURN */);
+  for (;;) asm volatile("wfe");
+}
+
+bool test_idle_workers_end() {
+  using namespace idroid;
+  constexpr int kThreads = 4;
+  constexpr int64_t kWindowNs = 300'000'000;
+  threads::g_idle_window_override_ns = kWindowNs;
+  ThreadHost* th = thread_prepare();
+  ucontext_t uc{};
+  trap::Ctx ctx{&uc, th};
+  threads::g_reg = {0, reinterpret_cast<uint64_t>(idle_worker_upcall), 16384, 0, 16, 8};
+  auto now_ms = [] {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return static_cast<int64_t>(t.tv_sec) * 1000 + t.tv_nsec / 1'000'000;
+  };
+  const int workers0 = threads::worker_count();
+  uint32_t tasks0 = 0, threads0 = 0, tasks1 = 0, threads1 = 0;
+  ipc::processor_set_counts(tasks0, threads0);
+  for (int i = 0; i < kThreads; ++i) {
+    uint64_t req[4] = {0x020, 0, 1, 0x80000400ull};  // overcommit: a thread each
+    if (threads::workq_kernreturn(ctx, req).err != 0) return false;
+  }
+  for (int i = 0; i < 2000 && g_idle_ran.load(std::memory_order_acquire) < kThreads; ++i) usleep(1000);
+  if (g_idle_ran.load() != kThreads || threads::worker_count() != workers0 + kThreads) {
+    fprintf(stderr, "idle workers: %d of %d ran, workers %d->%d\n", g_idle_ran.load(), kThreads,
+            workers0, threads::worker_count());
+    return false;
+  }
+  const int64_t parked = now_ms();
+  g_idle_go.store(1, std::memory_order_release);
+  // All but one end, and none before the window is over.
+  for (int i = 0; i < 10000 && threads::worker_count() != workers0 + 1; ++i) usleep(1000);
+  const int64_t took = now_ms() - parked;
+  ipc::processor_set_counts(tasks1, threads1);
+  if (threads::worker_count() != workers0 + 1 || g_idle_ended.load() != kThreads - 1 ||
+      g_idle_bad.load() != 0 || took < kWindowNs / 1'000'000 || threads1 != threads0 + 1) {
+    fprintf(stderr, "idle workers: workers %d->%d (one should stay), ended %d, bad upcalls %d, "
+                    "after %lld ms, kthreads %u->%u\n",
+            workers0 + kThreads, threads::worker_count(), g_idle_ended.load(), g_idle_bad.load(),
+            static_cast<long long>(took), threads0, threads1);
+    return false;
+  }
+  // The last one stays however long it is idle,
+  usleep(4 * kWindowNs / 1000);
+  if (threads::worker_count() != workers0 + 1 || g_idle_ended.load() != kThreads - 1) {
+    fprintf(stderr, "idle workers: the last idle one ended too (workers %d, ended %d)\n",
+            threads::worker_count(), g_idle_ended.load());
+    return false;
+  }
+  // and takes the next request: no new thread for it.
+  uint64_t req[4] = {0x020, 0, 1, 0x80000400ull};
+  if (threads::workq_kernreturn(ctx, req).err != 0) return false;
+  for (int i = 0; i < 2000 && g_idle_ran.load(std::memory_order_acquire) < kThreads + 1; ++i) usleep(1000);
+  if (g_idle_ran.load() != kThreads + 1 || threads::worker_count() != workers0 + 1) {
+    fprintf(stderr, "idle workers: the kept one did not take the next request (ran %d, workers %d)\n",
+            g_idle_ran.load(), threads::worker_count());
+    return false;
+  }
+  return true;
+}
+
 std::atomic<int> g_stress_done{0};
 
 [[noreturn]] void stress_worker_upcall(uint64_t, uint64_t, uint64_t, const uint64_t*, uint64_t,
@@ -1651,6 +1738,7 @@ int main() {
   if (!run_in_fork(test_blocking_connectx_admission)) return 1;
   if (!run_in_fork(test_nonblocking_socket_preserves_cap)) return 1;
   if (!run_in_fork(test_failed_worker_create_cleanup)) return 1;
+  if (!run_in_fork(test_idle_workers_end)) return 1;
   if (!run_in_fork(test_constrained_wake_burst_stress)) return 1;
   if (!run_in_fork(test_workq_override_qos_separation)) return 1;
   if (!run_in_fork(test_bsdthread_create_setsched_and_policy_nice)) return 1;

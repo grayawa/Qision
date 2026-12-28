@@ -22,6 +22,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <atomic>
+#include <thread>
+#include <vector>
 
 #include "../../kernel/darwin.h"
 #include "../../kernel/path.h"
@@ -447,6 +450,59 @@ int main() {
   check(trap::lookup_inode_path(kVarFsid, kDeepListedIno, out, sizeof out) &&
             strcmp(out, deep_listed) == 0,
         "parent resolves directory-only deep hint via local fallback after shared listed eviction");
+
+  // 5d. The local paths are written over from the oldest on: the newest answer, one written over
+  //     says nothing (never another's path), a listing leaves the objects, and a file recorded
+  //     again and again takes no room from the others.
+  {
+    auto name = [](uint64_t ino) {
+      std::string p = "/private/var/mobile/ring/" + std::to_string(ino) + "/";
+      p.append(20 + ino % 400, 'x');
+      return p;
+    };
+    auto right = [&](uint64_t ino) {
+      return trap::lookup_local_inode_path(kVarFsid, ino, out, sizeof out) && name(ino) == out;
+    };
+    constexpr uint64_t kFirst = 512 * 2000, kCount = 512;  // one in each slot
+    for (uint64_t i = 0; i < kCount; ++i) trap::record_inode_path(kVarFsid, kFirst + i, name(kFirst + i).c_str());
+    int newest = 0, wrong = 0, gone = 0;
+    for (uint64_t i = 0; i < kCount; ++i) {
+      const bool found = trap::lookup_local_inode_path(kVarFsid, kFirst + i, out, sizeof out);
+      if (found && name(kFirst + i) != out) ++wrong;
+      if (!found) ++gone;
+      if (i >= kCount - 100 && found) ++newest;
+    }
+    check(!wrong && newest == 100, "the newest local paths answer, and none with another's path");
+    check(gone > 0, "paths past the room are written over");
+
+    const uint64_t held = kFirst + kCount - 1;
+    for (uint64_t i = 0; i < 4096; ++i) trap::note_inode_path(kVarFsid, 3000000 + i, name(3000000 + i).c_str());
+    check(right(held) && right(3000000 + 4095), "a listing leaves an object's local path");
+    const uint64_t first = 4000000 / 512 * 512;
+    trap::record_inode_path(kVarFsid, first, name(first).c_str());
+    for (int i = 0; i < 100000; ++i) trap::record_inode_path(kVarFsid, first + 1, name(first + 1).c_str());
+    check(right(first) && right(first + 1), "a path recorded again and again takes no room");
+
+    // Readers beside a writer that goes round many times.
+    std::atomic<bool> stop{false};
+    std::atomic<int> bad{0}, good{0};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 3; ++t)
+      readers.emplace_back([&] {
+        char got[path::kMax];
+        for (uint64_t i = 0; !stop.load(std::memory_order_relaxed); ++i) {
+          const uint64_t ino = 5000192 + i % 600;
+          if (!trap::lookup_local_inode_path(kVarFsid, ino, got, sizeof got)) continue;
+          if (name(ino) == got) good.fetch_add(1, std::memory_order_relaxed);
+          else bad.fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+    for (int round = 0; round < 400; ++round)
+      for (uint64_t i = 0; i < 600; ++i) trap::record_inode_path(kVarFsid, 5000192 + i, name(5000192 + i).c_str());
+    stop = true;
+    for (auto& r : readers) r.join();
+    check(good > 0 && !bad, "a reader never gets a path that is being written over");
+  }
 
   // 6. Fallback walk prioritizes AppGroup and Data/Application ahead of /private/var/mobile/Library,
   //    and a miss does not evict existing object entries.

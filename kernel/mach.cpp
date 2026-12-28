@@ -20,6 +20,7 @@
 #include "threads.h"
 #include "trap.h"
 #include "vm.h"
+#include "wait_trace.h"
 #include "gen/trap_names.inc"
 
 namespace idroid::trap {
@@ -333,7 +334,9 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       write_guest(a[0], tb, 8);  // as XNU, a failed write is ignored
       return KERN_SUCCESS;
     }
-    case M_mach_wait_until_trap: return commpage::wait_until(a[0]);
+    case M_mach_wait_until_trap:
+      wait_trace::note(a[0]);  // Pision: --trace-waits
+      return commpage::wait_until(a[0]);
     case M_semaphore_signal_trap: return ipc::semaphore_signal(static_cast<uint32_t>(a[0]), false);
     case M_semaphore_signal_all_trap: return ipc::semaphore_signal(static_cast<uint32_t>(a[0]), true);
     case M_semaphore_wait_trap: return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), -1);
@@ -377,9 +380,17 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       return KERN_SUCCESS;
     }
     case M_task_for_pid: {
-      // (target_tport, pid, mach_port_name_t* t): launchd watches its jobs through these
+      // (target_tport, pid, mach_port_name_t* t): launchd watches its jobs through these.
+      // A task's port is its memory and its ports. A process gets its own; another's is for root and
+      // for the programs entitled to it (on a device, AMFI refuses the others).
       int32_t pid = static_cast<int32_t>(a[1]);
       int t = proc::task_of_pid(pid);
+      if (t >= 0 && pid != proc::self_pid() &&
+          !proc::entitled({"task_for_pid-allow", "com.apple.system-task-ports", "com.apple.system-task-ports.control",
+                           "com.apple.system-task-ports.read"})) {
+        ILOG(kMissing, "task_for_pid %d: refused, not entitled", pid);
+        t = -1;
+      }
       uint32_t name = t >= 0 ? ipc::task_port_name(t, pid) : 0;
       // As XNU, a failed write is ignored.
       put<uint32_t>(a[2], name);

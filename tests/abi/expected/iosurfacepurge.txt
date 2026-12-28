@@ -1,0 +1,28 @@
+a new one: kr 0 was 0 is 0
+volatile: kr 0 was 0 is 1
+volatile again: kr 0 was 1 is 1
+needed again: kr 0 was 1 is 0
+nothing was taken: lock 0 first 0x5a last 0x5a
+empty: kr 0 was 0 is 2
+empty, then volatile: kr 0 was 2 is 2
+an empty one: lock 0 first 0 last 0
+written while empty: kr 0 was 2 is 2
+what was written: lock 0 first 0x77 last 0x77
+emptied again: kr 0 was 2 is 2
+which is gone too: lock 0 first 0 last 0
+empty, then needed: kr 0 was 2 is 0
+state 0x4: kr 0xe00002c2 was 0 is 0
+state 0x5: kr 0xe00002c2 was 0 is 0
+state 0x8: kr 0xe00002c2 was 0 is 0
+state 0x10: kr 0 was 0 is 0
+state 0x41: kr 0 was 0 is 1
+state 0x100: kr 0 was 0 is 0
+state 0x101: kr 0 was 0 is 1
+state 0x10001: kr 0 was 0 is 1
+state 0xffffffff: kr 0xe00002c2 was 0 is 0
+empty under a lock: kr 0 was 0 is 2
+under the lock: 0
+after the lock: kr 0 was 2 is 0
+empty while in use: kr 0 was 0 is 2
+in use: lock 0 first 0 last 0
+end: reached

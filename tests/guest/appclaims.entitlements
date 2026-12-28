@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- tests/guest/appclaims.c: what an app may claim, and between it what only Apple's programs have. -->
+<plist version="1.0">
+<dict>
+  <key>application-identifier</key>
+  <string>TESTTEAM01.dev.pision.appclaims</string>
+  <key>com.apple.developer.example</key>
+  <array>
+    <string>one</string>
+    <string>two</string>
+  </array>
+  <key>com.apple.private.arkit.authorization</key>
+  <array>
+    <string>eyeTracking</string>
+  </array>
+  <key>com.apple.private.hid.client.service-protected</key>
+  <true/>
+  <key>com.apple.security.application-groups</key>
+  <array>
+    <string>group.dev.pision.appclaims</string>
+  </array>
+  <key>com.apple.security.exception.mach-lookup.global-name</key>
+  <array>
+    <string>com.apple.arkit.service.gazeTracking</string>
+  </array>
+  <key>zz.last</key>
+  <true/>
+</dict>
+</plist>

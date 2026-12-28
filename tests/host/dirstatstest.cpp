@@ -9,6 +9,7 @@
 // - APFSIOC_GET_VOLUME_ROLE and ENOTSUP for unsupported APFS ioctls.
 //   scripts/test-host.sh
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -26,6 +27,7 @@
 #include "../../kernel/sandbox.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/trap.h"
+#include "../../kernel/vm.h"
 
 namespace idroid {
 uint32_t g_log_mask = 0;
@@ -95,10 +97,27 @@ static Sys call_ffsctl(int fd, uint32_t req, void* data, uint64_t opts = 0) {
   return out;
 }
 
+// Zeroed bytes where a guest's memory is: getattrlist refuses to answer anywhere else, this test's
+// stack included.
+static uint8_t* guest_buffer(size_t size) {
+  static uint8_t* at = nullptr;
+  for (uint64_t hint : {vm::kGuestLo, uint64_t{0x200000000}, uint64_t{0x300000000}, uint64_t{0x400000000}}) {
+    if (at) break;
+    void* p = mmap(reinterpret_cast<void*>(hint), 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) continue;
+    if (vm::range_in_guest(reinterpret_cast<uint64_t>(p), 4096)) at = static_cast<uint8_t*>(p);
+    else munmap(p, 4096);
+  }
+  if (!at || size > 4096) abort();
+  memset(at, 0, size);
+  return at;
+}
+
 static bool query_vol_spaceused(const char* guest_path, uint64_t* used_out) {
   uint32_t al[6] = {5 /*ATTR_BIT_MAP_COUNT*/, 0, 0x80000000u /*ATTR_VOL_INFO*/ | 0x800000u /*ATTR_VOL_SPACEUSED*/, 0, 0, 0};
-  uint8_t buf[32] = {};
-  Sys out = getattrlist_path(guest_path, reinterpret_cast<uint64_t>(al), reinterpret_cast<uint64_t>(buf), sizeof buf, 0);
+  constexpr size_t kSize = 32;
+  uint8_t* buf = guest_buffer(kSize);
+  Sys out = getattrlist_path(guest_path, reinterpret_cast<uint64_t>(al), reinterpret_cast<uint64_t>(buf), kSize, 0);
   if (out.err != 0) return false;
   memcpy(used_out, buf + 4, sizeof *used_out);
   return true;
@@ -106,8 +125,9 @@ static bool query_vol_spaceused(const char* guest_path, uint64_t* used_out) {
 
 static bool query_vol_caps(const char* guest_path, uint32_t* fmt_caps_out) {
   uint32_t al[6] = {5 /*ATTR_BIT_MAP_COUNT*/, 0, 0x80000000u /*ATTR_VOL_INFO*/ | 0x20000u /*ATTR_VOL_CAPABILITIES*/, 0, 0, 0};
-  uint8_t buf[64] = {};
-  Sys out = getattrlist_path(guest_path, reinterpret_cast<uint64_t>(al), reinterpret_cast<uint64_t>(buf), sizeof buf, 0);
+  constexpr size_t kSize = 64;
+  uint8_t* buf = guest_buffer(kSize);
+  Sys out = getattrlist_path(guest_path, reinterpret_cast<uint64_t>(al), reinterpret_cast<uint64_t>(buf), kSize, 0);
   if (out.err != 0) return false;
   memcpy(fmt_caps_out, buf + 4, sizeof *fmt_caps_out);
   return true;

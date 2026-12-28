@@ -77,6 +77,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
 // Remaining per-process Jetsam budget in bytes (shared by TASK_VM_INFO.limit_bytes_remaining
 // and BSD syscall 534 memorystatus_available_memory / os_proc_available_memory).
 uint64_t self_limit_bytes_remaining();
+// Physical memory size, the system default task limit (kern.max_task_pmem), a process's active
+// limit (falling back to the system default), and what a process has used of it (host_pid 0:
+// this one): memorystatus_control's limit queries.
+uint64_t memsize_bytes();
+uint64_t task_limit_bytes();
+uint64_t process_limit_bytes(int32_t pid);
+uint64_t task_footprint_bytes(int32_t host_pid);
 
 void before_fork();
 void after_fork(bool child);

@@ -15,7 +15,10 @@
 #include "log.h"
 #include "signals.h"
 #include "proc.h"
+#include "vision_head.h"
 #include "vm.h"
+
+namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 namespace {
@@ -85,6 +88,10 @@ static void call(ucontext_t* uc) {
         ILOG(kMissing, "platform call %llu", (unsigned long long)x[3]);
         break;
     }
+    return;
+  }
+  if (vision_head::is_call(num)) {  // Pision: visionOS's patched places, that ask of the head and the eyes
+    vision_head::call(num, x, uc->uc_mcontext.sp);
     return;
   }
   if (static_cast<int64_t>(num) < 0) {
@@ -187,7 +194,9 @@ void dispatch(ucontext_t* uc) {
 }
 
 void guest_crashed(int sig) {
-  logf("ikernel: guest process ends on signal %d", sig);
+  // Named, as crash_report names a fault: an abort that ends a process (an uncaught
+  // exception, libc's abort text) is otherwise logged with nothing to tell whose it was.
+  logf("ikernel: guest process ends on signal %d (%s pid %d)", sig, g_exe_path, proc::self_pid());
   proc::on_exit(proc::linux_signal_to_darwin(sig));
   signal(sig, SIG_DFL);
   raise(sig);  // the parent's wait sees the signal

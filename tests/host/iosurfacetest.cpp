@@ -5,16 +5,20 @@
 // trailing stride padding ((rows - 1) * stride + row_bytes, or row_bytes for a 1-row surface),
 // while omitted sizes still derive full rows * stride and short strides/sizes are refused.
 //   scripts/test-host.sh
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <condition_variable>
 #include <cstdarg>
@@ -24,12 +28,15 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "../../kernel/event_watch.h"
 #include "../../kernel/gpu.h"
 #include "../../kernel/gpu_link.h"
 #include "../../kernel/iosurface.h"
@@ -109,9 +116,26 @@ void release(uint64_t addr, uint64_t len) {
 }  // namespace vm
 namespace ipc {
 uint32_t g_next_port = 0;
-mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
+// The ports that name shared events, as this process holds them.
+std::mutex g_ports_lock;
+std::map<uint32_t, uint64_t> g_ports;
+mig::Kobj kobject_of(uint32_t port, uint64_t* data) {
+  std::lock_guard<std::mutex> hold(g_ports_lock);
+  auto it = g_ports.find(port);
+  if (it == g_ports.end()) return mig::Kobj::kNone;
+  if (data) *data = gpu::kEventPortTag | it->second;
+  return mig::Kobj::kIoConnect;
+}
 uint32_t kobject_port(mig::Kobj, uint64_t) { return g_next_port; }
+int g_task = 0;  // the task that calls
+int current_task() { return g_task; }
 }  // namespace ipc
+// The thread that follows the shared events a process opened: one of the test's.
+std::atomic<int> g_host_threads{0};
+int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
+  ++g_host_threads;
+  return pthread_create(t, attr, main, arg);
+}
 namespace gpu {
 // The GPU host's alignment of linear images' rows, as the device info gives it (64: none).
 uint32_t g_rows = 64;
@@ -152,12 +176,89 @@ uint32_t released_surfaces(std::span<const uint32_t> ids) {
   }
   return mask;
 }
+// Emptying a purgeable surface: the pages go, unless the GPU works on it. `g_during_purge` runs meanwhile.
+bool g_purge_busy = false;
+std::vector<uint32_t> g_purged;
+std::function<void()> g_during_purge;
+bool surface_purge(uint32_t id, uint64_t at, uint64_t length, Purged* out) {
+  if (g_during_purge) g_during_purge();
+  if (g_purge_busy) return false;
+  g_purged.push_back(id);
+  *out = {length, 0, 0};
+  return fallocate(g_ram_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(at),
+                   static_cast<off_t>(length)) == 0;
+}
+std::vector<uint32_t> g_unnamed;  // the tokens that went
+void texture_unname(uint32_t id) { g_unnamed.push_back(id); }
 std::function<void()> g_during_lock;
 void surface_lock(uint32_t, bool) {
   if (g_during_lock) g_during_lock();
 }
 uint32_t g_published = 0;
 void surface_publish(uint32_t id) { g_published = id; }
+// The GPU's host as far as its shared events go: their values, and how many calls are in it at
+// once, each of which takes a connection here and a thread there.
+std::mutex g_events_lock;
+std::condition_variable g_events_changed;
+std::map<uint64_t, uint64_t> g_events;
+std::atomic<int> g_in_host{0}, g_most_in_host{0}, g_host_calls{0};
+bool g_older_host = false;
+std::atomic<bool> g_slow_reply{false}, g_delayed{false};
+struct InHost {
+  InHost() {
+    const int n = ++g_in_host;
+    ++g_host_calls;
+    if (n > g_most_in_host) g_most_in_host = n;
+  }
+  ~InHost() { --g_in_host; }
+};
+void host_moves(uint64_t name, uint64_t value) {
+  std::lock_guard<std::mutex> hold(g_events_lock);
+  g_events[name] = value;
+  g_events_changed.notify_all();
+}
+void host_forgets(uint64_t name) {
+  std::lock_guard<std::mutex> hold(g_events_lock);
+  g_events.erase(name);
+  g_events_changed.notify_all();
+}
+bool event_wait_for(uint64_t name, uint64_t value, uint32_t ms, uint64_t* now, int) {
+  InHost in;
+  std::unique_lock<std::mutex> hold(g_events_lock);
+  *now = 0;
+  const bool ok = g_events_changed.wait_for(hold, std::chrono::milliseconds(ms), [&] {
+    auto it = g_events.find(name);
+    return it == g_events.end() || it->second >= value;
+  });
+  auto it = g_events.find(name);
+  if (it != g_events.end()) *now = it->second;
+  return ok && it != g_events.end();
+}
+Waited event_wait_any(std::span<const gpulink::EventAsk> asks, uint32_t ms, std::span<uint64_t> now, int kick) {
+  if (g_older_host) return Waited::kUnsupported;
+  InHost in;
+  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  for (;;) {
+    pollfd p{kick, POLLIN, 0};
+    if (poll(&p, 1, 0) > 0) {
+      if (g_slow_reply.exchange(false)) {
+        g_delayed = true;
+        usleep(3000 * 1000);  // delayed past the old stop deadline
+      }
+      return Waited::kKicked;
+    }
+    std::unique_lock<std::mutex> hold(g_events_lock);
+    bool past = false;
+    for (size_t i = 0; i < asks.size(); ++i) {
+      auto it = g_events.find(asks[i].name);
+      now[i] = it == g_events.end() ? 0 : it->second;
+      past |= now[i] > asks[i].past;
+    }
+    if (past || std::chrono::steady_clock::now() >= end) return Waited::kAnswered;
+    g_events_changed.wait_for(hold, std::chrono::milliseconds(2));
+  }
+}
+void event_signal_for(uint64_t name, uint64_t value) { host_moves(name, value); }
 }  // namespace gpu
 }  // namespace idroid
 
@@ -172,6 +273,140 @@ static void check(bool ok, const char* what) {
   } else {
     printf("ok %s\n", what);
   }
+}
+
+// Shared events: opened by a compositor, moved by the GPU, let go of.
+static std::atomic<uint64_t>* open_event(uint32_t port, uint64_t name) {
+  {
+    std::lock_guard<std::mutex> hold(ipc::g_ports_lock);
+    ipc::g_ports[port] = name;
+  }
+  std::vector<uint64_t> out;
+  std::vector<uint8_t> bytes;
+  if (iosurface::method(38, {port}, "", nullptr, out, bytes) || out.size() < 2) return nullptr;
+  return reinterpret_cast<std::atomic<uint64_t>*>(out[1]);
+}
+static void let_go(uint32_t port) {
+  std::lock_guard<std::mutex> hold(ipc::g_ports_lock);
+  ipc::g_ports.erase(port);
+}
+static bool reaches(std::atomic<uint64_t>* v, uint64_t value, int ms = 3000) {
+  for (int i = 0; i < ms * 2 && v->load() != value; ++i) usleep(500);
+  return v->load() == value;
+}
+static int threads_now() {
+  int n = 0;
+  if (DIR* d = opendir("/proc/self/task")) {
+    while (dirent* e = readdir(d)) n += e->d_name[0] != '.';
+    closedir(d);
+  }
+  return n;
+}
+
+static void shared_events() {
+  // A compositor's life: fifty clients one after another, each with six events, every one drawn a
+  // few frames and gone. What the last leaves is what the first did.
+  const int threads_before = threads_now();
+  uint64_t name = 1000;
+  uint32_t port = 5000;
+  bool all_seen = true;
+  int most_threads = 0;
+  for (int client = 0; client < 50; ++client) {
+    std::atomic<uint64_t>* v[6];
+    for (int i = 0; i < 6; ++i) {
+      gpu::host_moves(name + i, 0);
+      v[i] = open_event(port + i, name + i);
+      if (!v[i]) return check(false, "a shared event opens");
+    }
+    for (uint64_t frame = 1; frame <= 5; ++frame)
+      for (int i = 0; i < 6; ++i) gpu::host_moves(name + i, frame);
+    for (int i = 0; i < 6; ++i) all_seen &= reaches(v[i], 5);
+    most_threads = std::max(most_threads, threads_now() - threads_before);
+    for (int i = 0; i < 6; ++i) {
+      let_go(port + i);
+      gpu::host_forgets(name + i);
+    }
+    name += 6;
+    port += 6;
+  }
+  check(all_seen, "every event's value reaches its page, fifty clients of six events");
+  usleep(2300 * 1000);
+  const int left = threads_now() - threads_before;
+  printf("   threads: at most %d, %d left; at most %d calls in the host at once\n", most_threads, left,
+         gpu::g_most_in_host.load());
+#ifndef MEASURE_ONLY
+  check(most_threads <= 2, "one thread follows them (and one may be ending)");
+  check(left == 0, "none is left once the last event is let go of");
+  check(gpu::g_most_in_host.load() <= 2, "one wait at the host, and the call of an open");
+  check(eventwatch::followed() == 0, "no event is followed any more");
+  check(eventwatch::pages() <= 2, "their values take two pages at most");
+
+  // An event one client let go of ends, one held on by another port of the same task does not.
+  gpu::host_moves(1, 3);
+  gpu::host_moves(2, 9);
+  auto* a = open_event(10, 1);
+  auto* b = open_event(11, 2);
+  check(a && b && a->load() == 3 && b->load() == 9, "an open finds the event's value at once");
+  check(open_event(10, 1) == a, "an event opened again has the same value");
+  let_go(11);
+  usleep(2300 * 1000);
+  check(eventwatch::followed() == 1, "the event let go of is followed no more");
+  gpu::host_moves(1, 4);
+  check(reaches(a, 4, 200), "the one still held is");
+  auto* c = open_event(12, 3);
+  gpu::host_moves(3, 7);
+  check(c && c != a && reaches(c, 7, 200), "an event opened during a wait is followed at once");
+
+  // A wait's answer that comes after a later value is no step back.
+  gpu::host_moves(1, 8);
+  check(reaches(a, 8, 200), "the event moves on");
+  eventwatch::seen(1, 6);
+  check(a->load() == 8, "an older value leaves it");
+
+  // A fork's child has no thread and none of the ports, and opens its own.
+  fflush(stdout);
+  const pid_t child = fork();
+  if (child == 0) {
+    iosurface::reset_after_fork();
+    if (eventwatch::followed() != 0) _exit(1);
+    auto* mine = open_event(20, 1);  // (the host here is the child's own copy)
+    if (!mine || mine->load() != 8) _exit(2);
+    gpu::host_moves(1, 9);
+    _exit(reaches(mine, 9, 500) ? 0 : 3);
+  }
+  int status = 0;
+  waitpid(child, &status, 0);
+  check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "a fork's child follows what it opens itself");
+  gpu::host_moves(1, 10);
+  check(reaches(a, 10, 200), "and the parent goes on");
+
+  // An exec ends the thread before the memory goes.
+  gpu::g_slow_reply = true;
+  for (int i = 0; i < 500 && !gpu::g_delayed; ++i) {
+    eventwatch::open(10, 1);  // wake a wait
+    usleep(1000);
+  }
+  check(gpu::g_delayed, "the watcher is waiting on the host");
+  const int with = threads_now();
+  eventwatch::stop();
+  check(gpu::g_in_host == 0, "exec waits for a delayed watcher before reset");
+  while (gpu::g_in_host) usleep(1000);
+  usleep(20 * 1000);
+  check(threads_now() == with - 1, "an exec ends the thread");
+  gpu::host_moves(1, 11);
+  usleep(20 * 1000);
+  check(a->load() == 10, "which writes nothing more");
+  iosurface::reset();
+  check(eventwatch::followed() == 0, "nor is any event left");
+
+  // A host without the wait for several: each is asked for in turn.
+  gpu::g_older_host = true;
+  auto* d = open_event(13, 1);
+  gpu::host_moves(1, 12);
+  check(d && reaches(d, 12, 500), "an older host's event is followed too");
+  eventwatch::stop();
+  iosurface::reset();
+#endif
 }
 
 // A FIFO in place of a surface's KV file, to hold a writer of it. Some Android policies deny
@@ -189,6 +424,84 @@ static bool make_fifo(const char* path, const char* what) {
   fprintf(stderr, "FAIL create FIFO for %s\n", what);
   ++failures;
   return false;
+}
+
+// Purgeable surfaces: whose memory goes first, and what happens to one that is needed again, or let go
+// of, while its contents are thrown away.
+struct Drawn {
+  uint32_t id = 0;
+  uint8_t* pixels = nullptr;
+};
+static Drawn drawn(uint8_t with) {
+  iosurface::Props p{};
+  p.width = p.height = 64;
+  p.pixel_format = 0x42475241;
+  std::vector<uint64_t> out;
+  std::vector<uint8_t> made;
+  Drawn d;
+  if (iosurface::method(0, {0}, "", &p, out, made) != 0 || made.size() < 0x88) return d;
+  memcpy(&d.pixels, made.data(), 8);
+  memcpy(&d.id, made.data() + 0x18, 4);
+  memset(d.pixels, with, 64 * 64 * 4);
+  return d;
+}
+static int set_state(uint32_t id, uint64_t state) {  // the state before it, or -1
+  std::vector<uint64_t> out;
+  std::vector<uint8_t> bytes;
+  return iosurface::method(20, {id, state}, "", nullptr, out, bytes) == 0 && out.size() == 1 ? static_cast<int>(out[0]) : -1;
+}
+static void let_go_of(uint32_t id) {
+  const uint64_t rel[6] = {id};
+  iosurface::trap(5, rel);
+}
+static void purgeable_surfaces() {
+  gpu::g_ram_size = 1 << 20;
+  gpu::g_ram_fd = static_cast<int>(syscall(SYS_memfd_create, "surfaces", MFD_CLOEXEC));
+  gpu::g_polling = true;
+  check(ftruncate(gpu::g_ram_fd, 1 << 20) == 0, "a surface RAM");
+  const Drawn older = drawn(1), newer = drawn(2), kept = drawn(3);
+  check(older.id && newer.id && kept.id, "three surfaces in it");
+  if (!older.id || !newer.id || !kept.id) return;
+  check(set_state(newer.id, 1) == 0 && set_state(older.id, 1) == 0 && set_state(newer.id, 1) == 1, "two are volatile");
+  iosurface::empty_volatile(0);
+  check(gpu::g_purged.empty(), "none goes where none is needed");
+  gpu::g_purge_busy = true;
+  iosurface::empty_volatile(1);
+  check(set_state(older.id, 3) == 1 && older.pixels[0] == 1, "one the GPU works on stays volatile, and whole");
+  gpu::g_purge_busy = false;
+  iosurface::empty_volatile(1);
+  check(gpu::g_purged == std::vector<uint32_t>{older.id}, "the one longest volatile goes, alone");
+  check(set_state(older.id, 3) == 2 && older.pixels[0] == 0 && newer.pixels[0] == 2, "it is empty, the other whole");
+
+  std::atomic<int> answer{-2};
+  std::thread asks;
+  gpu::g_during_purge = [&] {
+    asks = std::thread([&] { answer = set_state(newer.id, 0); });
+    usleep(30000);
+    check(answer == -2, "a surface needed again while it is emptied waits");
+  };
+  iosurface::empty_volatile(UINT64_MAX);
+  gpu::g_during_purge = nullptr;
+  if (asks.joinable()) asks.join();
+  check(answer == 2 && set_state(newer.id, 3) == 0, "and is told that it is empty");
+  check(kept.pixels[0] == 3 && gpu::g_purged.size() == 2, "one never volatile keeps its contents");
+
+  Drawn after;
+  check(set_state(kept.id, 1) == 0, "the last is volatile");
+  gpu::g_during_purge = [&] {
+    let_go_of(kept.id);
+    after = drawn(4);
+  };
+  iosurface::empty_volatile(UINT64_MAX);
+  gpu::g_during_purge = nullptr;
+  check(after.id && after.pixels[0] == 4 && after.pixels[64 * 64 * 4 - 1] == 4,
+        "one let go of while it is emptied gives its pages to no other until then");
+  check(set_state(kept.id, 3) == -1, "and is gone after it");
+  check(set_state(older.id, 4) == -1 && set_state(older.id, 0) == 2, "no such state; needed again");
+  check(set_state(after.id, 2) == 0 && after.pixels[0] == 0 && set_state(after.id, 0) == 2, "emptied by its program");
+  for (uint32_t id : {older.id, newer.id, after.id}) let_go_of(id);
+  close(gpu::g_ram_fd);
+  gpu::g_ram_fd = -1;
 }
 
 int main() {
@@ -1958,7 +2271,8 @@ int main() {
         iosurface::unhold(third);
 
         first = make(&a);
-        iosurface::registration_done(first, 7);
+        iosurface::registration_asked(first, 7);
+        iosurface::registration_done(first, 7, true);
         second = make(&b);
         check(first && second && a != b, "absence before registration cannot recycle the pages");
         gpu::g_drained = 7;
@@ -2057,6 +2371,144 @@ int main() {
         last = make(&freed);
         check(last && freed == a, "a capable host can later confirm the legacy timeout");
         if (last) iosurface::unhold(last);
+
+        // The references of a process go with it, whoever else holds the surface keeps it, and
+        // a port's reference is no process's.
+        {
+          auto found = [&](uint32_t id) {
+            std::vector<uint8_t> reply;
+            const int task = ipc::g_task;
+            ipc::g_task = 9;  // a look that leaves nothing behind
+            const bool is = !iosurface::method(4, {id}, "", nullptr, out, reply);
+            const uint64_t rel[6] = {id};
+            if (is) iosurface::trap(5, rel);
+            ipc::g_task = task;
+            return is;
+          };
+          auto made_by = [&](int task, uint64_t* at) -> uint32_t {
+            ipc::g_task = task;
+            const uint32_t id = make(at, false);
+            return id && pwrite(ram_fd, &marker, 1, *at) == 1 ? id : 0;
+          };
+          auto pixel = [&](uint64_t at) { return pread(ram_fd, &got, 1, at) == 1 ? int{got} : -1; };
+          std::vector<uint8_t> reply;
+
+          first = made_by(5, &a);
+          const bool twice = first && !iosurface::method(4, {first}, "", nullptr, out, reply);
+          ipc::g_task = 6;
+          const bool shared = first && !iosurface::method(4, {first}, "", nullptr, out, reply);
+          iosurface::task_gone(5);
+          check(twice && shared && found(first) && pixel(a) == marker,
+                "a surface outlives the process that made it while another holds it");
+          iosurface::task_gone(5);
+          check(found(first), "a process's references go once");
+          iosurface::task_gone(6);
+          check(!found(first) && !pixel(a), "a surface goes with the last process that holds it");
+
+          first = made_by(5, &a);
+          ipc::g_next_port = 77;
+          const bool port = first && !iosurface::method(35, {first}, "", nullptr, out, reply);
+          ipc::g_next_port = 0;
+          iosurface::task_gone(5);
+          check(port && found(first) && pixel(a) == marker, "a port keeps the surface past its maker's end");
+          iosurface::port_gone(first);
+          check(!found(first) && !pixel(a), "and the port's end lets go of it");
+
+          uint64_t at = 0;
+          auto ask = [&](uint32_t id) {
+            uint64_t base = 0, length = 0;
+            reply.clear();
+            if (!id || iosurface::method(4, {id}, "", nullptr, out, reply) || reply.size() < 0x28) return false;
+            memcpy(&base, reply.data(), 8);
+            memcpy(&length, reply.data() + 0x20, 8);
+            return iosurface::pages_for_gpu(id, base, length, &at, &length);
+          };
+          // Killed between the request and its answer: the host may read it only now, and then
+          // makes the surface's block of these pages.
+          first = made_by(5, &a);
+          const bool sent = ask(first);
+          iosurface::registration_asked(first, 21);
+          iosurface::task_gone(5);
+          ipc::g_task = 0;
+          second = make(&b);
+          check(sent && !found(first) && pixel(a) == marker && second && b != a,
+                "pages whose registration was not answered wait for the dead client's end");
+          gpu::g_drained = 21;
+          if (second) iosurface::unhold(second);
+          last = make(&freed);
+          check(last && !pixel(a), "and are given back after it");
+          if (last) iosurface::unhold(last);
+
+          first = made_by(5, &a);
+          const bool confirmed = ask(first);
+          iosurface::registration_asked(first, 22);
+          iosurface::registration_done(first, 22, false);
+          iosurface::task_gone(5);
+          check(confirmed && !found(first) && !pixel(a), "an answered registration holds nothing back");
+
+          first = made_by(5, &a);
+          const bool asked = ask(first);
+          gpu::g_busy = first;
+          iosurface::task_gone(5);
+          check(asked && !found(first) && pixel(a) == marker,
+                "pages the GPU still works on stay whole past the process's end");
+          gpu::g_busy = 0;
+          ipc::g_task = 0;
+          last = make(&freed);
+          check(last && !pixel(a), "and are given back once it is done");
+          if (last) iosurface::unhold(last);
+
+          first = made_by(5, &a);
+          ipc::g_task = 7;
+          const uint64_t rel[6] = {first};
+          check(first && !iosurface::trap(5, rel) && found(first),
+                "a fork's child lets go of its mapping and not of its parent's reference");
+          iosurface::task_gone(5);
+          check(!found(first), "the parent's end does");
+
+          // A shared texture's token: the host hears of its end once, from whoever lets go last.
+          first = made_by(5, &a);
+          const bool token = iosurface::token_for_export(first);
+          iosurface::unhold(first);
+          ipc::g_task = 6;
+          const bool imported = first && !iosurface::method(4, {first}, "", nullptr, out, reply);
+          iosurface::task_gone(5);
+          check(token && imported && gpu::g_unnamed.empty(), "a shared texture keeps its name while a process holds its token");
+          iosurface::task_gone(6);
+          check(gpu::g_unnamed == std::vector<uint32_t>{first}, "and loses it with the token's last holder");
+          gpu::g_unnamed.clear();
+          first = made_by(5, &a);
+          ipc::g_next_port = 78;
+          const bool sent_token = iosurface::token_for_export(first) &&
+                                  !iosurface::method(35, {first}, "", nullptr, out, reply);
+          ipc::g_next_port = 0;
+          iosurface::task_gone(5);  // before the export was answered
+          check(sent_token && gpu::g_unnamed.empty(), "a token on its way in a port keeps the name");
+          iosurface::port_gone(first);
+          check(gpu::g_unnamed == std::vector<uint32_t>{first}, "and the port's end takes it");
+          gpu::g_unnamed.clear();
+          first = made_by(5, &a);
+          iosurface::task_gone(5);
+          check(gpu::g_unnamed.empty() && !iosurface::token_for_export(first),
+                "a surface that names no texture is not told of, and one that is gone names none");
+
+          first = made_by(5, &a);
+          iosurface::reset();
+          check(first && !found(first) && !pixel(a), "exec lets go of the old program's surfaces");
+
+          gpu::g_ram_fd = -1;
+          ipc::g_task = 5;
+          std::vector<uint8_t> filed;
+          uint32_t file_id = 0;
+          if (!iosurface::method(0, {}, "", &p, out, filed) && filed.size() >= 0x1c) memcpy(&file_id, filed.data() + 0x18, 4);
+          char file[320];
+          snprintf(file, sizeof file, "%s/ios-%u", path::g_shm_dir, file_id);
+          const bool there = file_id && access(file, F_OK) == 0;
+          iosurface::task_gone(5);
+          check(there && access(file, F_OK) != 0 && !found(file_id), "a surface with a file of its own loses the file");
+          gpu::g_ram_fd = ram_fd;
+          ipc::g_task = 0;
+        }
         gpu::g_polling = false;
         gpu::g_ram_fd = -1;
         gpu::g_ram_size = 0;
@@ -2403,6 +2855,7 @@ int main() {
             iosurface::after_fork(plain_child == 0);
             if (plain_child == 0) {
               alarm(15);
+              ipc::g_task = 1;  // a process of its own, as ipc::become_task makes it
               bool cok = vm::g_release_calls.load(std::memory_order_relaxed) == rel_before;
               iosurface::reset_after_fork();
               cok = cok && vm::g_release_calls.load(std::memory_order_relaxed) == rel_before;
@@ -2429,6 +2882,7 @@ int main() {
             iosurface::after_fork(spawn_child == 0);
             if (spawn_child == 0) {
               alarm(15);
+              ipc::g_task = 1;  // a process of its own, as ipc::become_task makes it
               iosurface::reset_after_fork();
               bool cok = vm::g_release_calls.load(std::memory_order_relaxed) == rel_before;
               iosurface::reset();
@@ -2450,6 +2904,7 @@ int main() {
             pid_t exec_child = ::fork();
             if (exec_child == 0) {
               alarm(15);
+              ipc::g_task = 1;  // a process of its own, as ipc::become_task makes it
               iosurface::reset_after_fork();
               iosurface::finish_fork_cleanup();
               bool cok = vm::g_release_calls.load(std::memory_order_relaxed) == rel_before;
@@ -2761,6 +3216,9 @@ int main() {
     p.planes[0] = {64, 2, 0, 100, 0, 4, 1, 1};  // stride short of a row
     check(!iosurface::layout(p), "a non-video plane with a short stride is still refused");
   }
+
+  shared_events();
+  purgeable_surfaces();
 
   if (failures) {
     fprintf(stderr, "iosurfacetest: %d failed\n", failures);

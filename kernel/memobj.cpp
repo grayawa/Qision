@@ -33,6 +33,7 @@
 #include "region_notes.h"
 #include "shm.h"
 #include "signals.h"
+#include "vision_tracking.h"
 #include "vm.h"
 
 namespace idroid::memobj {
@@ -2192,6 +2193,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
   if (!named_create) {
     addr = vm::round_down(offset);
     if (!vm::range_in_guest(addr, len)) return 1;
+    if (vision_tracking::meets(addr, len)) return 2;  // Pision: its reader's alone
 
     // Reuse local mappings before a /proc lookup or a new backing file. An immutable
     // snapshot can span distinct logical protections; shared extraction is unchanged.
@@ -2690,6 +2692,7 @@ int validate_remap_range_and_prot(uint64_t size, uint64_t src, bool copy, bool p
   uint64_t start = vm::round_down(src);
   uint64_t len = vm::round_up(size + off_in_page);
   if (!vm::range_in_guest(start, len)) return 1;
+  if (vision_tracking::meets(start, len)) return 2;  // Pision: its reader's alone
   int req_cur = 0, req_max = 0;
   if (prot_inout) {
     req_cur = *cur;

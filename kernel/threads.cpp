@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "threads.h"
+#include "workqueue_idle.h"
 #include "workqueue_pending.h"
 
 #include <linux/futex.h>
@@ -11,6 +12,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <new>
 #include <cerrno>
@@ -35,6 +37,7 @@ Registration g_reg;
 bool g_qos_nice = true;
 int g_max_active_constrained_override = 0;
 int g_fail_worker_create_count = 0;
+int64_t g_idle_window_override_ns = 0;
 
 namespace {
 int g_base_nice = 0, g_min_nice = 0;  // startup niceness and RLIMIT_NICE floor
@@ -151,8 +154,9 @@ struct Start {
   bool whole_state = false;   // thread_create_running: starts at state, not regs
   GuestState state{};
 };
-void park_until_request(Worker* w);
+bool park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
+void wq_end_regs(const Worker& w, bool reuse, GuestRegs* r);
 void sync_worker_port(ThreadHost* th, Worker* w);
 
 // A workqueue creator can return before the new thread enters the live table.
@@ -175,14 +179,16 @@ void* host_thread_main(void* arg) {
   if (s.worker) {
     t_worker = s.worker;
     // A new workqueue thread: build its upcall here, where waiting is allowed.
-    bool first = true;
     while (!wq_start_regs(s.worker, s.kevent_flags, &s.regs)) {
-      park_until_request(s.worker);
+      const bool request = park_until_request(s.worker);
       sync_worker_port(th, s.worker);
-      first = false;
+      if (!request) {
+        // Idle since it was made: it ends without having run anything.
+        wq_end_regs(*s.worker, false, &s.regs);
+        break;
+      }
       s.kevent_flags = 0;
     }
-    (void)first;
   }
   if (s.whole_state) {
     // No pthread: no TSD to publish the port in. x18 is the guest's TSD base here, which XNU
@@ -218,17 +224,24 @@ constexpr uint64_t kKeventListLen = 16, kKevSize = 72, kKeventDataSize = 32 * 10
 std::atomic<bool> g_kevent_requested[2];  // [0] normal, [1] manager
 std::atomic<bool> g_manager_busy{false};  // one event manager thread at a time
 
-struct Worker {
+// What a parked worker's `wake` word says.
+enum : uint32_t {
+  kParked = 0,
+  kHasRequest = 1,  // start_worker gave it one (w->req)
+  kEnds = 2,        // idle for too long: it leaves to end (workqueue_idle.h)
+};
+
+struct Worker : IdleThread {
   uint64_t stack_base;  // guard page at stack_base
   uint64_t map_size = 0;
   uint32_t port;
   uint64_t port_key = 0;
-  std::atomic<uint32_t> wake{0};
+  std::atomic<uint32_t> wake{kParked};
   Request req{};
-  Worker* next_idle = nullptr;
   uint64_t serving_wl = 0;
   bool constrained = false;  // counted in g_constrained while it runs its request
   bool blocked = false;      // temporarily outside g_active_constrained while in BlockingGuard
+  bool ending = false;       // counted in g_idle.ending() until its bsdthread_terminate
 };
 
 // Collects idle workers to wake after releasing g_wq_lock so SYS_futex(FUTEX_WAKE) never runs
@@ -237,8 +250,8 @@ struct WakeBatch {
   Worker* workers[64];
   int count = 0;
 
-  static void wake_one(Worker* w) {
-    w->wake.store(1, std::memory_order_release);
+  static void wake_one(Worker* w, uint32_t why = kHasRequest) {
+    w->wake.store(why, std::memory_order_release);
     futex(&w->wake, FUTEX_WAKE_PRIVATE, 1);
   }
 
@@ -255,7 +268,7 @@ struct WakeBatch {
 
 Lock g_wq_lock;
 bool g_exec_draining = false;  // under g_wq_lock, through the new image's bsdthread_register
-Worker* g_idle = nullptr;
+constinit IdleThreads g_idle{};  // the parked workers, under g_wq_lock
 constexpr int kMaxWorkers = 4096;
 int g_nworkers = 0;
 
@@ -422,7 +435,7 @@ void start_worker(const Request& rq, WakeBatch* batch) {
       return;
     }
   }
-  if (!g_idle && g_nworkers >= kMaxThreads) {
+  if (g_idle.empty() && g_nworkers >= kMaxThreads) {
     if (g_event_overflow.push(g_pending, rq))
       publish_pending();
     else if (rq.upcall_flags & kFlagKevent)
@@ -433,8 +446,7 @@ void start_worker(const Request& rq, WakeBatch* batch) {
     ++g_constrained;
     g_active_constrained.fetch_add(1, std::memory_order_seq_cst);
   }
-  if (Worker* w = g_idle) {
-    g_idle = w->next_idle;
+  if (auto* w = static_cast<Worker*>(g_idle.take())) {
     w->constrained = constrained;
     w->blocked = false;
     w->req = rq;
@@ -518,9 +530,22 @@ void sync_worker_port(ThreadHost* th, Worker* w) {
   }
 }
 
-// Blocks until start_worker hands this worker a request (w->req).
-void park_until_request(Worker* w) {
+int64_t now_ns() {
+  timespec t{};
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return static_cast<int64_t>(t.tv_sec) * 1'000'000'000 + t.tv_nsec;
+}
+
+// Blocks until start_worker hands this worker a request (w->req): true. False: the thread has
+// been idle for as long as XNU lets a workqueue thread be (workqueue_idle.h) and ends; the
+// caller sends it out through wq_end_regs.
+//
+// A parked thread keeps the time itself: it waits until the oldest's time is up, then looks
+// (under the lock) whether that one is due, and wakes it to end, or ends if it is that one.
+// The one idle thread that is kept waits without a limit.
+bool park_until_request(Worker* w) {
   t_constrained_worker = false;
+  int64_t look_at;
   {
     Hold h(g_wq_lock);
     if (w->constrained) {
@@ -539,20 +564,53 @@ void park_until_request(Worker* w) {
       w->constrained = c;
       w->blocked = false;
       t_constrained_worker = c;
-      return;
+      return true;
     }
-    w->wake.store(0, std::memory_order_release);
-    w->next_idle = g_idle;
-    g_idle = w;
+    w->wake.store(kParked, std::memory_order_release);
+    g_idle.set_cpus(static_cast<unsigned>(cpu_topo::info().total));
+    g_idle.set_window(g_idle_window_override_ns > 0 ? g_idle_window_override_ns : IdleThreads::kWindowNs);
+    const int64_t now = now_ns();
+    if (!g_idle.park(w, now)) {
+      w->ending = true;
+      return false;
+    }
+    look_at = now + g_idle.delay(g_idle.count()) + 1;
   }
   // A request often follows soon after the last (a workloop's next message): watched for, it
   // costs start_worker no wake of this thread on another CPU.
-  while (!w->wake.load(std::memory_order_acquire)) {
+  bool watch = true;
+  for (;;) {
+    const uint32_t why = w->wake.load(std::memory_order_acquire);
+    if (why == kHasRequest) break;
+    if (why == kEnds) return false;
     end_if_terminating();
-    if (!shm::spin_for_change(shm::SpinSite::kWorker, 0, &w->wake, 0, nullptr))
-      futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+    if (watch && shm::spin_for_change(shm::SpinSite::kWorker, 0, &w->wake, kParked, nullptr)) continue;
+    watch = false;
+    if (!look_at) {
+      futex(&w->wake, FUTEX_WAIT_PRIVATE, kParked);
+      continue;
+    }
+    const int64_t left = std::max<int64_t>(look_at - now_ns(), 0);
+    const timespec limit{static_cast<time_t>(left / 1'000'000'000), static_cast<long>(left % 1'000'000'000)};
+    if (futex(&w->wake, FUTEX_WAIT_PRIVATE, kParked, &limit) == 0 || errno != ETIMEDOUT) continue;
+    Worker* due = nullptr;
+    {
+      Hold h(g_wq_lock);
+      if (!w->idle) {
+        // Taken for a request, or picked to end, by a thread that has yet to say so.
+        look_at = 0;
+        continue;
+      }
+      const int64_t now = now_ns();
+      due = static_cast<Worker*>(g_idle.due(now));
+      if (due) due->ending = true;
+      look_at = due == w ? 0 : g_idle.look_at(now);
+    }
+    if (due == w) return false;
+    if (due) WakeBatch::wake_one(due, kEnds);
   }
   t_constrained_worker = w->constrained;
+  return true;
 }
 
 void wake_pending_after_block() {
@@ -560,7 +618,7 @@ void wake_pending_after_block() {
   WakeBatch batch;
   {
     Hold h(g_wq_lock);
-    if (!g_idle && g_nworkers >= kMaxThreads) {
+    if (g_idle.empty() && g_nworkers >= kMaxThreads) {
       errno = saved_errno;
       return;
     }
@@ -602,6 +660,39 @@ bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
   return wq_regs(*w, flags, false, r);
 }
 
+// Registers for the upcall that ends an idle worker: _pthread_wqthread with the event count
+// WORKQ_EXIT_THREAD_NKEVENT (-1), on which libpthread runs the thread's exit (the destructors
+// of its keys, then bsdthread_terminate with its stack to free). XNU sends a thread out this
+// way from workq_unpark_for_death_and_unlock, at the clean-up's QoS at most (THREAD_QOS_LEGACY).
+void wq_end_regs(const Worker& w, bool reuse, GuestRegs* out) {
+  const uint64_t self = w.stack_base + kWqStackSize + vm::kPage + kPthreadTOffset;
+  uint32_t qos = (w.req.upcall_flags & 0x00004000 /*PRIO_QOS*/) ? w.req.upcall_flags & 0xff : 0;
+  if (!qos || qos > qos_nice::kQosDefault) qos = qos_nice::kQosDefault;
+  GuestRegs r{};
+  r.pc = g_reg.wqthread;
+  r.x[0] = self;
+  r.x[1] = w.port;
+  r.x[2] = w.stack_base + vm::kPage;  // stack bottom (above the guard)
+  r.x[3] = 0;
+  r.x[4] = 0x00040000 /*NEWSPI*/ | 0x00004000 /*PRIO_QOS*/ | qos | 0x00200000 /*TSD_BASE_SET*/ |
+           (reuse ? 0x00020000 /*REUSE*/ : 0);
+  r.x[5] = ~0ull;  // WORKQ_EXIT_THREAD_NKEVENT
+  r.sp = self & ~15ull;
+  r.x18 = self + g_reg.tsd_offset;
+  *out = r;
+  qos_nice_reset_worker(qos);
+}
+
+// Parks the worker until it has an upcall to make: a request's, or the one it ends with.
+void park_for_regs(ThreadHost* th, Worker* w, GuestRegs* r) {
+  for (;;) {
+    const bool request = park_until_request(w);
+    sync_worker_port(th, w);
+    if (!request) return wq_end_regs(*w, true, r);
+    if (wq_regs(*w, w->req.upcall_flags, true, r)) return;
+  }
+}
+
 void restart(trap::Ctx& c, const GuestRegs& r) {
   auto& m = c.uc->uc_mcontext;
   for (int i = 0; i < 31; ++i) m.regs[i] = 0;
@@ -629,11 +720,7 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
       return true;
     }
     w->serving_wl = 0;
-    while (true) {
-      park_until_request(w);
-      sync_worker_port(c.th, w);
-      if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
-    }
+    park_for_regs(c.th, w, &r);
     restart(c, r);
     return true;
   }
@@ -646,11 +733,7 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
     GuestRegs ignored;
     wq_regs(*w, 0, true, &ignored, changes, nchanges);
   }
-  while (true) {
-    park_until_request(w);
-    sync_worker_port(c.th, w);
-    if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
-  }
+  park_for_regs(c.th, w, &r);
   restart(c, r);
   return true;
 }
@@ -687,7 +770,7 @@ static void reset_workers() {
   // The child's one thread may inherit elevated or background niceness: reset to base.
   qos_nice_reset_self();
   g_starting_workers.store(0);
-  g_idle = nullptr;
+  g_idle.reset();
   g_nworkers = 0;
   g_constrained = 0;
   g_active_constrained.store(0, std::memory_order_relaxed);
@@ -845,17 +928,28 @@ trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
       pause();
     }
   }
-  if (t_worker && t_worker->constrained) {
+  if (Worker* w = t_worker) {
+    // A workqueue thread that ends (an idle one XNU's rules sent out: wq_end_regs) is no
+    // worker any more: the next of the idle ones may be due, and a request that waited for
+    // a thread under the limit can have one.
+    Worker* due = nullptr;
     {
       Hold h(g_wq_lock);
-      if (t_worker->constrained) {
+      if (w->constrained) {
         --g_constrained;
-        if (!t_worker->blocked) g_active_constrained.fetch_sub(1, std::memory_order_seq_cst);
-        t_worker->constrained = false;
-        t_worker->blocked = false;
+        if (!w->blocked) g_active_constrained.fetch_sub(1, std::memory_order_seq_cst);
+      }
+      --g_nworkers;
+      if (w->ending) {
+        g_idle.ended();
+        due = static_cast<Worker*>(g_idle.due(now_ns()));
+        if (due) due->ending = true;
       }
     }
+    t_worker = nullptr;
     t_constrained_worker = false;
+    delete w;
+    if (due) WakeBatch::wake_one(due, kEnds);
     if (g_npending_atomic.load(std::memory_order_seq_cst) > 0) wake_pending_after_block();
   }
   thread_retire();

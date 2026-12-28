@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -70,9 +71,15 @@ bool pages_for_gpu(uint32_t id, uint64_t, uint64_t, uint64_t* at, uint64_t* byte
   *at = *bytes = 16384;
   return id == 11;
 }
-void registration_done(uint32_t id, uint64_t client) {
+void registration_asked(uint32_t id, uint64_t client) {
   if (id == 11) unconfirmed = client;
 }
+void registration_done(uint32_t id, uint64_t client, bool lost) {
+  if (id == 11) unconfirmed = lost ? client : 0;
+}
+bool held_here(uint32_t) { return false; }  // no shared texture's token is looked up here
+bool token_for_export(uint32_t) { return true; }
+void unhold(uint32_t) {}
 }  // namespace iosurface
 namespace shm {
 void* alloc(size_t n) {
@@ -224,6 +231,30 @@ struct MockHost {
             rp.scalars_out = 0;
           }
           break;
+        case gpulink::kEventWait: {
+          pollfd gone{fd, POLLIN, 0};
+          if (poll(&gone, 1, 3000) > 0) wait_given_up = true;
+          break;
+        }
+        case gpulink::kEventWaitAny: {
+          std::vector<gpulink::EventAsk> asks(rq.struct_in_size / sizeof(gpulink::EventAsk));
+          memcpy(asks.data(), buf.data() + sizeof rq, rq.struct_in_size);
+          if (asks[0].name == 9) {
+            rp.result = static_cast<int32_t>(0xE00002C7);  // an older host
+            break;
+          }
+          if (asks[0].name == 8) {  // no value: held until the caller has gone
+            pollfd gone{fd, POLLIN, 0};
+            if (poll(&gone, 1, 3000) > 0) wait_given_up = true;
+          }
+          payload.resize(asks.size() * sizeof(uint64_t));
+          for (size_t i = 0; i < asks.size(); ++i) {
+            const uint64_t value = asks[i].past + 1;
+            memcpy(payload.data() + i * sizeof value, &value, sizeof value);
+          }
+          rp.struct_out_size = static_cast<uint32_t>(payload.size());
+          break;
+        }
         case gpulink::kOpen: {
           open_seen.store(true, std::memory_order_release);
           // Held until the test has measured its close: a handshake in flight.
@@ -242,6 +273,7 @@ struct MockHost {
   }
 
   std::atomic<bool> release_open{false};
+  std::atomic<bool> wait_given_up{false};
 };
 
 }  // namespace
@@ -282,6 +314,41 @@ int main() {
   uint32_t vendor_id = 0, device_id = 0;
   check(gpu::pci_ids(&vendor_id, &device_id) && vendor_id == 0x5143u && device_id == 0x44050a31u,
         "pci_ids parses vendor and device from architecture_name");
+  {
+    // One wait for as many events as fit, one the caller is called away from, and an older host's.
+    const int kick = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    std::vector<gpulink::EventAsk> asks(gpulink::kEventAsksMax);
+    for (size_t i = 0; i < asks.size(); ++i) asks[i] = {100 + i, i};
+    std::vector<uint64_t> now(asks.size());
+    bool right = gpu::event_wait_any(asks, 1000, now, kick) == gpu::Waited::kAnswered;
+    for (size_t i = 0; i < now.size(); ++i) right &= now[i] == i + 1;
+    check(right, "a wait for 1024 events answers with each one's value");
+    const gpulink::EventAsk held[] = {{8, 4}};
+    uint64_t one[] = {77};
+    std::thread caller([&] {
+      usleep(30 * 1000);
+      const uint64_t n = 1;
+      if (write(kick, &n, sizeof n) != sizeof n) abort();
+    });
+    const int64_t from = now_ms();
+    const gpu::Waited kicked = gpu::event_wait_any(held, 3000, one, kick);
+    check(kicked == gpu::Waited::kKicked && now_ms() - from < 1000 && one[0] == 77, "a kick ends a wait at once");
+    caller.join();
+    for (int i = 0; i < 1000 && !host.wait_given_up; ++i) usleep(1000);
+    check(host.wait_given_up, "and the host sees its caller go");
+    uint64_t n;
+    check(read(kick, &n, sizeof n) == sizeof n, "the kick is left for the caller to take");
+    const gpulink::EventAsk older[] = {{9, 0}};
+    check(gpu::event_wait_any(older, 1000, one, kick) == gpu::Waited::kUnsupported, "an older host is told from none");
+    host.wait_given_up = false;
+    n = 1;
+    check(write(kick, &n, sizeof n) == sizeof n, "stop the fallback wait");
+    const int64_t start = now_ms();
+    check(!gpu::event_wait_for(9, 0, 0, one, kick) && now_ms() - start < 1000, "a kick also ends an older host's wait");
+    for (int i = 0; i < 1000 && !host.wait_given_up; ++i) usleep(1000);
+    check(host.wait_given_up, "the older host sees its caller go");
+    close(kick);
+  }
   check(gpu::open(gpu::kBundleClient) == 0, "open of the accelerator client");
 
   int32_t call_result = 0;

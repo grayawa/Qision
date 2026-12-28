@@ -29,6 +29,8 @@ bool port_space_basic_info(int t, uint32_t& table_size, uint32_t& inuse);
 
 // Creates the shared IPC tables (in the shared arena) and the first task.
 void init(int32_t pid);
+// Pision: whether --log trap shows a message's bytes. Not visionOS's: they carry the head, the hands and the gaze.
+extern bool g_log_bytes;
 int current_task();
 // Subscribe the current task to remote fileport releases. Returns its slot or -1.
 int watch_fileports();
@@ -38,11 +40,19 @@ void notify_fileport_drop(int task);
 // switch to it in the new process, and its teardown when the process ends.
 // The guest pid of task t (-1: none).
 int32_t pid_of_task(int t);
+// Pision: whether somebody waits for the task `t` of process `pid`: it holds the right to
+// answer another task (a send-once right), or has yet to read a message that wants an answer or that it listens for.
+bool task_awaited(int t, int32_t pid);
 void set_task_comm(int task, const char* path_or_comm);
 int task_create_for_spawn(int32_t pid, int parent_task, bool inherit_vm = false);
 void become_task(int task);
 // A late reaper must not destroy another process that reused the slot.
 void task_destroy(int task, int32_t pid);
+// Pision: told each pid whose task is destroyed, with ipc's lock held (vision_tracking.h). Set before
+// the first fork.
+inline void (*g_on_task_gone)(int32_t pid) = nullptr;
+// Only from that callback. The enclosing IpcHold releases the fileport after unlocking.
+void defer_fileport(uint64_t key);
 // A send right to task t's task port, inserted into this task's space; with a pid, only
 // while task t is that process's (0 when it is not).
 uint32_t task_port_name(int task, int32_t pid = -1);

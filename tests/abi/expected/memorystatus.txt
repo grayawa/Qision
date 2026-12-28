@@ -1,0 +1,10 @@
+levels: add 0 errno 0 events 0 delete 0 errno 0
+low swap and own limit: add 0 errno 0 events 0 delete 0 errno 0
+the four high bits: add 0 errno 0 events 0 delete 0 errno 0
+no notes: add 0 errno 0 events 0 delete 0 errno 0
+unknown bit 6: add -1 errno 45 events 0 delete -1 errno 2
+unknown bit 10: add -1 errno 45 events 0 delete -1 errno 2
+again, other notes: add 0 errno 0 events 0 delete 0 errno 0
+again, unknown bit 6: add 0 errno 0 events 0 delete 0 errno 0
+the level's sysctl: 0 size 4 a level 1
+end: reached

@@ -2030,6 +2030,36 @@ int main(int argc, char** argv) {
   }
 
   {
+    // Whom somebody waits for (kernel/vision_idle.cpp ends no such service).
+    const int32_t cpid = 103;
+    const int child = ipc::task_create_for_spawn(cpid, ipc::current_task());
+    const uint32_t ctp = ipc::task_port_name(child, cpid);
+    uint32_t theirs = 0, to = 0, disp = 0;
+    check(ipc::port_allocate_task(ctp, 1, &theirs) == 0 && ipc::port_extract_right(child, cpid, theirs, 20 /*MAKE_SEND*/, &to, &disp) == 0,
+          "awaited: a port of another task's");
+    check(!ipc::task_awaited(child, cpid), "awaited: nobody has asked");
+    const uint32_t reply = ipc::port_allocate(1);
+    auto send = [to](uint32_t answer) {
+      uint8_t msg[24] = {};
+      const uint32_t bits = 19 /*COPY_SEND*/ | (answer ? 21u << 8 /*MAKE_SEND_ONCE*/ : 0), size = sizeof msg;
+      memcpy(msg, &bits, 4), memcpy(msg + 4, &size, 4), memcpy(msg + 8, &to, 4), memcpy(msg + 12, &answer, 4);
+      trap::Ctx ctx{};
+      ipc::MsgArgs m{};
+      m.options = 1, m.bits = bits, m.send_size = size, m.remote = to, m.local = answer, m.buf = reinterpret_cast<uint64_t>(msg);
+      return ipc::mach_msg(ctx, m) == ipc::MACH_MSG_SUCCESS;
+    };
+    check(send(0) && !ipc::task_awaited(child, cpid), "awaited: a one-way note that nobody listens for");
+    check(send(reply) && ipc::task_awaited(child, cpid), "awaited: a question it has not read");
+    check(!ipc::task_awaited(child, cpid + 1), "awaited: not another process in its place");
+    check(ipc::port_destroy(child, theirs, cpid) == 0 && !ipc::task_awaited(child, cpid), "awaited: its port is gone");
+    check(ipc::port_insert_right_task(ctp, 0x7703, reply, 21 /*MAKE_SEND_ONCE*/) == 0 && ipc::task_awaited(child, cpid),
+          "awaited: it holds the right to answer");
+    check(ipc::port_destroy(ipc::current_task(), reply) == 0 && !ipc::task_awaited(child, cpid), "awaited: who asked has gone");
+    ipc::port_deallocate(to);
+    ipc::task_destroy(child, cpid);
+  }
+
+  {
     // bsdthread_terminate ends the thread whose port its name stands for, and nothing else:
     // a semaphore under that name (the thread's own name let go of and reused) lives on.
     uint32_t sem = ipc::semaphore_create(0);

@@ -48,8 +48,11 @@ void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint6
 
 // Creates the shared table (first process, before any fork).
 void init();
-// Forgets this process's mappings (exec: the address space is gone).
+// Forgets this process's mappings (exec: the address space is gone) and lets go of its references.
 void reset();
+// Lets go of every reference of a task whose process ended, before the task's place is given to
+// another (ipc::task_destroy).
+void task_gone(int task);
 // Keep this process's local mapping table stable across the host fork.
 void before_fork();
 void after_fork(bool child);
@@ -66,6 +69,9 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
 
 // iokit_user_client_trap on IOSurfaceRoot: index and its arguments. Returns an IOReturn.
 uint64_t trap(uint32_t index, const uint64_t* p);
+// (Pision) Memory is short: the contents of surfaces their programs made volatile are thrown away, the one
+// longest volatile first, until `need` bytes came back or none is left (purgeable.h).
+void empty_volatile(uint64_t need);
 
 // For the framebuffer: takes a reference to the surface (as the display does to the
 // buffer it shows) and gives its layout and its pixels in this process, which stay mapped
@@ -73,15 +79,27 @@ uint64_t trap(uint32_t index, const uint64_t* p);
 bool hold(uint32_t id, Props* layout, void** base);
 void unhold(uint32_t id);
 
+// Whether this process holds surface `id`: it made it or looked it up (from its ID or a port
+// carrying it), and has not let go of it. IOSurfaceRoot's lookup in the caller's task, as the
+// GPU's shared textures ask it of their tokens.
+bool held_here(uint32_t id);
+// held_here for the export of a shared texture by surface `id`: holds it once more until unhold,
+// so that its last reference goes after the host heard of the export. With that reference
+// gpu::texture_unname is called, whichever process lets go of it.
+bool token_for_export(uint32_t id);
+
 // For the GPU (the bundle's ask for a surface's block in place): where the pixels of surface
 // `id`, which this process maps at `base` and asks `length` bytes of, lie in the surface RAM,
 // as whole pages. False for a surface that lies in none, or is not that. The surface's CPU
 // locks go to the GPU's host from here on. On success call registration_done
 // when the exchange ends, including on failure.
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length);
-// Complete the pin taken by pages_for_gpu. If a submitted call lost its
-// reply, the shared range must also outlive that GPU client.
-void registration_done(uint32_t id, uint64_t unconfirmed_client);
+// Before the request goes to the host: from here on the shared range outlives GPU client `client`,
+// for the host may read the request after this process was killed.
+void registration_asked(uint32_t id, uint64_t client);
+// Complete the pin taken by pages_for_gpu, and registration_asked's (`client` 0: it was not
+// called) unless a submitted call lost its reply.
+void registration_done(uint32_t id, uint64_t client, bool lost);
 // A locked pixel range already mapped by this process. Unlike pages_for_gpu
 // this is a CPU write, and must not mark the surface as GPU-backed.
 bool ram_pixels(uint32_t id, uint64_t base, uint64_t length, uint64_t* at);

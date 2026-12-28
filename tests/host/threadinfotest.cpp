@@ -260,6 +260,14 @@ bool set_task_suppression_of_pid(int32_t pid, const TaskSuppressionPolicy& polic
 bool crash_report(int, int, uint64_t, uint64_t, uint64_t, uint64_t) { return false; }
 int darwin_signal_to_linux(int s) { return s; }
 void note_exit(int) {}
+bool get_memorystatus(int32_t, memorystatus::State*) { return false; }
+uint64_t update_footprint_peak(int32_t, uint64_t fp) {
+  static uint64_t peak = 0;
+  if (fp > peak) peak = fp;
+  return peak;
+}
+static uint32_t g_exec_gen = 0;
+uint32_t self_exec_gen() { return g_exec_gen; }
 }  // namespace proc
 
 namespace memobj {
@@ -508,10 +516,32 @@ static void check_budget(long available, int expected_level, bool capped) {
   check(call_thread_info(kTaskPort, mig::Kobj::kTask, 22, 93, 8, &reply, kTaskInfo) &&
             reply.id == kTaskInfo + 100 && reply.ret == kKernSuccess && reply.count == 93,
         "TASK_VM_INFO reply");
-  uint64_t remaining = 0;
+  uint64_t remaining = 0, rss = 0, fp = 0, internal = 0, internal_peak = 0, fp_peak = 0;
+  memcpy(&rss, reply.words + 16 / 4, sizeof rss);
+  memcpy(&internal, reply.words + 48 / 4, sizeof internal);
+  memcpy(&internal_peak, reply.words + 56 / 4, sizeof internal_peak);
+  memcpy(&fp, reply.words + 144 / 4, sizeof fp);
+  memcpy(&fp_peak, reply.words + 168 / 4, sizeof fp_peak);
   memcpy(&remaining, reply.words + 336 / 4, sizeof remaining);
   check(capped ? remaining == proc::kFreeBytes : remaining > proc::kFreeBytes, "task memory budget");
+  check(rss > 0 && fp > 0 && internal == fp && internal_peak == fp_peak && fp_peak >= fp,
+        "TASK_VM_INFO footprint and peak fields agree");
   check(proc::host_reads == (capped ? 1 : 0), "task fallback count");
+
+  // TASK_BASIC_INFO after an exec bump must not mark the rollup valid or break a following TASK_VM_INFO.
+  ++proc::g_exec_gen;
+  ReplyView basic{};
+  check(call_thread_info(kTaskPort, mig::Kobj::kTask, 20, 12, 8, &basic, kTaskInfo) &&
+            basic.ret == kKernSuccess && basic.count == 12,
+        "MACH_TASK_BASIC_INFO after exec bump");
+  ReplyView vm2{};
+  proc::host_reads = 0;
+  check(call_thread_info(kTaskPort, mig::Kobj::kTask, 22, 93, 8, &vm2, kTaskInfo) &&
+            vm2.ret == kKernSuccess && vm2.count == 93,
+        "TASK_VM_INFO after MACH_TASK_BASIC_INFO");
+  uint64_t fp2 = 0;
+  memcpy(&fp2, vm2.words + 144 / 4, sizeof fp2);
+  check(fp2 > 0, "TASK_VM_INFO after MACH_TASK_BASIC_INFO populates footprint");
 }
 
 static void check_resident_pages() {

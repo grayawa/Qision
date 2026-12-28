@@ -21,10 +21,12 @@
 #include "fileport.h"
 #include "gpu.h"
 #include "identity.h"
+#include "idle_exit.h"
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
 #include "maps_reader.h"
+#include "mig.h"
 #include "path.h"
 #include "trap.h"
 #include "tcp_endpoints.h"
@@ -582,6 +584,16 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           return copy_out(buf, cap, b, sizeof b);
         }
         default:
+          if (uint32_t cause; flavor == 25 && (target_ppid == caller || can_inspect(self, caller)) &&
+                              proc::jetsam_ended(self, &cause)) {
+            // PROC_PIDEXITREASONBASICINFO: proc_exitreasonbasicinfo, packed (namespace, code, flags,
+            // the size of a payload); the other exits' reasons are not kept.
+            uint8_t b[24] = {};
+            const uint64_t code = cause;
+            memcpy(b, &idle_exit::kReasonNamespace, 4);
+            memcpy(b + 4, &code, 8);
+            return copy_out(buf, cap, b, sizeof b);
+          }
           if (flavor == 24 || flavor == 25) return Sys::fail(d::ESRCH_);  // no exit reason yet
           ILOG(kMissing, "proc_info pidinfo flavor %d", flavor);
           return Sys::fail(d::ENOTSUP_);
@@ -697,10 +709,14 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       memcpy(usage + 2, task + 16, 16);  // user and system time in Mach ticks
       memcpy(usage + 6, task + 56, 4);   // pageins
       proc::Memory m{};
-      if (proc::memory(hp, m)) {
+      uint64_t fp_peak = 0;
+      const bool is_self = (pid == proc::self_pid());
+      if (proc::memory(hp, m, /*want_vsize=*/false, /*want_rollup=*/!is_self)) {
+        const uint64_t fp = is_self ? mig::task_footprint_bytes(0) : m.footprint();
+        fp_peak = proc::update_footprint_peak(pid, fp);
         usage[7] = m.locked;
         usage[8] = m.resident;
-        usage[9] = m.footprint();
+        usage[9] = fp;
       }
       usage[10] = proc::start_abstime_of(pid);  // ri_proc_start_abstime
       if (flavor >= 2) {
@@ -714,7 +730,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           usage[20] = u + s;  // ri_cpu_time_qos_default
           if (flavor >= 4) {
             usage[29] = io.written;    // ri_logical_writes
-            usage[30] = m.peak;        // ri_lifetime_max_phys_footprint
+            usage[30] = fp_peak;       // ri_lifetime_max_phys_footprint
             usage[33] = (u + s) * 40;  // ri_billed_energy (nanojoules)
           }
         }
@@ -739,8 +755,8 @@ Sys proc_info(Ctx&, const uint64_t* a) {
     }
     case 7: {  // PROC_INFO_CALL_TERMINATE: libproc's proc_terminate
       // XNU chooses SIGKILL for a tracked, clean process and SIGTERM otherwise, sends the
-      // signal, and returns it as proc_info's result. iDroid does not track memorystatus
-      // dirty state, so take the clean-process path launchd expects for the prelogin jobs.
+      // signal, and returns it as proc_info's result. Here it is SIGKILL for a dirty one, too:
+      // the way that launchd expects for the prelogin jobs, tried with nothing else.
       if (pid <= 0) return Sys::fail(d::EINVAL_);
       if (pid == caller) return Sys::fail(d::EPERM_);
       // XNU finds the process before checking whether the caller may signal it.
@@ -750,8 +766,15 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (error) return Sys::fail(error);
       return Sys::ok(SIGKILL);
     }
+    case 8: {  // PROC_INFO_CALL_DIRTYCONTROL: a service has something to do, or nothing (idle_exit.h)
+      if (pid <= 0) return Sys::fail(d::ESRCH_);
+      if ((flavor == idle_exit::kFlavorSet || flavor == idle_exit::kFlavorClear) && !can_signal(pid, caller))
+        return Sys::fail(proc::host_pid_of(pid) <= 0 ? d::ESRCH_ : d::EPERM_);
+      uint32_t answer = 0;
+      const int error = proc::idle_control(pid, flavor, static_cast<uint32_t>(a[3]), &answer);
+      return error ? Sys::fail(error) : Sys::ok(answer);
+    }
     case 5:   // SETCONTROL
-    case 8:   // DIRTYCONTROL
     case 0xe: // UDATA_INFO
       return Sys::ok();
     case 0xf:  // PROC_INFO_CALL_SET_DYLD_IMAGES (XNU bsd/kern/proc_info.c)

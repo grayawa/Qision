@@ -33,6 +33,7 @@
 #include "diskimage.h"
 #include "download.h"
 #include "loader.h"
+#include "lock.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
@@ -665,11 +666,42 @@ size_t ino_slot(int32_t fsid, uint64_t ino) {
 // split, so unrelated processes evicting shm slots cannot drop this process's
 // active bookmarks or directory-listed hints.
 constexpr size_t kLocalInoCacheSize = 512;
+
+// The local cache's paths, end to end, the newest over the oldest: most are near 100 bytes, and
+// every process has these tables, where a buffer of the longest path for each slot was the most
+// memory a small process wrote in ikernel. A place is a count of all bytes ever written, so what
+// was written over since shows by its distance from the end.
+struct LocalInoText {
+  static constexpr uint64_t kSize = 64 * 1024;
+  std::atomic<uint64_t> end{0};
+  char bytes[kSize];
+
+  bool holds(uint64_t at) const { return end.load(std::memory_order_relaxed) - at <= kSize; }
+  // Under g_local_ino_lock. A path does not wrap: the rest of the round is left.
+  uint64_t put(const char* path, size_t len) {
+    uint64_t at = end.load(std::memory_order_relaxed);
+    if (at % kSize + len > kSize) at += kSize - at % kSize;
+    end.store(at + len, std::memory_order_relaxed);
+    // A reader that sees any of the new bytes sees the end past them too (lookup_local_exact).
+    std::atomic_thread_fence(std::memory_order_release);
+    memcpy(bytes + at % kSize, path, len);
+    return at;
+  }
+};
+struct LocalIno {
+  uint64_t ino = 0, at = 0;
+  int32_t fsid = 0;
+  uint32_t len = 0;  // 0: none
+  bool matches(int32_t f, uint64_t i) const { return len && ino == i && fsid == f; }
+};
 struct LocalInoSlot {
   std::atomic<uint32_t> seq{0};  // even = stable, odd = writing
-  InoPath object, listed;
+  LocalIno object, listed;
 };
 LocalInoSlot g_local_ino_cache[kLocalInoCacheSize];
+// Apart, as the slots are: a long listing leaves the paths of single objects.
+LocalInoText g_local_object_text, g_local_listed_text;
+Lock g_local_ino_lock;  // of the writers
 
 size_t local_ino_slot(int32_t fsid, uint64_t ino) {
   return static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(fsid)) ^ ino) % kLocalInoCacheSize);
@@ -2033,16 +2065,31 @@ void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool 
     if (listed || s.listed.matches(fsid, ino)) remember(s.listed);
   }
   LocalInoSlot& ls = g_local_ino_cache[local_ino_slot(fsid, ino)];
-  uint32_t v = ls.seq.load(std::memory_order_relaxed);
-  if (!(v & 1) && ls.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) {
-    auto remember_local = [&](InoPath& entry) {
-      entry.ino = ino;
-      entry.fsid = fsid;
-      memcpy(entry.path, guest_path, len + 1);
-    };
-    if (!listed || ls.object.matches(fsid, ino)) remember_local(ls.object);
-    if (listed || ls.listed.matches(fsid, ino)) remember_local(ls.listed);
+  Hold hold(g_local_ino_lock);
+  auto remember_local = [&](LocalIno& entry, LocalInoText& text) {
+    // Known and not soon written over: a file asked about again and again takes no new room.
+    if (entry.matches(fsid, ino) && entry.len == len &&
+        text.end.load(std::memory_order_relaxed) - entry.at <= LocalInoText::kSize / 2 &&
+        !memcmp(text.bytes + entry.at % LocalInoText::kSize, guest_path, len))
+      return;
+    const uint64_t at = text.put(guest_path, len);
+    const uint32_t v = ls.seq.load(std::memory_order_relaxed);
+    ls.seq.store(v + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    entry = {ino, at, fsid, static_cast<uint32_t>(len)};
     ls.seq.store(v + 2, std::memory_order_release);
+  };
+  if (!listed || ls.object.matches(fsid, ino)) remember_local(ls.object, g_local_object_text);
+  if (listed || ls.listed.matches(fsid, ino)) remember_local(ls.listed, g_local_listed_text);
+}
+
+void reset_inode_paths_after_fork() {
+  new (&g_local_ino_lock) Lock();
+  // A thread that is not here may have been writing a slot.
+  for (LocalInoSlot& s : g_local_ino_cache) {
+    if (!(s.seq.load(std::memory_order_relaxed) & 1)) continue;
+    s.object = s.listed = {};
+    s.seq.fetch_add(1, std::memory_order_relaxed);
   }
 }
 
@@ -2380,17 +2427,22 @@ static bool lookup_local_exact(int32_t fsid, uint64_t ino, char* out, size_t cap
   const LocalInoSlot& s = g_local_ino_cache[local_ino_slot(fsid, ino)];
   uint32_t v1 = s.seq.load(std::memory_order_acquire);
   if (v1 & 1) return false;
-  InoPath obj, lst;
+  LocalIno obj, lst;
   memcpy(&obj, &s.object, sizeof obj);
   memcpy(&lst, &s.listed, sizeof lst);
   std::atomic_thread_fence(std::memory_order_acquire);
   if (s.seq.load(std::memory_order_relaxed) != v1) return false;
-  const InoPath& entry = obj.matches(fsid, ino) ? obj : lst;
-  if (!entry.matches(fsid, ino)) return false;
-  size_t len = strnlen(entry.path, sizeof entry.path - 1);
-  if (len == 0 || len + 1 > cap) return false;
-  memcpy(out, entry.path, len + 1);
-  return true;
+  auto read = [&](const LocalIno& entry, const LocalInoText& text) {
+    if (!entry.matches(fsid, ino) || entry.len >= cap || !text.holds(entry.at)) return false;
+    char path[sizeof(InoPath::path)];
+    memcpy(path, text.bytes + entry.at % LocalInoText::kSize, entry.len);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (!text.holds(entry.at)) return false;  // written over while it was read
+    memcpy(out, path, entry.len);
+    out[entry.len] = 0;
+    return true;
+  };
+  return read(obj, g_local_object_text) || read(lst, g_local_listed_text);
 }
 
 bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {

@@ -58,6 +58,7 @@ void release_process(int32_t) {}
 }
 namespace identity {
 bool mac() { return false; }
+bool vision() { return false; }
 }
 
 namespace vm {
@@ -129,7 +130,17 @@ extern "C" int __wrap_waitid(idtype_t type, id_t id, siginfo_t* si, int options)
 
 // These resource kinds are not used here. Fail if a teardown unexpectedly reaches one.
 
-namespace idroid::iosurface { void port_gone(uint32_t) { fatal("unexpected IOSurface"); } }
+namespace idroid::vision {
+void end_idle_services(long, int64_t) {}
+}
+namespace idroid::iosurface {
+void port_gone(uint32_t) { fatal("unexpected IOSurface"); }
+void empty_volatile(uint64_t) {}
+// Its surfaces go before the task's place can be another's.
+void task_gone(int task) {
+  if (ipc::pid_of_task(task) < 0) fatal("surfaces of task %d, which is gone", task);
+}
+}  // namespace idroid::iosurface
 namespace idroid::memobj { void port_gone(uint64_t) { fatal("unexpected memory entry"); } }
 namespace idroid::gpu { void event_port_gone(uint64_t) { fatal("unexpected GPU event"); } }
 

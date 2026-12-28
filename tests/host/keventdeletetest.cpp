@@ -21,6 +21,9 @@ void unwatch_exit(ExitWatch*) {}
 bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*, ExitWatch**) { return false; }
 void post_signal(int32_t, int) {}
 uint32_t signal_posts(int32_t, int) { return 0; }
+void ask_memory_notes(uint32_t) {}
+MemoryNote memory_note() { return {}; }
+void take_memory_note(uint32_t) {}
 void set_signal_watched(bool) {}
 uint32_t watch_signal(int32_t) { return 0; }
 // The process watcher's batched reads and EVFILT_PROC subscriptions (it never runs here).

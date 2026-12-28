@@ -18,12 +18,14 @@
 #include "codesign_der.h"
 #include "codesign_parse.h"
 #include "darwin.h"
+#include "identity.h"
 #include "lock.h"
 #include "log.h"
 #include "path.h"
 #include "pidfd.h"
 #include "proc.h"
 #include "trap.h"
+#include "vision_claims.h"
 
 #ifndef MADV_WIPEONFORK
 #define MADV_WIPEONFORK 18
@@ -282,6 +284,13 @@ Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr, int* e
   codesign_parse::ParsedSig tmp{};
   codesign_parse::parse_macho_signature(sfd.fd, &tmp, /*eager_cdhash=*/false,
                                         /*keep_superblob=*/false);
+  if (identity::vision() && proc::outside_firmware(guest_path)) {
+    // Pision: nobody checked who signed it, so what only Apple's programs have is not believed (vision_claims.h).
+    int dropped = 0;
+    if (tmp.ents) tmp.ents_len = vision_claims::clean_xml(tmp.ents, tmp.ents_len, &dropped);
+    if (tmp.der) tmp.der_len = vision_claims::clean_der(tmp.der, tmp.der_len, &dropped);
+    if (dropped) ILOG(kMissing, "codesign: %s claims entitlements of Apple's own: left out", guest_path);
+  }
   const size_t path_len = strlen(guest_path) + 1;
   // Entitlements as XML only: csops answers with their DER form too, as XNU does. Only
   // where the pool has room for both beside the path, so that the XML is kept as before.

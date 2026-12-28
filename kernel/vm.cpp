@@ -9,21 +9,26 @@
 #include <cstring>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <array>
 #include <mutex>
 #include <new>
 
 #include "commpage.h"
+#include "fileport.h"
 #include "identity.h"
 #include "lock.h"
 #include "log.h"
 #include "maps_reader.h"
 #include "memobj.h"
 #include "shm.h"
+#include "vision_tracking.h"
 
 namespace idroid::vm {
 namespace {
@@ -53,6 +58,26 @@ Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 uint64_t g_ro_lo = 0, g_ro_hi = 0;
 std::atomic<bool> g_ro_dirty{false};
+
+// Pision: which 2 MiB pieces of the kept ranges have been changed (written, protected, mapped over)
+// since the ranges were set, and the pieces remap_ro_cache is mapping again right now. Whoever
+// changes one says so first and waits while it is being mapped again; remap_ro_cache says which it
+// maps and then looks whether one was changed. So either it sees the change and leaves the piece,
+// or the change comes after it. No lock: a change can come from a trap's handler (write_code).
+constexpr uint64_t kRoPiece = 2ull << 20;
+constexpr uint64_t kRoPieces = 8192;  // 16 GiB of kept ranges
+std::atomic<uint64_t> g_ro_changed[kRoPieces / 64];
+std::atomic<uint64_t> g_ro_remap{0};  // (first piece + 1) << 32 | last piece + 1; 0: none
+
+// The pieces [first, last) that [addr, addr + len) meets; false: none.
+bool ro_pieces(uint64_t addr, uint64_t len, uint64_t* first, uint64_t* last) {
+  const uint64_t base = g_ro_lo & ~(kRoPiece - 1);
+  const uint64_t lo = addr > base ? addr : base, hi = addr + len < g_ro_hi ? addr + len : g_ro_hi;
+  if (lo >= hi) return false;
+  *first = (lo - base) / kRoPiece;
+  *last = (hi - 1 - base) / kRoPiece + 1;
+  return true;
+}
 
 bool overlaps_ro_cache(uint64_t addr, uint64_t len) {
   int n = g_nro_ranges;
@@ -119,6 +144,64 @@ uint64_t first_used_in_range(uint64_t p, uint64_t n) {
   return UINT64_MAX;
 }
 
+// A whole host page of the map that becomes all ones or all zeros is mapped, not written, so it is
+// no page of the process's own: zeros are fresh memory, ones a page of a file of ones that all
+// processes share (made before the first fork, filled where it is asked for). A program that
+// reserves a large range, as every visionOS process does with 16 GiB, would otherwise own a page of
+// ones for each 32768 guest pages of it. A later change of a single bit copies the page, as it does
+// for the pages a fork left shared.
+int g_ones_fd = -1;
+constexpr auto kOnes = [] {
+  std::array<uint8_t, 4096> ones{};
+  for (uint8_t& b : ones) b = 0xff;
+  return ones;
+}();
+
+void make_ones_file() {
+  const int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-used", 1 /*MFD_CLOEXEC*/));
+  if (fd < 0) return;
+  if (ftruncate(fd, static_cast<off_t>(sizeof g_bits + 2 * sysconf(_SC_PAGESIZE))) == 0)
+    g_ones_fd = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  close(fd);
+}
+
+// The whole host pages among the map's words [w, w_end): [*first, *last), empty where there is none.
+void whole_map_pages(uint64_t w, uint64_t w_end, uint64_t* first, uint64_t* last) {
+  static const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+  const uintptr_t lo = (reinterpret_cast<uintptr_t>(&g_bits[w]) + page - 1) & ~(page - 1);
+  const uintptr_t hi = reinterpret_cast<uintptr_t>(&g_bits[w_end]) & ~(page - 1);
+  *first = *last = w_end;
+  if (lo >= hi) return;
+  *first = (lo - reinterpret_cast<uintptr_t>(g_bits)) / sizeof g_bits[0];
+  *last = (hi - reinterpret_cast<uintptr_t>(g_bits)) / sizeof g_bits[0];
+}
+
+// Makes the words [w, w_end), whole host pages, all ones or all zeros by mapping. False, with
+// nothing changed, where it cannot.
+bool map_filled(uint64_t w, uint64_t w_end, bool v) {
+  static const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+  void* const at = &g_bits[w];
+  const size_t len = (w_end - w) * sizeof g_bits[0];
+  if (!v) return mmap(at, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED;
+  if (g_ones_fd < 0) return false;
+  // (The file begins where the map's first host page does.)
+  const off_t from =
+      static_cast<off_t>(reinterpret_cast<uintptr_t>(at) - (reinterpret_cast<uintptr_t>(g_bits) & ~(page - 1)));
+  for (size_t done = 0; done < len;) {
+    iovec part[64];
+    int parts = 0;
+    for (size_t left = len - done; parts < 64 && left; ++parts) {
+      part[parts] = {const_cast<uint8_t*>(kOnes.data()), left < kOnes.size() ? left : kOnes.size()};
+      left -= part[parts].iov_len;
+    }
+    const ssize_t put = pwritev(g_ones_fd, part, parts, from + static_cast<off_t>(done));
+    if (put < 0 && errno == EINTR) continue;
+    if (put <= 0) return false;
+    done += static_cast<size_t>(put);
+  }
+  return mmap(at, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, g_ones_fd, from) != MAP_FAILED;
+}
+
 // Under the lock; each word stored whole (atomically), for page_free_unlocked.
 void set_range_bits(uint64_t p, uint64_t n, bool v) {
   if (!n) return;
@@ -149,7 +232,19 @@ void set_range_bits(uint64_t p, uint64_t n, bool v) {
       ++w;
     }
     const uint64_t fill = v ? ~0ull : 0ull;
+    uint64_t pages, pages_end;
+    whole_map_pages(w, w_end, &pages, &pages_end);
     for (; w < w_end; ++w) {
+      if (w == pages && pages < pages_end) {
+        uint64_t differ = 0;
+        for (uint64_t i = pages; i < pages_end; ++i)
+          differ += static_cast<uint64_t>(__builtin_popcountll(g_bits[i] ^ fill));
+        if (!differ || map_filled(pages, pages_end, v)) {
+          delta += differ;
+          w = pages_end - 1;
+          continue;
+        }
+      }
       uint64_t old = g_bits[w];
       if (old != fill) {
         __atomic_store_n(&g_bits[w], fill, __ATOMIC_RELAXED);
@@ -197,12 +292,18 @@ void reserve_all() {
   if (r != reinterpret_cast<void*>(kGuestLo))
     fatal("cannot reserve the guest range %#llx..%#llx: %s", (unsigned long long)kGuestLo,
           (unsigned long long)g_guest_hi, strerror(errno));
+  make_ones_file();
   // Keep the commpage nesting area out of the allocator.
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   memobj::bump_maps_gen();
 }
 
+std::atomic<bool> g_jit_region{false};  // this program has had its JIT region (first_jit_region)
+
+bool first_jit_region() { return !g_jit_region.exchange(true); }
+
 void reset() {
+  g_jit_region = false;
   memobj::reset_local();
   mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
@@ -219,6 +320,7 @@ void reset() {
 }
 
 void reset_keeping(const Range* kept, int nkept) {
+  g_jit_region = false;
   memobj::reset_local();
   uint64_t cur = kGuestLo;
   for (int i = 0; i < nkept; ++i) {
@@ -256,10 +358,50 @@ void set_ro_cache_ranges(const Range* ranges, int nranges) {
   g_ro_lo = g_nro_ranges ? g_ro_ranges[0].lo : 0;
   g_ro_hi = g_nro_ranges ? g_ro_ranges[g_nro_ranges - 1].hi : 0;
   g_ro_dirty.store(false, std::memory_order_relaxed);
+  for (auto& word : g_ro_changed) word.store(0, std::memory_order_relaxed);
+}
+
+void note_ro_cache_change(uint64_t addr, uint64_t len) {
+  uint64_t first, last;
+  if (!overlaps_ro_cache(addr, len) || !ro_pieces(addr, len, &first, &last)) return;
+  for (uint64_t i = first; i < last && i < kRoPieces; ++i) g_ro_changed[i / 64].fetch_or(1ull << (i % 64));
+  for (;;) {
+    const uint64_t now = g_ro_remap.load();
+    if (!now || (now >> 32) - 1 >= last || (now & 0xFFFFFFFFu) - 1 < first) return;
+    sched_yield();
+  }
 }
 
 void note_ro_cache_write(uint64_t addr, uint64_t len) {
-  if (overlaps_ro_cache(addr, len)) g_ro_dirty.store(true, std::memory_order_relaxed);
+  if (!overlaps_ro_cache(addr, len)) return;
+  g_ro_dirty.store(true, std::memory_order_relaxed);
+  note_ro_cache_change(addr, len);
+}
+
+Range ro_cache_span() { return {g_ro_lo, g_ro_hi}; }
+
+bool remap_ro_cache(uint64_t lo, uint64_t hi, int prot, int fd, uint64_t offset) {
+  uint64_t first, last;
+  errno = 0;
+  if ((lo | hi) & (kRoPiece - 1) || lo >= hi || (prot & PROT_WRITE)) return false;
+  // Within one kept range: nothing else is mapped there.
+  int at = 0;
+  while (at < g_nro_ranges && g_ro_ranges[at].hi <= lo) ++at;
+  if (at == g_nro_ranges || g_ro_ranges[at].lo > lo || g_ro_ranges[at].hi < hi) return false;
+  if (!ro_pieces(lo, hi - lo, &first, &last) || last > kRoPieces) return false;
+  // The allocator's lock: a fork takes it, so no child is made with pieces half said.
+  Guard g;
+  g_ro_remap.store((first + 1) << 32 | last);
+  bool ok = true;
+  for (uint64_t i = first; i < last && ok; ++i) ok = !(g_ro_changed[i / 64].load() & 1ull << (i % 64));
+  int e = 0;
+  if (ok && mmap(reinterpret_cast<void*>(lo), hi - lo, prot, MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(offset)) == MAP_FAILED) {
+    e = errno;
+    ok = false;
+  }
+  g_ro_remap.store(0);
+  errno = e;
+  return ok;
 }
 
 bool ro_cache_dirty() { return g_ro_dirty.load(std::memory_order_relaxed); }
@@ -608,8 +750,10 @@ int protect(uint64_t a, uint64_t size, int prot) {
   uint64_t addr = round_down(a), len = round_up(end) - addr;
   if (!len) return 0;
   if (!range_in_guest(addr, len)) return 1;
+  if ((prot & PROT_WRITE) && vision_tracking::meets(addr, len)) return 2;  // Pision: KERN_PROTECTION_FAILURE
   const bool ro_hit = overlaps_ro_cache(addr, len);
   if (prot & PROT_WRITE) note_ro_cache_write(addr, len);
+  else note_ro_cache_change(addr, len);  // Pision
   const bool check_exec_ro = ro_hit && (prot & PROT_WRITE) && !(prot & PROT_EXEC) && len <= (4ull << 20);
   memobj::Region cur_reg{};
   const bool was_exec_ro = check_exec_ro && memobj::region(addr, &cur_reg) && cur_reg.lo <= addr &&
@@ -654,6 +798,7 @@ bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept) {
   uint64_t page = round_down(addr), len = round_up(addr + n) - page;
   memobj::prepare_write(page, len);
   if (!cache_kept) note_ro_cache_write(page, len);
+  else note_ro_cache_change(page, len);  // Pision
   void* at = reinterpret_cast<void*>(page);
   if (mprotect(at, len, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
     memcpy(reinterpret_cast<void*>(addr), bytes, n);

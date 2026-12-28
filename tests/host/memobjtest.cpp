@@ -40,6 +40,7 @@
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/vision_tracking.h"
 #include "../../kernel/vm.h"
 
 // Inject failures only on the calling test thread, without needing a full
@@ -515,6 +516,25 @@ int main() {
   check(!isa_compat::forgotten.load(), "RX keeps instruction tracking");
   memobj::on_protect(page, vm::kPage, PROT_READ | PROT_WRITE | PROT_EXEC);
   check(isa_compat::forgotten.load() == page, "writable code drops instruction tracking without CoW");
+
+  // The headset's tracking (kernel/vision_tracking.h) is its reader's alone, and read only.
+  {
+    uint64_t at = 0, copy = 0, len = vision_tracking::kMemoryBytes;
+    uint32_t port = 0;
+    int cur = 0, max = 0;
+    check(vm::map_anon(&at, len, 0, 1, PROT_READ) == 0, "map the tracking's place");
+    vision_tracking::g_mapped = at;
+    check(vm::protect(at, vm::kPage, PROT_READ | PROT_WRITE) == 2 && vm::protect(at + vm::kPage, vm::kPage, PROT_WRITE) == 2,
+          "the tracking does not become writable");
+    check(vm::protect(at, vm::kPage, PROT_READ) == 0, "it may be made what it is");
+    for (uint32_t how : {1u, 3u, 0x200001u, 0x400001u})
+      check(memobj::make_entry(&len, at, how, 0, &port) == 2 && !port, "no memory entry of the tracking");
+    for (bool as_copy : {false, true})
+      check(memobj::remap(&copy, vm::kPage, 0, 1, at, as_copy, &cur, &max) == 2 && !copy, "no other mapping of it");
+    vision_tracking::g_mapped = 0;
+    check(vm::protect(at, vm::kPage, PROT_READ | PROT_WRITE) == 0, "other memory is as ever");
+    vm::deallocate(at, len);
+  }
 
   struct sigaction sa {};
   sa.sa_sigaction = segv_handler;
@@ -1119,6 +1139,7 @@ int main() {
     __builtin___clear_cache(reinterpret_cast<char*>(code_src), reinterpret_cast<char*>(code_src + 8));
     check(mprotect(reinterpret_cast<void*>(code_src), vm::kPage, PROT_READ | PROT_EXEC) == 0,
           "exec entry: mark source page RX");
+    memobj::on_protect(code_src, vm::kPage, PROT_READ | PROT_EXEC);
 
     using Fn = int (*)();
     uint64_t esz = vm::kPage;
@@ -1355,6 +1376,7 @@ int main() {
     __builtin___clear_cache(reinterpret_cast<char*>(mix_base), reinterpret_cast<char*>(mix_base + 8));
     check(mprotect(reinterpret_cast<void*>(mix_base), vm::kPage, PROT_READ | PROT_EXEC) == 0,
           "multi-VMA make_entry: mark page 0 RX while page 1 stays RW");
+    memobj::on_protect(mix_base, vm::kPage, PROT_READ | PROT_EXEC);
 
     uint64_t mix_sz = 2 * vm::kPage;
     uint32_t mix_port = 0;

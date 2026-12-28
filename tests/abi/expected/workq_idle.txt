@@ -1,0 +1,5 @@
+eight blocks at once have a thread each: yes
+idle threads end: all but a few
+the destructors of their keys run: yes
+a block after that runs: yes
+end: reached

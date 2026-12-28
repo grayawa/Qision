@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "frame_view.h"
 #include "gpu_link.h"
 
 namespace idroid::gpu {
@@ -98,6 +99,19 @@ void event_port_gone(uint64_t name);
 bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms);
 // Sets the event of port `name` to `value`.
 void event_signal(uint64_t name, uint64_t value);
+// The same for a guest thread (IOSurfaceSharedEvent's traps, kernel/iosurface.cpp), on a
+// connection of its own rather than the display's: `*now` is the event's value as the host
+// last saw it, 0 where the host has no such event. Only the event watcher
+// supplies a kick, to interrupt this wait on an older host.
+bool event_wait_for(uint64_t name, uint64_t value, uint32_t timeout_ms, uint64_t* now, int kick = -1);
+void event_signal_for(uint64_t name, uint64_t value);
+// Waits for the first of several events to pass its value, at most `timeout_ms`, or until the
+// eventfd `kick` is readable (kernel/event_watch.cpp). `now`, one for each asked, is then each
+// event's value, 0 for one the host does not know; untouched where it was kicked or there is no
+// host.
+enum class Waited { kAnswered, kKicked, kNoHost, kUnsupported };
+Waited event_wait_any(std::span<const gpulink::EventAsk> asks, uint32_t timeout_ms, std::span<uint64_t> now,
+                      int kick);
 // Shows surface `surface` on the display from the GPU's own picture of it (the host's display
 // link, kernel/display_link.h). False where the host shows nothing now. `*copied` (where
 // asked for): the picture is in the display's own buffer, and the surface may be drawn into
@@ -106,9 +120,10 @@ void event_signal(uint64_t name, uint64_t value);
 // its part of the frame against (kernel/gpu_link.h's kPresent). `swap`, where nonzero, is the
 // swap's id, which shown() names it by once it is on the screen. `not_before_ns`
 // (CLOCK_MONOTONIC), where nonzero, is the time the screen is not to show the picture before
-// (kernel/frame_pace.h).
+// (kernel/frame_pace.h). Pision: `view`, from where visionOS drew the picture; its swaps name no
+// events, so they all come this way.
 bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns = 0, uint64_t period_ns = 0,
-                     uint32_t swap = 0, uint64_t not_before_ns = 0);
+                     uint32_t swap = 0, uint64_t not_before_ns = 0, const FrameView& view = {});
 // A swap the screen has shown (kernel/gpu_link.h's kShown): the id its present gave, when its
 // picture was on the glass (CLOCK_MONOTONIC nanoseconds) and how long before that the screen's
 // compositor took it (0: not known).
@@ -149,6 +164,15 @@ void surface_publish(uint32_t id);
 // Surface `id` is gone from every process. False where the host still uses its pages, which
 // then are no other surface's.
 bool surface_gone(uint32_t id);
+// (Pision) Has the host throw away surface `id`'s contents, its pixels the `length` bytes from `at` in the
+// surface RAM: what that gave back. False where it did not (gpulink::kSurfacePurge).
+struct Purged {
+  uint64_t pages, images, held;
+};
+bool surface_purge(uint32_t id, uint64_t at, uint64_t length, Purged* out);
+// Surface `id`, by which a shared texture was exported, is gone from every process: the host lets
+// go of the texture's name, and of its storage where no texture of a process has it.
+void texture_unname(uint32_t id);
 // A submitted surface registration lost its reply. Has this client finished teardown?
 bool surface_client_gone(uint64_t client);
 // On a host with polling, bit i set means the pixels of ids[i] may be reused.

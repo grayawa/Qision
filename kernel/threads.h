@@ -102,6 +102,7 @@ struct BlockingGuard {
 // Test hooks for deterministic workqueue concurrency and error-path testing.
 extern int g_max_active_constrained_override;  // 0 = host ncpu
 extern int g_fail_worker_create_count;         // >0: simulate create_host_thread failure
+extern int64_t g_idle_window_override_ns;    // >0: how long idle workers stay, instead of XNU's 5 s
 int active_constrained_count();
 int worker_count();
 

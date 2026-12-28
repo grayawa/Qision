@@ -58,6 +58,12 @@
 #include "shm.h"
 #include "signals.h"
 #include "trap.h"
+#include "vision_head.h"
+#include "vision_home.h"
+#include "vision_input.h"
+#include "vision_picture.h"
+#include "vision_imu.h"
+#include "vision_tracking.h"
 #include "vm.h"
 #include "wifi.h"
 
@@ -106,6 +112,7 @@ using mig::ReplySpec;
 using mig::Request;
 
 constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xe00002c2);
+constexpr int32_t kIOReturnNotPermitted = static_cast<int32_t>(0xe00002e2);
 constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7);
 constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xe00002f0);
 constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xe00002be);
@@ -847,6 +854,55 @@ void add_virtual_services() {
 }
 
 bool conforms(const Node& n, const std::string& cls);
+// Pision: the headset's tracking, for arkitd (vision_tracking.h). Not of the registry fwprep makes.
+void add_vision_tracking() {
+  if (!identity::vision()) return;
+  uint64_t top = 0;
+  int resources = -1;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (resources < 0 && g_nodes[i].cls == "IOResources") resources = static_cast<int>(i);
+    top = std::max(top, g_nodes[i].id);
+  }
+  if (resources < 0) return;
+  Value cls;
+  cls.t = Value::kString;
+  cls.s = vision_tracking::kServiceClass;
+  Node n;
+  n.name = n.cls = vision_tracking::kServiceClass;
+  n.chain = {vision_tracking::kServiceClass, "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {{"IOClass", cls}};
+  n.parent = resources;
+  g_nodes[resources].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(n));
+  // The headset's inertial sensor (vision_imu.h), as ARKit looks for it: three entries, one under the other.
+  Value types, plug_in;
+  plug_in.t = Value::kString;
+  plug_in.s = vision_imu::kPlugIn;
+  types.t = Value::kDict;
+  types.dict = {{vision_imu::kPlugInType, plug_in}};
+  const char* const entries[][2] = {{vision_imu::kSensor, "AppleSPUInterface"},
+                                    {vision_imu::kInterfaceClass, vision_imu::kInterfaceClass},
+                                    {vision_imu::kNub, vision_imu::kNubClass}};
+  int parent = resources;
+  for (const auto& [name, of] : entries) {
+    Node e;
+    e.name = name;
+    e.cls = of;
+    e.chain = {of, "IOService", "IORegistryEntry", "OSObject"};
+    e.id = ++top + 1;
+    e.planes = 1;
+    e.props.t = Value::kDict;
+    if (e.cls == vision_imu::kNubClass) e.props.dict = {{"IOCFPlugInTypes", types}};
+    e.parent = parent;
+    parent = static_cast<int>(g_nodes.size());
+    g_nodes[e.parent].children.push_back(parent);
+    g_nodes.push_back(std::move(e));
+  }
+}
+
 // The network stack's service, as XNU publishes it at boot. configd's InterfaceNamer waits
 // for it before it publishes State:/Plugin/InterfaceNamer; without it, only after its
 // stack timeout (300 s), and SCNetworkInterfaceCopyAll (Settings, ...) waits that long for
@@ -1520,6 +1576,7 @@ void load() {
   add_network_stack();
   add_smc();
   add_haptics();
+  add_vision_tracking();
   // Reserve a separate slot after the built-in services so their IDs stay
   // unchanged. The slot only matches while airplayd has an attached display.
   if (int touch = identity::phone() ? hid_node_of(0x0d, 4) : -1; touch >= 0 && g_nodes[touch].parent >= 0) {
@@ -2151,6 +2208,8 @@ struct Connection {
   carplay::TouchLayout car_layout{};
   uint64_t report_queue = 0;
   uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
+  uint64_t tracking = 0;  // Pision: a connection to the headset's tracking (vision_tracking.h)
+  bool imu = false;       // Pision: to its inertial sensor (vision_imu.h)
   int package_fd = -1;  // to the daemon of a package's service (iokit_package.h); -1: none, or lost
 };
 ObjectList<Connection> g_conns;
@@ -2340,8 +2399,33 @@ thread_local uint32_t t_front_read = 0;
 // making the pixels current may wait for the GPU, whose work on the surface may wait for a
 // swap to be shown, and showing one takes the lock. (So a swap may come meanwhile, and what
 // is read is then a later picture of that surface: one that was or will be on the screen.)
+bool valid_picture_layout(const iosurface::Props& lay);
+
+// The link's read of a front buffer another process swapped last (hostlink::publish_front): its
+// surface, held here for the read as this process's own front buffer is. False where this
+// process swapped last, or nothing was published.
+bool published_front_lock(hostlink::Picture* out) {
+  bool ours = true;
+  const uint32_t published = hostlink::published_front(&ours);
+  if (!published || ours) return false;
+  iosurface::Props lay;
+  void* base = nullptr;
+  if (!iosurface::hold(published, &lay, &base)) return false;
+  if (!valid_picture_layout(lay)) {
+    iosurface::unhold(published);
+    return false;
+  }
+  const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
+  *out = {static_cast<const uint8_t*>(base), static_cast<uint32_t>(lay.width), static_cast<uint32_t>(lay.height),
+          lay.bytes_per_row, rgba16f};
+  t_front_read = published;
+  iosurface::cpu_reads(published);
+  return true;
+}
+
 bool front_lock(hostlink::Picture* out) {
   uint32_t id;
+  if (published_front_lock(out)) return true;
   {
     std::lock_guard<std::mutex> hold(g_front.lock);
     id = g_front.id;
@@ -2358,6 +2442,15 @@ bool front_lock(hostlink::Picture* out) {
 void front_unlock() {
   if (t_front_read) iosurface::unhold(t_front_read);
   t_front_read = 0;
+}
+
+// Pision: whether what this process shows now is a picture (vision_picture.h).
+bool screen_shows_picture() {
+  hostlink::Picture picture{};
+  if (!front_lock(&picture)) return false;
+  const bool is = vision::picture_now(picture);
+  front_unlock();
+  return is;
 }
 
 // Whether the last swap went to the screen as the GPU's own picture (the host's display link),
@@ -2651,6 +2744,7 @@ struct Swap {
   uint64_t requested = 0;  // the presentation time it asks for, a mach continuous time (0: none)
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
   bool held = false;       // extra queue reference if no layer holds the eventless swap's surface
+  FrameView view{};        // Pision: from where visionOS drew it (vision_head.h)
 };
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
@@ -2725,6 +2819,7 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
         g_front.id = 0;
         g_front.picture = {};
       }
+      hostlink::publish_front(0, true);
       // A panel reader can arrive during either synchronous recovery call.
       // Retire the front first, but pin both surfaces until recovery returns,
       // including failure: uncertainty never grants the panel a new read.
@@ -2750,6 +2845,7 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   }
   if (!valid) return false;
   if (changed) {
+    vision::picture_shown(surface_id, picture);
     uint32_t old;
     {
       std::lock_guard<std::mutex> hold(g_front.lock);
@@ -2763,11 +2859,12 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   bool copied = result == Result::Copied || result == Result::Released;
   bool on_host = copied || result == Result::Held;
   if (swap && (result == Result::Separate || result == Result::WaitFailed))
-    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns, swap_id, not_before_ns);
+    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns, swap_id, not_before_ns, swap->view);
   // A picture the panel link carries (one the CPU made: the host holds no texture of it) is
   // shown only where the host's display lets go of the GPU picture it showed before.
   if (!swap && g_front_on_host.load()) gpu::present_surface(0);
   g_front_on_host.store(on_host);
+  hostlink::publish_front(surface_id, on_host);
   if (!on_host) hostlink::changed();
   // The host's screen tells of its swaps itself (carry_frame_info); of any other nothing does,
   // nor of those an older host shows.
@@ -2946,6 +3043,14 @@ void* show_swaps(void*) {
           // of the panel link that takes those: a tool's screenshot.)
           settle = false;
           hold.unlock();
+          if (g_front_on_host.load()) {
+            uint32_t front;
+            {
+              std::lock_guard<std::mutex> hold_front(g_front.lock);
+              front = g_front.id;
+            }
+            hostlink::publish_front(front, true, true);
+          }
           hostlink::changed(g_front_on_host.load());
           hold.lock();
         }
@@ -3213,6 +3318,7 @@ void reset_after_fork() {
   // would send to a package's daemon would mix with the parent's.
   for (std::mutex& m : g_package_locks) new (&m) std::mutex();
   for (uint64_t i = 0; Connection* c = g_conns.at(i); ++i) close_package(*c);
+  vision_tracking::reset_after_fork();
   new (&g_load_lock) Lock();
   if (!g_loaded.load(std::memory_order_relaxed)) {  // another thread of the parent's was at it, perhaps
     new (&g_nodes) std::vector<Node>();
@@ -4679,8 +4785,77 @@ void panel_key(uint32_t key, bool down) {
   if (d) enqueue_key(*d, page, usage, down);
 }
 
+// Pision: what comes for visionOS's tracking, and the looks and pinches of a test or a controller (vision_input.h). True if
+// nothing else is to have the input. Lock held.
+bool natural_input_from_host(const hostlink::Input& in) {
+  using hostlink::Input;
+  if (in.kind == Input::kHeadPose) {
+    vision_head::sent(in.source, in.a, in.time_ns, in.motion);
+    return true;
+  }
+  if (in.kind == Input::kTracking) {
+    vision_tracking::sent(in.source, in.record);
+    return true;
+  }
+  if (in.kind == Input::kHeadNow) {
+    vision_tracking::sent_now(in.source, in.a, in.b, in.time_ns, in.motion);
+    return true;
+  }
+  if (in.kind == Input::kTrackingAsked) {
+    vision_tracking::asked();
+    return true;
+  }
+  if (in.kind == Input::kVisionWorn) {
+    if (in.a >= 2 && in.a <= 4) vision_tracking::play_worn(in.a == 2 ? 0 : in.a == 3 ? -1 : 1);
+    return true;
+  }
+  if (in.kind == Input::kDisconnected) {
+    vision_head::gone(in.source);
+    vision_tracking::gone(in.source);
+  }
+  if (in.kind != Input::kNaturalInput && in.kind != Input::kTouch && in.kind != Input::kDisconnected) return false;
+  if (!identity::vision()) return in.kind == Input::kNaturalInput;  // nothing takes it there
+  static vision_input::PanelGaze gaze(vision_head::g_eyes);
+  static vision_input::HeadFrame frame;
+  static vision_input::OneSender sender;
+  timespec clock{};
+  clock_gettime(CLOCK_MONOTONIC, &clock);
+  const uint64_t now = clock.tv_sec * 1'000'000'000ull + clock.tv_nsec;
+  vision_input::NaturalInput events[2];
+  int count = 0;
+  using vision_input::Axes;
+  Axes axes = Axes::kAtRest;  // a touch says nothing of the head
+  if (in.kind == Input::kTouch) {
+    count = gaze.touch(in.source, in.a, in.b, in.x, in.y, events);
+    if (count && !sender.takes(in.source, events[count - 1], true, now)) count = 0;
+  } else if (in.kind == Input::kDisconnected) {
+    if (const unsigned held = sender.gone(in.source))
+      logf("ikernel: vision: a sender of gaze and hands left; %u states of another were held back beside it", held);
+    count = gaze.gone(in.source, &events[0]);
+  } else if (vision_input::from_record(in.a, in.motion, &events[0], &axes)) {
+    if (events[0].right.pinching || events[0].left.pinching) vision::home_used();  // also one that is held back
+    if (in.a & vision_input::kWearers) {
+      events[0].ended = true;  // the headset's record has them; what the same sender said of a controller is over
+      vision_tracking::play(in.source, events[0]);
+    } else if (sender.takes(in.source, events[0], false, now)) {
+      count = 1;
+    }
+    if (count) gaze.sent(in.source, events[0]);
+  }
+  if (count && axes != Axes::kWorld) {
+    const vision_pose::Pose at = axes == Axes::kRoom ? vision_head::room() : vision_head::now();
+    for (int i = 0; i < count; ++i) axes == Axes::kRoom ? vision_input::place(at, &events[i]) : frame.carry(at, &events[i]);
+  }
+  for (int i = 0; i < count; ++i) {
+    if (events[i].right.pinching || events[i].left.pinching) vision::home_used();
+    vision_tracking::play(in.source, events[i]);
+  }
+  return in.kind != Input::kDisconnected;  // the other devices' ends are still to come
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
+  if (natural_input_from_host(in)) return;
   if (in.kind == hostlink::Input::kKeyboard) return hotplug_device(g_keyboards[in.slot], in.source, in.device);
   if (in.kind == hostlink::Input::kKeyboardKey) {
     if (valid_key(in.a)) submit_report(g_keyboards[in.slot], in);
@@ -4928,6 +5103,7 @@ void input_from_host(const hostlink::Input& in) {
     }
   } else if (in.kind == hostlink::Input::kKey) {
     const uint32_t page = in.a >> 16, usage = in.a & 0xffff;
+    if (page == kUsagePageConsumer && usage == 0x40 && in.b) vision::home_used();
     // Track the keyboard and consumer ranges sent by panel clients. Keep repeated
     // downs, but don't release a key still held on another connection.
     if ((page == kUsagePageKeyboard && usage <= 0xff) ||
@@ -4946,6 +5122,11 @@ void input_from_host(const hostlink::Input& in) {
       set_pointer_buttons(in.source, in.a & kPointerButtonMask);
       pointer_from_host(*p, in.x, in.y, in.time_ns, (in.b & 1) != 0);
     }
+  } else if (HidService* crown; in.kind == hostlink::Input::kWheel && in.a == 1 &&
+             (crown = hid_service_for(vision_input::kCrownUsagePage, vision_input::kCrownUsage))) {
+    // Pision: visionOS's crown. A watch's has no service of its own.
+    static vision_input::Crown turned;
+    if (int units = turned.turn(in.y)) scroll_event(*crown, 0, units, mach_time_of(crown->input_time, 0));
   } else if (in.kind == hostlink::Input::kWheel) {
     HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
     if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
@@ -5700,6 +5881,29 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       Connection& c = *conn;
       const Node& n = g_nodes[c.node];
       uint32_t mtype = rd.u32();
+      if (n.cls == vision_tracking::kServiceClass) {  // Pision: read only, whoever asks for more
+        uint64_t task = 0, address = 0, size = 0;
+        const bool here = !rq.nports || (ipc::kobject_of(rq.ports[0], &task) == Kobj::kTask &&
+                                         static_cast<int>(task) == ipc::current_task());
+        rd.u64();
+        rd.u64();
+        constexpr uint32_t kReadOnly = 0x1000;  // kIOMapReadOnly
+        out.ret = mtype || !here               ? kIOReturnBadArgument
+                  : !(rd.u32() & kReadOnly)    ? kIOReturnNotPermitted
+                                               : vision_tracking::map(c.tracking, &address, &size);
+        if (out.ret) return true;
+        out.u64(address);
+        out.u64(size);
+        return true;
+      }
+      if (n.cls == vision_imu::kNubClass) {  // Pision: read only, though the library asks for anything
+        uint64_t address = 0, size = 0;
+        out.ret = mtype ? kIOReturnBadArgument : vision_imu::map(&address, &size);
+        if (out.ret) return true;
+        out.u64(address);
+        out.u64(size);
+        return true;
+      }
       if (c.type == kHidFastPathClientType) {
         if (mtype != 0) { out.ret = kIOReturnUnsupported; return true; }
         if (!c.fast_path) {
@@ -5826,6 +6030,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
       // set_properties, connect_set_properties,
       // service_close, wait_quiet(_with_options), acknowledge_notification
+      if (rq.id == 2816 && conn && conn->tracking) {  // Pision
+        vision_tracking::close(conn->tracking);
+        conn->tracking = 0;
+      }
+      if (rq.id == 2816 && conn && conn->imu) {  // Pision
+        vision_imu::close();
+        conn->imu = false;
+      }
       if (rq.id == 2816 && conn && g_nodes[conn->node].cls == "IOHIDResource") {
         if (conn->report_queue) vm::deallocate(conn->report_queue, kHidQueueBytes);
         conn->report_queue = 0;
@@ -5893,6 +6105,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
+      uint64_t tracking = 0;
+      if (g_nodes[node].cls == vision_tracking::kServiceClass) {  // Pision
+        if (int32_t r = vision_tracking::open(type, &tracking)) {
+          ILOG(kMissing, "IOServiceOpen %s by %s: refused (%#x)", g_nodes[node].cls.c_str(), g_exe_path, r);
+          out.ret = r;
+          return true;
+        }
+      }
+      const bool imu = g_nodes[node].cls == vision_imu::kNubClass;  // Pision
+      if (imu) {
+        if (int32_t r = vision_imu::open()) { out.ret = r; return true; }
+      }
       int package_fd = -1;
       if (!g_nodes[node].socket.empty()) {
         // The daemon may refuse the client, and is asked before there is a connection.
@@ -5905,8 +6129,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
       }
+      // An event service's queue has every event of the device, also the ones meant for another app. The
+      // entitlement is the one IOHIDFamily asks for; backboardd and hidd have it.
+      if (type == kHidEventServiceClientType && conforms(g_nodes[node], "IOHIDEventService") &&
+          !proc::entitled({"com.apple.hid.system.user-access-service"})) {
+        ILOG(kMissing, "IOServiceOpen %s: refused, not entitled", g_nodes[node].cls.c_str());
+        out.ret = kIOReturnNotPermitted;
+        return true;
+      }
       const uint64_t opened = g_conns.add(node, type, generation);
       g_conns.at(opened)->package_fd = package_fd;
+      g_conns.at(opened)->tracking = tracking;
+      g_conns.at(opened)->imu = imu;
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || (m->sensor != hostlink::kDeviceMotion && m->sensor != hostlink::kCompassMotion)) {
@@ -5923,9 +6157,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             pthread_detach(reader);
             g_button_reader = getpid();
           }
+          vision::home_watch([](bool down) { submit_button({0, down}); }, screen_shows_picture);
         }
         hostlink::set_input_sink(input_from_host);
+        // The link this starts shows the front buffer, also where another process swaps it.
+        hostlink::set_scanout(front_lock, front_unlock);
         hostlink::start();
+        vision_tracking::serve();  // Pision
       }
       out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, opened));
       out.u32(0);  // result
@@ -6070,6 +6308,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // fifty megabytes of log an hour at 120 frames a second.
       const bool frame_call = !log_on(Log::kTrap) &&
                               ((cls == "IOMobileFramebufferShim" && selector >= 4 && selector <= 6) ||
+                               cls == vision_tracking::kServiceClass ||  // 90 a second
                                (cls == "IOSurfaceRoot" && selector == 58));
       // Exclude sensitive AppleKeyStore key/plaintext payloads from the raw 120-byte body hex
       // dump so keychain secrets never enter diagnostic logs.
@@ -6077,7 +6316,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // the command's id, and the body stays out of the log.
       const bool redact_body = (cls == "AppleKeyStore" &&
                                 (selector == 10 || selector == 11 || selector == 43)) ||
-                               cls == "AppleCredentialManager";
+                               cls == "AppleCredentialManager" ||
+                               // Pision: visionOS's calls can carry the head, the hands and the gaze.
+                               identity::vision();
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
         if (!redact_body) {
           char hex[400] = {};
@@ -6151,6 +6392,28 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else {
           obytes = so;
           inband_out = static_cast<uint32_t>(so.size());
+        }
+      } else if (cls == vision_tracking::kServiceClass && selector == 1) {  // Pision: the inertial sensor's place
+        float place[7];
+        if (async || inband.size() != sizeof place) { out.ret = kIOReturnBadArgument; return true; }
+        memcpy(place, inband.data(), sizeof place);
+        out.ret = vision_tracking::sensor(cn.tracking, place);
+        if (out.ret) return true;
+      } else if (cls == vision_tracking::kServiceClass) {  // Pision: 0 waits for a newer record
+        uint64_t newest = 0;
+        out.ret = async || selector || scalars.size() != 2 || oscal.empty()
+                      ? kIOReturnBadArgument
+                      : vision_tracking::wait(cn.tracking, scalars[0], scalars[1], &newest);
+        if (out.ret) return true;
+        oscal[0] = newest;
+      } else if (cls == vision_imu::kNubClass) {  // Pision: 0 says where the queue is, 1 ends its use
+        if (async || selector > 1 || (selector == 0 && inband_out < sizeof vision_imu::kQueue)) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        if (selector == 0) {
+          obytes.resize(inband_out = sizeof vision_imu::kQueue);
+          memcpy(obytes.data(), &vision_imu::kQueue, obytes.size());
         }
       } else if (cls == "IOHIDResource") {
         out.ret = async ? kIOReturnUnsupported : button_method(*conn, selector, scalars, inband);
@@ -6371,7 +6634,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             frame_thread = true;
             gpu::frame_thread(true);
           }
-          if (log_on(Log::kMissing)) {
+          if (log_on(Log::kMissing) && !identity::vision()) {  // (Pision: visionOS's may hold the head)
             // The whole state, as non-zero 32-bit words (to learn its layout).
             char line[1024];
             constexpr int kLineCap = static_cast<int>(sizeof line) - 1;
@@ -6431,6 +6694,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           Swap swap;
           swap.id = ids[0];
           swap.requested = delta ? 0 : stamps[0];
+          swap.view = vision_head::take_frame(swap.id);
           for (int l = 1; !cursor_only && l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
             if (mac && l == 2) continue;

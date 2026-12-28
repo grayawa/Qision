@@ -23,6 +23,7 @@
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
+#include "memorystatus.h"
 #include "path.h"
 #include "mig.h"
 #include "proc.h"
@@ -379,6 +380,10 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const bool halt = howto & 0x8;
       const int32_t pid = proc::self_pid();
       logf("ikernel: reboot(%#x) from pid %d: %s", howto, pid, pid != 1 ? "refused" : halt ? "shut down" : "restart");
+      // With RB_PANIC (0x800) the message says why launchd gave up; XNU panics with it.
+      char message[512];
+      if (a[1] && !event_detail::read_string(a[1], message, sizeof message, copy_in))
+        logf("ikernel: reboot message: %s", message);
       if (pid != 1) {
         *out = Sys::fail(d::EPERM_);
         return true;
@@ -404,15 +409,121 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_memorystatus_control: {
       // (command, pid, flags, buffer, buffersize)
-      uint32_t cmd = static_cast<uint32_t>(a[0]);
+      const uint32_t cmd = static_cast<uint32_t>(a[0]);
+      const int32_t pid = static_cast<int32_t>(a[1]);
+      const uint32_t flags = static_cast<uint32_t>(a[2]);
+      const uint64_t buffer = a[3], size = a[4];
+      const auto check_priv = [&]() -> bool {
+        if (proc::entitled({"com.apple.private.memorystatus"})) return true;
+        *out = Sys::fail(d::EPERM_);
+        return false;
+      };
+      const int32_t def_mb = static_cast<int32_t>(mig::task_limit_bytes() >> 20);
+      const int32_t mem_mb = static_cast<int32_t>(mig::memsize_bytes() >> 20);
       switch (cmd) {
-        case 1:   // GET_PRIORITY_LIST: no entries
-        case 3:   // GET_SNAPSHOT
+        case memorystatus::kCmdGetPriorityList: {
+          if (pid > 0 && buffer && size == sizeof(memorystatus::PriorityEntry)) {
+            if (!check_priv()) return true;
+            memorystatus::State st{};
+            if (!proc::get_memorystatus(pid, &st)) { *out = Sys::fail(d::ESRCH_); return true; }
+            memorystatus::PriorityEntry entry{};
+            entry.pid = pid;
+            entry.priority = st.priority_set ? st.priority : 0;
+            entry.user_data = st.user_data;
+            entry.limit = memorystatus::resolve_stored_mb(st.active_mb, def_mb, mem_mb);
+            entry.state = 0;
+            *out = copy_out(buffer, &entry, sizeof entry) ? Sys::ok(sizeof entry) : Sys::fail(d::EFAULT_);
+            return true;
+          }
           *out = Sys::ok(0);
           return true;
-        case 2:   // SET_PRIORITY_PROPERTIES
+        }
+        case memorystatus::kCmdGetSnapshot:
+          *out = Sys::ok(0);
+          return true;
+        case memorystatus::kCmdSetPriorityProperties: {
+          if (!check_priv()) return true;
+          if (pid <= 0 || !buffer || size != sizeof(memorystatus::PriorityProperties)) {
+            *out = Sys::fail(d::EINVAL_);
+            return true;
+          }
+          memorystatus::PriorityProperties props{};
+          if (!copy_in(&props, buffer, sizeof props)) { *out = Sys::fail(d::EFAULT_); return true; }
+          const bool ok = proc::set_jetsam_priority(pid, props.priority, props.user_data);
+          ILOG(kTrap, "  memorystatus_control cmd 2 pid %d prio %d ok=%d", pid, props.priority, ok);
+          *out = ok ? Sys::ok(0) : Sys::fail(d::ESRCH_);
+          return true;
+        }
+        case memorystatus::kCmdSetHighWaterMark: {
+          if (!check_priv()) return true;
+          const int32_t mb = static_cast<int32_t>(flags);
+          if (pid <= 0 || buffer || size || mb < -1) { *out = Sys::fail(d::EINVAL_); return true; }
+          const bool ok = proc::set_memlimit(pid, mb, mb);
+          ILOG(kTrap, "  memorystatus_control cmd 6 pid %d hwm=%d ok=%d", pid, mb, ok);
+          *out = ok ? Sys::ok(0) : Sys::fail(d::ESRCH_);
+          return true;
+        }
+        case memorystatus::kCmdSetMemlimitProperties: {
+          if (!check_priv()) return true;
+          if (pid <= 0 || !buffer || (size != 16 && size != 24)) { *out = Sys::fail(d::EINVAL_); return true; }
+          memorystatus::MemlimitProperties props{};
+          if (!copy_in(&props, buffer, sizeof props)) { *out = Sys::fail(d::EFAULT_); return true; }
+          if (props.active_mb < -1 || props.inactive_mb < -1) { *out = Sys::fail(d::EINVAL_); return true; }
+          // Stored non-fatal: enforcement stays off because processes carry ikernel's own mappings.
+          const bool ok = proc::set_memlimit(pid, props.active_mb, props.inactive_mb);
+          ILOG(kTrap, "  memorystatus_control cmd 7 pid %d active=%d inactive=%d ok=%d", pid, props.active_mb,
+               props.inactive_mb, ok);
+          *out = ok ? Sys::ok(0) : Sys::fail(d::ESRCH_);
+          return true;
+        }
+        case memorystatus::kCmdGetMemlimitProperties:
+        case memorystatus::kCmdGetMemlimitExcess: {
+          // A process's limit, and how far it is above it. As XNU (bsd/kern/kern_memorystatus.c,
+          // memorystatus_control and its two commands; the layouts are bsd/sys/kern_memorystatus.h's):
+          // for root or the entitlement only (EPERM), then EINVAL for no pid, no buffer or a size
+          // that is not the answer's, ESRCH for no such process. Answers the per-process limits set
+          // by launchd/runningboardd (falling back to kern.max_task_pmem), with attributes 0
+          // (non-fatal) as nothing here ends a process for crossing its limit.
+          const bool excess = cmd == memorystatus::kCmdGetMemlimitExcess;
+          if (!check_priv()) return true;
+          if (pid == 0 || !buffer || (excess ? size != 8 || flags != 0 : size != 16 && size != 24)) {
+            *out = Sys::fail(d::EINVAL_);
+            return true;
+          }
+          const int32_t host = pid == proc::self_pid() ? 0 : pid > 0 ? proc::host_pid_of(pid) : -1;
+          memorystatus::State st{};
+          if (host < 0 || !proc::get_memorystatus(pid, &st)) { *out = Sys::fail(d::ESRCH_); return true; }
+          const int32_t act_mb = memorystatus::resolve_stored_mb(st.active_mb, def_mb, mem_mb);
+          const int32_t inact_mb = memorystatus::resolve_stored_mb(st.inactive_mb, def_mb, mem_mb);
+          bool ok;
+          if (excess) {
+            const uint64_t limit = static_cast<uint64_t>(inact_mb) << 20;
+            const uint64_t used = mig::task_footprint_bytes(host);
+            const uint64_t over = used > limit ? used - limit : 0;
+            ILOG(kTrap, "  memorystatus_control cmd 13 pid %d limit=%d MiB over=%llu", pid, inact_mb,
+                 static_cast<unsigned long long>(over));
+            ok = copy_out(buffer, &over, sizeof over);
+          } else {
+            const int32_t answer[6] = {act_mb, 0, inact_mb, 0, 0, 0};
+            ILOG(kTrap, "  memorystatus_control cmd 8 pid %d active=%d inactive=%d", pid, act_mb, inact_mb);
+            ok = copy_out(buffer, answer, size);
+          }
+          *out = ok ? Sys::ok(0) : Sys::fail(d::EFAULT_);
+          return true;
+        }
+        case memorystatus::kCmdConvertMemlimitMb: {
+          if (!check_priv()) return true;
+          const int32_t raw = static_cast<int32_t>(flags);
+          if (pid <= 0 || buffer || size || raw < -1) { *out = Sys::fail(d::EINVAL_); return true; }
+          memorystatus::State st{};
+          if (!proc::get_memorystatus(pid, &st)) { *out = Sys::fail(d::ESRCH_); return true; }
+          const int32_t mb = memorystatus::convert_xnu_mb(raw, def_mb, mem_mb);
+          ILOG(kTrap, "  memorystatus_control cmd 28 pid %d raw=%d -> %d MiB", pid, raw, mb);
+          *out = Sys::ok(static_cast<uint64_t>(mb));
+          return true;
+        }
         default:
-          ILOG(kTrap, "  memorystatus_control cmd %u pid %d", cmd, static_cast<int>(a[1]));
+          ILOG(kTrap, "  memorystatus_control cmd %u pid %d", cmd, pid);
           *out = Sys::ok(0);
           return true;
       }

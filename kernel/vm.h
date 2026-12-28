@@ -56,6 +56,9 @@ void reserve_all();
 
 // Drops every guest mapping and starts over (exec).
 void reset();
+// Whether this mmap with MAP_JIT may go on: the first one of a program may, and no other one, also after the first is
+// unmapped. On a system other than macOS a program has one JIT region in its life.
+bool first_jit_region();
 void before_fork();
 void after_fork();
 
@@ -83,6 +86,18 @@ void set_ro_cache_ranges(const Range* ranges, int nranges);
 void note_ro_cache_write(uint64_t addr, uint64_t len);
 bool ro_cache_dirty();
 void clear_ro_cache_dirty();
+// Pision: a change in those ranges that does not make them dirty for the next exec (a protection
+// without write, a write the cache keeps) is said too, before it is made: remap_ro_cache leaves
+// what has been changed, and a change waits while its place is being mapped again.
+void note_ro_cache_change(uint64_t addr, uint64_t len);
+// Pision: maps [lo, hi), whole 2 MiB pieces of one of those ranges, again from its file, private
+// and with `prot`, in one step: the host then frees the page tables of the pieces. For a mapping
+// the caller knows to be that file's at that offset with that protection, with no page of the
+// process's own in it. False, and nothing done: a piece has been changed since the ranges were
+// set, or the host refuses (errno).
+bool remap_ro_cache(uint64_t lo, uint64_t hi, int prot, int fd, uint64_t offset);
+// From the first of those ranges to the last; {0, 0}: none.
+Range ro_cache_span();
 
 // Marks [addr, addr+len) used or free in the allocator (no host mapping change).
 void mark(uint64_t addr, uint64_t len, bool used);

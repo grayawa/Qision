@@ -33,6 +33,8 @@ bool watch();
 bool homeview();
 bool tv();  // tvOS family, including HomeView
 bool mac();
+// Whether it is a Vision Pro's: visionOS.
+bool vision();
 // Whether the root's system is iOS, a phone's or an iPad's (iPadOS): what the two have in
 // common and a watch's has not (launchd's personas).
 bool ios();
