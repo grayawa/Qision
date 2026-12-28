@@ -167,7 +167,8 @@ public class BootStatsTest {
         checkPanelSpec(base, java.util.Arrays.asList("--panel", "1920x1080"), "1920x1080@440");
         checkPanelSpec(base, java.util.Arrays.asList("--panel", "1920x1080@50"), "1920x1080@440");
         checkPanelSpec(base, java.util.Arrays.asList("--panel", "1920x1080@abc"), "1920x1080@440");
-        checkPanelSpec(base, java.util.Arrays.asList("--panel", "5000x1080@160"), base);
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "8192x1080@160"), "8192x1080@160");  // Pision: two eyes side by side
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "8193x1080@160"), base);
         checkPanelSpec(base, java.util.Arrays.asList("--panel"), base);
         checkPanelSpec(base, java.util.Arrays.asList(
                 "--sileo", "--panel", "1920x1080@160"), "1920x1080@160");

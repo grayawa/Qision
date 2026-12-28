@@ -47,6 +47,7 @@ public final class BackgroundService extends Service {
     private static final int ASKED_MS = 6000;
 
     private static volatile BackgroundService running;
+    private static final ServiceHold hold = new ServiceHold();  // Pision
 
     // The held link and its controls, on the main thread.
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -56,6 +57,7 @@ public final class BackgroundService extends Service {
     private boolean playing;  // what the controls show
 
     static void start(Context c) {
+        hold.want();
         try {
             c.startForegroundService(new Intent(c, BackgroundService.class));
         } catch (RuntimeException e) {  // ForegroundServiceStartNotAllowedException, and the like
@@ -63,10 +65,17 @@ public final class BackgroundService extends Service {
         }
     }
 
-    /** The system has ended: the notification goes, and the process is no longer held. */
+    /** The system has ended: the notification goes, and the process is no longer held. Also before the service has begun. */
     static void stop() {
+        hold.drop();
         BackgroundService s = running;
-        if (s != null) s.stopSelf();
+        if (s != null) s.main.post(s::endUnwanted);
+    }
+
+    /** On the main thread, where the starts arrive (ServiceHold). True: it ends. */
+    private boolean endUnwanted() {
+        int last = hold.over();
+        return last != 0 && stopSelfResult(last);
     }
 
     private static boolean audioWanted(Context c) {
@@ -192,16 +201,24 @@ public final class BackgroundService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        int key = intent == null ? 0 : intent.getIntExtra(KEY, 0);
+        hold.arrived(startId);
+        if (intent == null) {  // Pision: Android's own, after it ended the process (START_STICKY below)
+            VisionEnded.tell(this);
+            stopSelf(startId);  // not a start that has come since: visionOS runs again then
+            return START_NOT_STICKY;
+        }
+        int key = intent.getIntExtra(KEY, 0);
         if (key != 0) {
             if (running == this) tap(key);
             else stopSelf(startId);  // a control of a notification that has gone since
             return START_NOT_STICKY;
         }
         running = this;
-        show();
-        // Not restarted by the system: a new process has no system running until a boot.
-        return START_NOT_STICKY;
+        show();  // promised with every start, also with one that is not wanted any more
+        if (endUnwanted()) return START_NOT_STICKY;
+        // Not restarted by the system: a new process has no system running until a boot. Pision:
+        // visionOS's is, only to say that it is gone (VisionEnded).
+        return Device.current(this) == Device.VISION ? START_STICKY : START_NOT_STICKY;
     }
 
     private void show() {
@@ -217,7 +234,8 @@ public final class BackgroundService extends Service {
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, getString(R.string.running_channel),
                 NotificationManager.IMPORTANCE_LOW));  // (MIN makes the system add a louder notice)
         PendingIntent open = PendingIntent.getActivity(this, 0,
-                new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                new Intent(this, Device.current(this) == Device.VISION ? XrActivity.class : MainActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder n = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)

@@ -10,10 +10,10 @@ import java.nio.ByteOrder;
 /** Outgoing hostlink records. PanelLink holds its lock except while writing a detached batch. */
 final class PanelOutput {
     private static final int TIME = 0x4D544449;  // 'IDTM'
-    private static final int MAX_SAMPLE = 80;    // 'IDCM'
+    private static final int MAX_SAMPLE = 88;    // 'IXNI'
 
     static final class Batch {
-        private final ByteBuffer data = ByteBuffer.allocate(1024).order(ByteOrder.LITTLE_ENDIAN);
+        private final ByteBuffer data = ByteBuffer.allocate(4096).order(ByteOrder.LITTLE_ENDIAN);
         private int records;
         private PanelOutbox.Text text = PanelOutbox.Text.NONE;
         private Batch next;
@@ -60,6 +60,11 @@ final class PanelOutput {
 
     void add(byte[] packet) {
         reserve(packet.length).put(packet);
+    }
+
+    /** One record that is whole already, however long: the headset's tracking ('IXTR', 2304 bytes). */
+    void add(ByteBuffer record) {
+        reserve(record.remaining()).put(record);
     }
 
     /**

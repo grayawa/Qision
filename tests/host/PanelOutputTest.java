@@ -123,8 +123,41 @@ public final class PanelOutputTest {
         check(!current.hasRemaining() && out.size() == 0, "queued input crossed a reconnect");
     }
 
+    /** The headset's tracking, 2304 bytes: whole, in one write, and in its order between small records. */
+    private static void longRecord() throws IOException {
+        PanelOutput out = new PanelOutput();
+        ByteBuffer record = ByteBuffer.allocateDirect(2304);
+        for (int i = 0; i < 3; ++i) {
+            mouse(out, START, i);
+            record.clear();
+            while (record.hasRemaining()) record.put((byte)(i + record.position()));
+            record.clear();
+            out.add(record);
+        }
+        check(out.size() == 7, "a long record counts as one");
+        int i = 0;
+        boolean longOne = false, stamped = false;
+        while (out.size() != 0) {
+            ByteBuffer b = write(out.removeFirst());
+            while (b.hasRemaining()) {
+                if (longOne) {
+                    check(b.remaining() >= 2304, "a long record was split");
+                    for (int at = 0; at < 2304; ++at) check(b.get() == (byte)(i + at), "a long record's bytes");
+                    ++i;
+                } else {
+                    if (!stamped) timestamp(b, START);
+                    stamped = true;
+                    report(b, i);
+                }
+                longOne = !longOne;
+            }
+        }
+        check(i == 3, "lost records");
+    }
+
     public static void main(String[] args) throws IOException {
         burst();
+        longRecord();
         stalledPointer();
         reconnect();
         System.out.println("PanelOutputTest: ok");

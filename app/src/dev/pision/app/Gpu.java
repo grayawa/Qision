@@ -42,6 +42,8 @@ final class Gpu {
     private static final String BUNDLE = "assets/gpu/reims-graphics.bundle/";
     private static final String WATCH_BUNDLE = "assets/gpu-watch/reims-graphics.bundle/";
     private static final String MAC_BUNDLE = "assets/gpu-mac/reims-graphics.bundle/";
+    /** visionOS's (Pision): the same objects as the iPhone's, marked as visionOS's (build-gpu.sh). */
+    private static final String VISION_BUNDLE = "assets/gpu-xros/reims-graphics.bundle/";
     /** The GPU's host, as the package carries it. */
     static final String HOST = "libgpuhost.so";
     static final String[] PROGRAMS = {HOST, "libreims_vgpu_compile.so", "libidroidrelay.so"};
@@ -216,7 +218,8 @@ final class Gpu {
             DriverPolicy policy = DriverPolicy.current(c, home);
             Device device = policy.device;
             File bundleDst = new File(home, "root/System/Library/Extensions/reims-graphics.bundle");
-            String bundleAsset = device == Device.WATCH ? WATCH_BUNDLE : device == Device.MAC ? MAC_BUNDLE : BUNDLE;
+            String bundleAsset = device == Device.WATCH ? WATCH_BUNDLE : device == Device.MAC ? MAC_BUNDLE
+                    : device == Device.VISION ? VISION_BUNDLE : BUNDLE;
             if (device.tvos()) {
                 if (!installTvBundle(c, new File(dir, "watch.bundle"), bundleDst)) return Collections.emptyList();
             } else if (!installBundle(c, bundleAsset, bundleDst)) {
@@ -242,6 +245,11 @@ final class Gpu {
                 // the driver's, so that they can change them. Production boots omit -v.
                 List<String> cmd = a.command(libs, host, policy.turnip);
                 cmd.addAll(hostFlags(home));
+                // Pision: whatever is traced, no value of the head, the hands or the gaze goes into a log.
+                if (device == Device.VISION) {
+                    cmd.add("--no-uniforms");
+                    VisionMode.hostOptions(home, cmd);
+                }
                 PhoneDisplay drawn = a.probe.cpuRendering() ? lighter : display;
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
@@ -252,11 +260,19 @@ final class Gpu {
                 } else if (drawn != null) {
                     Collections.addAll(cmd, "--mode", drawn.mode());
                 } else if (device != Device.WATCH) {
-                    int[] panel = panel(home);
+                    int[] panel = guestPanel(device, home);
                     if (panel != null)
                         Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
                 if (a.probe != Probe.SERVICES) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
+                if (device == Device.VISION) {  // Pision: the pipelines first, by a host of their own
+                    List<String> ahead = new ArrayList<>(cmd);
+                    ahead.add(newSocket(false));
+                    if (!PipelinesAhead.make(c, home, dir, () -> launch(ahead, dir, log, a.small))) {
+                        Log.w(TAG, "The pipeline helper did not stop");
+                        break;
+                    }
+                }
                 String socket = newSocket(false);
                 cmd.add(socket);
                 long from = log.length();
@@ -495,7 +511,9 @@ final class Gpu {
                 && drivers.indexOf(Driver.PANVK) < drivers.indexOf(Driver.SYSTEM);
         if (device != Device.WATCH) {
             for (Driver driver : drivers) {
-                if (driver == Driver.SYSTEM && (device == Device.PHONE || device == Device.PAD))
+                // visionOS's compositor (backboardd, with RealityKit's renderer) has no picture
+                // without the GPU: the full device, as scripts/boot-gpu.sh gives it.
+                if (driver == Driver.SYSTEM && (device == Device.PHONE || device == Device.PAD || device == Device.VISION))
                     order.add(new Attempt(Driver.SYSTEM, true, false, appsOnly ? Probe.APPS : Probe.YES));
                 else if (driver == Driver.PANVK && panvkBeforeSystem)
                     order.add(new Attempt(driver, true, false, appsOnly ? Probe.APPS : Probe.EXPERIMENTAL));
@@ -750,11 +768,16 @@ final class Gpu {
         return BootWait.await(p, 15, () -> says(log, from, ready));
     }
 
+    /** The size the guest draws, gpu-host's --mode. Pision: visionOS's is this start's, full VR's its own. */
+    static int[] guestPanel(Device device, File home) {
+        return device == Device.VISION ? VisionMode.panel(panel(home)) : panel(home);
+    }
+
     /**
      * The panel the guest draws, from the identity the firmware's preparation wrote
      * (kernel/identity.cpp), or null where there is none or it is the default's.
      */
-    private static int[] panel(File home) {
+    static int[] panel(File home) {
         int w = 0, h = 0;
         for (String line : Kernel.lines(new File(home, "root/System/Library/Caches/idroid/identity"))) {
             try {
@@ -804,7 +827,7 @@ final class Gpu {
         }
         // Clamp vibrancy before blending into the 8-bit framebuffer (GuestFiles).
         // Otherwise the press highlight turns a light button and its glyph white together.
-        if (device.ios() && (a.probe == Probe.YES || a.probe == Probe.EXPERIMENTAL))
+        if ((device.ios() || device == Device.VISION) && (a.probe == Probe.YES || a.probe == Probe.EXPERIMENTAL))
             Collections.addAll(o, "--system-env", "CA_VIBRANT_CLAMP_LIMIT=1");
         String rbDisable = supportsRenderBoxGpu(a) ? "RB_DISABLE_GPU=0" : "RB_DISABLE_GPU=1";
         Collections.addAll(o, "--system-env", rbDisable,
@@ -953,7 +976,14 @@ final class Gpu {
             Files.deleteIfExists(marker.toPath());
             resetCaches(dir, key != null && prev.size() == 2 && prev.get(1).matches("[A-Za-z0-9+/]{43}=")
                     && sameSystem(prev.get(0), fp));
-            ShaderPrecompile.start(ShaderPrecompile.dir(dir));
+            File replay = ShaderPrecompile.dir(dir);
+            // A compiler or driver update can make previously interrupted pipelines usable.
+            // Keep the entries themselves and forget only the old host's failure history.
+            if (key != null) {
+                for (String file : new String[] {"current", "suspects", "quarantine"})
+                    Files.deleteIfExists(new File(replay, file).toPath());
+            }
+            ShaderPrecompile.start(replay);
             if (key == null) return;
         }
         try (FileOutputStream out = new FileOutputStream(marker)) {
@@ -987,6 +1017,11 @@ final class Gpu {
                 // 只保留顶层驱动缓存。metal2vulkan 加载前会检查完整的 32 字节 Vulkan 头和内容。
                 if (keepDriver && child.getName().matches("pipelines-[0-9a-f]{64}")
                         && Files.isRegularFile(child.toPath(), LinkOption.NOFOLLOW_LINKS))
+                    kept = true;
+                // The same data in files (metal2vulkan's M2V_PIPELINE_FILES): each is checked as it is read, and
+                // its name holds the driver's header.
+                else if (keepDriver && child.getName().equals("driver-pipelines")
+                        && Files.isDirectory(child.toPath(), LinkOption.NOFOLLOW_LINKS))
                     kept = true;
                 else
                     deleteTree(child, false);

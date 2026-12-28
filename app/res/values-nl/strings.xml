@@ -161,7 +161,7 @@
     <string name="helper_install_pad">Pision Assistant installeren om gedeelde IPA- en TIPA-bestanden op iPad te openen?</string>
     <string name="helper_remove_pad">Pision Assistant en de bijbehorende iPad-deelextensie verwijderen?</string>
     <string name="helper_unavailable">Deze build bevat geen Pision Assistant.</string>
-    <string name="helper_install_confirm">Pision Assistant in iOS installeren? Dit vervangt Pision Clip.</string>
+    <string name="helper_install_confirm">Pision Assistant in iOS installeren? Dit vervangt iDroid Clip.</string>
     <string name="helper_remove_confirm">Pision Assistant verwijderen? Dit verwijdert klembordoverdracht en de iOS-deelextensie.</string>
     <string name="helper_install">Installeren</string>
     <string name="helper_update">Assistent bijwerken</string>
@@ -341,7 +341,6 @@
     <string name="about_source">Broncode</string>
     <string name="about_releases">Alle releases</string>
     <string name="about_firmware">De iOS-firmware is software van Apple, gedownload van de servers van Apple en gebruikt onder de licentie van Apple; Pision bevat niets daarvan. Pision is niet gelieerd aan Apple of Google.</string>
-    <string name="about_trademark">De naam Pision en de afbeelding zijn van het project: de licentie van de code verleent er geen rechten op (TRADEMARKS.md in de broncode).</string>
     <string name="licenses_body">Pision is vrije software: je kunt deze verspreiden en wijzigen onder de GNU General Public License, versie 3 of (naar keuze) een latere versie. Het wordt geleverd zonder enige garantie.</string>
     <string name="licenses_gpl">GNU General Public License</string>
     <string name="licenses_notices">Kennisgevingen van de onderdelen</string>
@@ -349,7 +348,7 @@
     <string name="licenses_robot">De Android-robot (Google)</string>
     <string name="licenses_missing">Deze build heeft geen %1$s.</string>
 
-    <string name="update_title">Pision %1$s is beschikbaar (dit is %2$s)</string>
+    <string name="update_title">iDroid %1$s is beschikbaar (dit is %2$s)</string>
     <string name="update_title_beta">Bètabuild %1$s is beschikbaar (dit is %2$s)</string>
     <string name="update_no_notes">Deze release heeft geen opmerkingen.</string>
     <string name="update_download">Downloaden</string>

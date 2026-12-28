@@ -146,7 +146,7 @@
 
     <string name="notification_channel">ファームウェアのダウンロード</string>
     <string name="notification_title">iOS ファームウェアをダウンロード中</string>
-    <!-- Installing an IPA file shared to Pision or opened with it (InstallActivity, Installer). -->
+    <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">IPA をインストール</string>
     <string name="ipa_pick_detail">%1$s にインストールするローカルの .ipa または .tipa ファイルを選択</string>
     <string name="folder_title">Android の共有フォルダ</string>
@@ -162,7 +162,7 @@
     <string name="helper_install_pad">iPad で共有された IPA・TIPA ファイルを開くために Pision アシスタントをインストールしますか？</string>
     <string name="helper_remove_pad">Pision アシスタントと iPad 用の共有拡張機能をアンインストールしますか？</string>
     <string name="helper_unavailable">このビルドには Pision アシスタントが含まれていません。</string>
-    <string name="helper_install_confirm">iOS に Pision アシスタントをインストールしますか？従来の Pision Clip を置き換えます。</string>
+    <string name="helper_install_confirm">iOS に Pision アシスタントをインストールしますか？従来の iDroid Clip を置き換えます。</string>
     <string name="helper_remove_confirm">Pision アシスタントをアンインストールしますか？クリップボード転送と iOS 共有拡張機能も削除されます。</string>
     <string name="helper_install">インストール</string>
     <string name="helper_update">アシスタントを更新</string>
@@ -325,7 +325,7 @@
     <string name="about_source">ソースコード</string>
     <string name="about_releases">すべてのリリース</string>
     <string name="about_firmware">iOS ファームウェアは Apple のソフトウェアであり、Apple のサーバーからダウンロードされ Apple のライセンスのもとで使用されます。Pision 自体には一切含まれていません。Pision は Apple および Google とは無関係です。</string>
-    <string name="about_trademark">Pision の名称とロゴは本プロジェクトに帰属します。コードのライセンスはこれらに対する権利を付与しません（ソース内の TRADEMARKS.md を参照）。</string>
+    <string name="about_trademark">Pision は iDroid をもとにした独立したプロジェクトです。iDroid の名称とロゴは iDroid プロジェクトに帰属し、コードのライセンスはこれらに対する権利を付与しません（ソース内の TRADEMARKS.md を参照）。</string>
     <string name="licenses_body">Pision はフリーソフトウェアです。GNU 一般公衆利用許諾書（GPL）バージョン 3 または（任意で）それ以降のバージョンの条件のもとで再配布・改変できます。無保証で提供されます。</string>
     <string name="licenses_gpl">GNU 一般公衆利用許諾書</string>
     <string name="licenses_notices">各コンポーネントの権利表記</string>
@@ -334,7 +334,7 @@
     <string name="licenses_missing">このビルドには %1$s が含まれていません。</string>
 
     <!-- New versions (UpdateCheck). -->
-    <string name="update_title">Pision %1$s が利用可能です（現在 %2$s）</string>
+    <string name="update_title">iDroid %1$s が利用可能です（現在 %2$s）</string>
     <string name="update_title_beta">ベータ版 %1$s が利用可能です（現在 %2$s）</string>
     <string name="update_no_notes">このリリースにはリリースノートがありません。</string>
     <string name="update_download">ダウンロード</string>

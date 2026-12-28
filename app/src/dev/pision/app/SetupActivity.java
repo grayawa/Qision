@@ -127,7 +127,8 @@ public final class SetupActivity extends Activity {
         immersive = ImmersiveMode.attach(this, root);
 
         opened = Device.current(this);
-        if (saved != null) {
+        if (vision()) step = visionStep(true);  // Pision: always the first that is open, whatever was shown before
+        else if (saved != null) {
             step = Step.valueOf(saved.getString("step", Step.WELCOME.name()));
             phantomCommands = saved.getBoolean("phantomCommands");
         }
@@ -201,6 +202,15 @@ public final class SetupActivity extends Activity {
         }
     };
 
+    /** Pision: the page of the first step that is open (VisionGuide). opens: the guide does, and has shown none yet. */
+    private Step visionStep(boolean opens) {
+        switch (VisionGuide.first(Setup.phantom(this) == Setup.Phantom.ON, Kernel.hasFirmware(this),
+                DownloadService.running(), !opens || FirmwareDownload.have(this) > 0, Setup.batteryUnrestricted(this))) {
+            case LIMIT: case BATTERY: return Step.BACKGROUND;
+            default: return Step.FIRMWARE;
+        }
+    }
+
     private void go(Step s) {
         step = s;
         render();
@@ -213,16 +223,19 @@ public final class SetupActivity extends Activity {
         // 解包已经占用空间，返回向导时直接显示进度，不再要求第二份安装空间。
         shownCleaning = DownloadService.cleaning();
         if (DownloadService.running() && !shownCleaning) step = Step.FIRMWARE;
+        if (vision() && step == Step.FIRMWARE) step = visionStep(false);  // Pision: Android's limit may be on again
+        boolean stopped = vision() && !shownCleaning && !DownloadService.running() && !Kernel.hasFirmware(this)
+                && HeadsetCheck.of(this).stops();  // Pision: before all else, the GPU's check too
         // No firmware is fetched for a device iOS would not start on: a guide opened at the
         // firmware's step (Settings, after a system is deleted) has the GPU answer first,
         // and comes back here where it can draw.
-        if (step == Step.FIRMWARE && !shownCleaning && !DownloadService.running() && !Kernel.hasFirmware(this)
+        if (!stopped && step == Step.FIRMWARE && !shownCleaning && !DownloadService.running() && !Kernel.hasFirmware(this)
                 && !cpuAllowed() && !Boolean.FALSE.equals(cpuRendering())) {
             step = Step.GPU;
             firmwareNext = true;
         }
         java.util.List<Step> steps = steps();
-        int n = steps.indexOf(step), of = steps.size() - 1;
+        int n = vision() ? 0 : steps.indexOf(step), of = steps.size() - 1;
         stepLabel.setText(n <= 0 ? "" : getString(R.string.setup_step, n, of));
         stepLabel.setVisibility(n <= 0 ? View.GONE : View.VISIBLE);  // the welcome step has none: no empty line
         back.setVisibility(n <= 0 ? View.INVISIBLE : View.VISIBLE);
@@ -238,6 +251,8 @@ public final class SetupActivity extends Activity {
             title.setText(words(getText(R.string.firmware_title)));
             text(body, getText(R.string.staging_working), 16, WHITE);
             ui.progress(body, dp(12)).setIndeterminate(true);
+        } else if (stopped) {
+            notThisHeadset();
         } else switch (step) {
             case WELCOME: welcome(); break;
             case DEVICE: device(); break;
@@ -246,10 +261,51 @@ public final class SetupActivity extends Activity {
             case FIRMWARE: firmware(); break;
             case FIRST_BOOT: firstBoot(); break;
         }
+        if (vision() && !shownCleaning && !Setup.needed(this)) {  // all there: visionOS opens
+            next.setEnabled(true);
+            next.setText(words(getText(R.string.first_boot_start)));
+            next.setOnClickListener(v -> {
+                startActivity(new Intent(this, XrActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                finishAndRemoveTask();
+            });
+        }
+        if (vision()) {  // Pision: no step to go back to, but the logs, should one of them fail
+            back.setText(R.string.settings_title);
+            back.setVisibility(View.VISIBLE);
+            back.setEnabled(true);
+            back.setOnClickListener(v -> startActivity(SettingsActivity.wearers(this)));
+        }
         next.setAlpha(next.isEnabled() ? 1 : 0.4f);
     }
 
     // ---- the steps ----
+
+    /** Pision: what this headset lacks, in place of a download of 12.5 GB that would lead nowhere. */
+    private void notThisHeadset() {
+        firmwareShape = firmwareShape();
+        title.setText(R.string.headset_title);
+        text(body, getString(R.string.headset_body), 16, WHITE);
+        headset(HeadsetCheck.of(this));
+        offerCancelDownload();
+        next.setEnabled(false);
+    }
+
+    /** Pision: the headset's lines, one in green where all is well. */
+    private void headset(HeadsetCheck check) {
+        String memory = Setup.bytes(check.memory);
+        if (check.problems.isEmpty())
+            item(R.string.headset_item, getString(R.string.headset_ok, check.name, check.system, memory), GREEN);
+        for (HeadsetCheck.Problem p : check.problems) {
+            int color = p.stops ? RED : AMBER;
+            switch (p) {
+                case NO_OPENXR: item(R.string.headset_openxr, getString(R.string.headset_no_openxr), color); break;
+                case OTHER_MAKER: item(R.string.headset_item, getString(R.string.headset_other_maker, check.name), color); break;
+                case OTHER_PICO: item(R.string.headset_item, getString(R.string.headset_other_pico, check.name), color); break;
+                case OLD_SYSTEM: item(R.string.headset_system, getString(R.string.headset_old_system, check.system), color); break;
+                case LITTLE_MEMORY: item(R.string.device_memory, getString(R.string.headset_little_memory, memory), color); break;
+            }
+        }
+    }
 
     private void welcome() {
         title.setText(words(getText(R.string.welcome_title)));
@@ -425,7 +481,13 @@ public final class SetupActivity extends Activity {
         item(R.string.device_memory, memoryText(), memoryOk() ? GREEN : AMBER);
     }
 
+    /** Pision: visionOS's guide is one plain page, its firmware; Android's process limit only where it is on. */
+    private boolean vision() {
+        return Device.current(this) == Device.VISION;
+    }
+
     private java.util.List<Step> steps() {
+        if (vision()) return java.util.Arrays.asList(step == Step.GPU ? Step.GPU : Step.BACKGROUND, Step.FIRMWARE);
         return java.util.Arrays.asList(Step.values());
     }
 
@@ -457,7 +519,7 @@ public final class SetupActivity extends Activity {
 
     /** CPU rendering was chosen (Gpu.cpuAllowed): the guide stops at the GPU step otherwise. */
     private boolean cpuAllowed() {
-        return Gpu.cpuAllowed(this, Kernel.home(this));
+        return !vision() && Gpu.cpuAllowed(this, Kernel.home(this));
     }
 
     /**
@@ -466,6 +528,7 @@ public final class SetupActivity extends Activity {
      * that reads as the next thing to press.
      */
     private void offerCpu() {
+        if (vision()) return;  // its pictures come from the GPU alone
         TextView link = text(body, getString(R.string.gpu_cpu_anyway), 13, GREY);
         link.setPaintFlags(link.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
         link.setAlpha(0.7f);
@@ -632,8 +695,11 @@ public final class SetupActivity extends Activity {
     }
 
     private void background() {
-        title.setText(words(getText(R.string.background_title)));
-        text(body, getString(R.string.background_body), 16, WHITE);
+        // Pision: a PICO's settings and words; whether its two buttons lead there is not tried yet, so the
+        // computer's way stands below them from the start.
+        boolean pico = vision();
+        title.setText(words(getText(pico ? R.string.pico_limit_title : R.string.background_title)));
+        text(body, getString(pico ? R.string.pico_limit_body : R.string.background_body), 16, WHITE);
 
         Setup.Phantom p = Setup.phantom(this);
         shownPhantom = p;
@@ -647,12 +713,12 @@ public final class SetupActivity extends Activity {
         shownGuide = guide;
         if (guide.steps()) {
             boolean step1 = guide.showStep1();
-            text(body, getString(R.string.phantom_steps), 15, WHITE);
+            text(body, getString(pico ? R.string.pico_limit_steps : R.string.phantom_steps), 15, WHITE);
             item(R.string.phantom_step1, getString(step1 ? R.string.phantom_step_skip : R.string.phantom_step_done),
                     step1 ? BLUE : GREEN, step1 ? Ui.Verdict.INFO : Ui.Verdict.OK);
             if (step1) {
-                text(body, getText(R.string.phantom_how_devoptions), 15, WHITE);
-                button(body, getString(R.string.phantom_open_about), v -> open(Settings.ACTION_DEVICE_INFO_SETTINGS, "build_number"));
+                text(body, getText(pico ? R.string.pico_limit_devoptions : R.string.phantom_how_devoptions), 15, WHITE);
+                button(body, getString(pico ? R.string.pico_limit_open_about : R.string.phantom_open_about), v -> open(Settings.ACTION_DEVICE_INFO_SETTINGS, "build_number"));
             }
             item(R.string.phantom_step2, getString(R.string.phantom_step_next), AMBER);
             if (guide.showStep2()) {
@@ -660,23 +726,25 @@ public final class SetupActivity extends Activity {
                 button(body, getString(R.string.phantom_open_devoptions),
                         v -> open(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS, "disable_phantom_process_monitor"));
             }
-            if (!phantomCommands)
+            if (!phantomCommands && !pico)
                 button(body, getString(R.string.phantom_other_way), v -> {
                     phantomCommands = true;
                     render();
                     scroll.post(() -> scroll.smoothScrollBy(0, dp(240)));  // the commands are below
                 });
         }
-        if (guide.commands(phantomCommands)) {
-            text(body, getString(guide.steps() ? R.string.phantom_how_adb_fallback : R.string.phantom_how_adb), 15, WHITE);
+        if (guide.commands(phantomCommands || pico)) {
+            String commands = pico ? Setup.PHANTOM_ADB_SETTING : Setup.PHANTOM_ADB_COMMANDS;
+            text(body, pico ? getText(R.string.pico_limit_adb)
+                    : getString(guide.steps() ? R.string.phantom_how_adb_fallback : R.string.phantom_how_adb), 15, WHITE);
             String maker = Build.MANUFACTURER.toLowerCase(Locale.ROOT);
             if (maker.contains("xiaomi") || maker.contains("redmi") || maker.contains("poco"))
                 text(body, getText(R.string.phantom_adb_xiaomi), 15, AMBER);
-            code(Setup.PHANTOM_ADB_COMMANDS);
+            code(commands);
             LinearLayout row = new LinearLayout(this);
-            Button copy = button(row, getString(R.string.phantom_copy), null);
+            Button copy = button(row, getString(pico ? R.string.pico_limit_adb_copy : R.string.phantom_copy), null);
             copy.setOnClickListener(v -> {
-                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("adb", Setup.PHANTOM_ADB_COMMANDS));
+                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("adb", commands));
                 copy.setText(R.string.phantom_copied);
             });
             body.addView(row);
@@ -765,25 +833,28 @@ public final class SetupActivity extends Activity {
         String total = Setup.bytes(FirmwareDownload.total(this));
         Device device = Device.current(this);
         text(body, getString(R.string.firmware_body, device.version, device.build, device.name, total, device.system), 16, WHITE);
+        if (vision() && !DownloadService.running()) headset(HeadsetCheck.of(this));
         offerCleanup();
         if (DownloadService.localRunning()) {
             text(body, getString(R.string.local_install), 15, WHITE);
             progress = ui.progress(body, dp(20));
             progressText = text(body, "", 15, WHITE);
             progressDetail = text(body, "", 14, GREY);
+            if (vision()) {  // Pision
+                button(body, getString(DownloadService.localHeld() ? R.string.firmware_resume : R.string.firmware_pause), v -> {
+                    DownloadService.holdLocal(!DownloadService.localHeld());
+                    render();
+                });
+            }
             button(body, getString(R.string.local_cancel), v -> DownloadService.pause(this));
             updateProgress();
             return;
         }
         if (!DownloadService.running() && FirmwareInstall.status.phase == FirmwareInstall.Phase.FAILED)
             text(body, FirmwareInstall.status.error, 15, RED);
-        if (!DownloadService.running() && !FirmwareDownload.downloaded(this)
+        if (!vision() && !DownloadService.running() && !FirmwareDownload.downloaded(this)
                 && FirmwareDownload.have(this) == 0 && Setup.storageOkLocal(this)) {
-            button(body, getString(R.string.local_open), v -> {
-                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
-                pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                startActivityForResult(pick, 42);
-            });
+            button(body, getString(R.string.local_open), v -> pickLocal());
             text(body, getString(R.string.local_hint), 14, GREY);
         }
         if (DownloadService.installing() || FirmwareDownload.downloaded(this)) {
@@ -845,6 +916,21 @@ public final class SetupActivity extends Activity {
         }
         // Whatever the room: where it is too little, this is what frees it.
         if (started) button(body, getString(R.string.firmware_cancel), v -> cancelDownload());
+        if (vision() && Setup.storageOkLocal(this)) {  // Pision: the other way, below Apple's, also once a slow download has begun
+            text(body, getString(R.string.headset_local_hint, device.ipswUrl.substring(device.ipswUrl.lastIndexOf('/') + 1),
+                    Setup.bytes(device.ipswSize)), 14, GREY);
+            button(body, getString(R.string.headset_local_open), v -> pickLocal());
+        }
+    }
+
+    private void pickLocal() {
+        Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+        pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivityForResult(pick, 42);
+        } catch (android.content.ActivityNotFoundException e) {
+            android.widget.Toast.makeText(this, R.string.install_lost_local, android.widget.Toast.LENGTH_LONG).show();
+        }
     }
 
     /**
@@ -868,7 +954,7 @@ public final class SetupActivity extends Activity {
         super.onActivityResult(request, result, data);
         if (request == 42 && result == RESULT_OK && data != null && data.getData() != null
                 && !DownloadService.running() && !Kernel.hasFirmware(this)
-                && !FirmwareDownload.downloaded(this) && FirmwareDownload.have(this) == 0
+                && !FirmwareDownload.downloaded(this) && (vision() || FirmwareDownload.have(this) == 0)
                 && Setup.storageOkLocal(this)) {
             DownloadService.startLocal(this, data.getData());
             main.postDelayed(this::render, 100);
@@ -883,7 +969,7 @@ public final class SetupActivity extends Activity {
             int permille = on ? (int) (i.done * 1000 / FirmwareInstall.total()) : 0;
             progress.setProgress(permille);
             progressText.setText(on ? installStep(this) + " · " + permille / 10 + " %" : "");
-            progressDetail.setText(on ? FirmwareInstall.progressDetail(this) : "");
+            progressDetail.setText(DownloadService.localHeld() ? getString(R.string.firmware_paused) : on ? FirmwareInstall.progressDetail(this) : "");
             progressDetail.setTextColor(GREY);
             return;
         }

@@ -146,7 +146,7 @@
 
     <string name="notification_channel">تنزيل البرامج الثابتة</string>
     <string name="notification_title">جارٍ تنزيل البرامج الثابتة لنظام iOS</string>
-    <!-- Installing an IPA file shared to Pision or opened with it (InstallActivity, Installer). -->
+    <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">تثبيت ملف IPA</string>
     <string name="ipa_pick_detail">اختر ملف ‎.ipa أو ‎.tipa محليًا لتثبيته في %1$s</string>
     <string name="share_install">Pision Assistant</string>
@@ -162,7 +162,7 @@
     <string name="helper_install_pad">تثبيت Pision Assistant لفتح ملفات IPA وTIPA المشتركة على iPad؟</string>
     <string name="helper_remove_pad">إلغاء تثبيت Pision Assistant وامتداد المشاركة الخاص به على iPad؟</string>
     <string name="helper_unavailable">هذا الإصدار لا يتضمن Pision Assistant.</string>
-    <string name="helper_install_confirm">تثبيت Pision Assistant في iOS؟ سيحل محل Pision Clip.</string>
+    <string name="helper_install_confirm">تثبيت Pision Assistant في iOS؟ سيحل محل iDroid Clip.</string>
     <string name="helper_remove_confirm">إلغاء تثبيت Pision Assistant؟ سيؤدي ذلك إلى إزالة نقل الحافظة وامتداد المشاركة في iOS.</string>
     <string name="helper_install">تثبيت</string>
     <string name="helper_update">تحديث المساعد</string>
@@ -326,7 +326,7 @@
     <string name="about_source">الشيفرة المصدرية</string>
     <string name="about_releases">جميع الإصدارات</string>
     <string name="about_firmware">البرامج الثابتة لنظام iOS هي برمجيات Apple، تُنزَّل من خوادم Apple وتُستخدم وفق ترخيص Apple؛ ولا يحتوي Pision على أي جزء منها. لا يرتبط Pision بشركة Apple أو Google.</string>
-    <string name="about_trademark">اسم Pision وصورته ملك للمشروع: ترخيص الشيفرة لا يمنح أي حقوق فيهما (انظر TRADEMARKS.md في الشيفرة المصدرية).</string>
+    <string name="about_trademark">‏Pision مشروع مستقل مبني على iDroid. اسم iDroid وصورته ملك لمشروع iDroid، وترخيص الشيفرة لا يمنح أي حقوق فيهما (انظر TRADEMARKS.md في الشيفرة المصدرية).</string>
     <string name="licenses_body">Pision برنامج حر: يمكنك إعادة توزيعه وتعديله وفق رخصة جنو العمومية العامة (GNU General Public License)، الإصدار 3 أو (حسب اختيارك) أي إصدار لاحق. ويأتي دون أي ضمان.</string>
     <string name="licenses_gpl">GNU General Public License</string>
     <string name="licenses_notices">إشعارات المكونات</string>
@@ -335,7 +335,7 @@
     <string name="licenses_missing">هذا الإصدار لا يتضمن %1$s.</string>
 
     <!-- New versions (UpdateCheck). -->
-    <string name="update_title">Pision %1$s متاح (الإصدار الحالي %2$s)</string>
+    <string name="update_title">iDroid %1$s متاح (الإصدار الحالي %2$s)</string>
     <string name="update_title_beta">الإصدار التجريبي %1$s متاح (الإصدار الحالي %2$s)</string>
     <string name="update_no_notes">لا توجد ملاحظات لهذا الإصدار.</string>
     <string name="update_download">تنزيل</string>

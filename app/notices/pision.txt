@@ -1,0 +1,16 @@
+== Pision
+Copyright (C) 2026 the iDroid authors and the Pision authors
+
+Pision is a changed version of iDroid. The changes, made since December 2026, bring visionOS and OpenXR to it, and give it another name, icon and application id.
+
+It is free software under the GNU General Public License, version 3 or (at your option) any later version, without any warranty. Its text is under "GNU General Public License" among the licenses.
+
+Pision is not made, tested or endorsed by the iDroid project, by Apple, or by PICO or ByteDance, and is not connected with them. It contains nothing of Apple's: visionOS is downloaded from Apple by whoever uses it, under Apple's license.
+
+== iDroid (https://github.com/tiann/iDroid)
+Copyright (C) 2026 the iDroid authors
+
+The kernel that stands in for Apple's (ikernel), the firmware's preparation (fwprep), the Android app and the programs inside the guest system come from iDroid. It is licensed under the GNU General Public License, version 3 or (at your option) any later version. As section 7(e) of that license allows, no rights are granted to the name "iDroid" and to the project's picture (TRADEMARKS.md in the source).
+
+== The Android robot
+The Android robot is reproduced or modified from work created and shared by Google and used according to terms described in the Creative Commons 3.0 Attribution License (https://creativecommons.org/licenses/by/3.0/).

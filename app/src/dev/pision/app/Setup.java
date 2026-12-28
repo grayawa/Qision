@@ -72,6 +72,8 @@ final class Setup {
         if (!Kernel.hasFirmware(c)) return true;
         if (new File(Kernel.home(c), "setup-by-script").exists()) return false;
         if (needsMacGuide(c)) return true;
+        // Pision: visionOS opens at once where it is installed; there is nothing to go through first.
+        if (Device.current(c) == Device.VISION) return phantom(c) == Phantom.ON;
         return !prefs(c).getBoolean(DONE, false) || phantom(c) == Phantom.ON;
     }
 
@@ -276,11 +278,14 @@ final class Setup {
         }
     }
 
+    /** The one that switches the limit off where Android has the flag; on the PICO Space Pro it was enough. */
+    static final String PHANTOM_ADB_SETTING = "adb shell settings put global settings_enable_monitor_phantom_procs false";
+
     /** What the user runs on a computer to lift the limit (scripts/demo.sh does the same). */
     static final String PHANTOM_ADB_COMMANDS =
             "adb shell device_config set_sync_disabled_for_tests persistent\n"
             + "adb shell device_config put activity_manager max_phantom_processes 2147483647\n"
-            + "adb shell settings put global settings_enable_monitor_phantom_procs false";
+            + PHANTOM_ADB_SETTING;
 
     /** Developer options are on (the switch to lift the limit is among them). */
     static boolean developerOptions(Context c) {

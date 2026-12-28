@@ -46,6 +46,8 @@ final class AudioLink {
     private static final int DEFAULT_HAL_MS = 25;
     /** Retry cadence for a denied/delayed focus request that got no callback. */
     private static final long FOCUS_RETRY_MS = 1000;
+    /** How often a playing burst logs its latency and underruns (and once when it ends). */
+    private static final long STATS_MS = 5000;
 
     /** Told on the link's own threads; BackgroundService listens while it holds the link. */
     interface Listener {
@@ -63,6 +65,7 @@ final class AudioLink {
     private Thread thread;
     private android.content.Context app;
     private volatile int latencyMs;
+    private AudioQuietStart quiet;  // null: every sound is heard from its first sample on
 
     // The guest's speaker stream is a media playback like any other: it must join Android's
     // audio focus arbitration, otherwise guest sound and Android sound play over each other
@@ -238,6 +241,16 @@ final class AudioLink {
     /** The socket a system serves the speaker on, beside the device's root (--audio-socket). */
     static File socketPath(android.content.Context c) {
         return new File(Kernel.home(c), "audio.sock");
+    }
+
+    /** Before start(): the sound of a system that still starts is not heard. */
+    synchronized void setQuietStart(AudioQuietStart quiet) {
+        this.quiet = quiet;
+    }
+
+    /** Android's say (the focus) and the quiet start's. */
+    private float gain(long nowMs) {
+        return quiet == null ? focusGain : focusGain * quiet.gain(nowMs);
     }
 
     synchronized void start(android.content.Context app, File path) {
@@ -454,6 +467,7 @@ final class AudioLink {
                 if (Build.VERSION.SDK_INT >= 31) track.setStartThresholdInFrames(target);
                 // Reset retry backoff only after format validation and AudioTrack init succeed.
                 attempt = 0;
+                if (quiet != null) quiet.onLink(android.os.SystemClock.uptimeMillis());
                 int maxLagBytes = Math.max(bufBytes, rate * MAX_LAG_MS / 1000 * frame);
                 int keepBytes = (target + rate * 15 / 1000) * frame;
                 byte[] buf = new byte[Math.max(frame, rate / 100 * frame)];  // up to 10 ms per read
@@ -473,13 +487,20 @@ final class AudioLink {
                 long drainDeadline = 0;
                 int halLatencyMs = DEFAULT_HAL_MS;
                 AudioIdlePolicy idlePolicy = new AudioIdlePolicy();
+                Log.i(TAG, "speaker: " + rate + " Hz, " + channels + " channels, " + bits + " bits; track "
+                        + track.getSampleRate() + " Hz, " + bufFrames + " frames, target " + target
+                        + (systemAudioEffects() ? ", normal mixer" : ", low latency"));
+                long statsAt = 0;
+                long burstAt = 0;
+                int burstUnderruns = 0;
+                int burstLatency = 0;
                 while (running) {
                     // A denied request has no callback: retry on a slow cadence, but only
                     // while there is real guest audio to play (never while idle).
                     if (trackActive) retryFocusIfNeeded();
                     // Apply focus gain once per cycle (only on change). Duck/silence never
                     // stops the reader: the socket keeps draining so the guest never stalls.
-                    float gain = focusGain;
+                    float gain = gain(android.os.SystemClock.uptimeMillis());
                     if (gain != appliedGain) {
                         try {
                             track.setVolume(gain);
@@ -565,6 +586,7 @@ final class AudioLink {
                                     continue;
                                 }
                             }
+                            stats(track, "ended", burstAt, burstUnderruns, written, rate, playing, burstLatency);
                             track.stop();
                             if (rateAdjustable && playing != rate) {
                                 track.setPlaybackRate(rate);
@@ -598,6 +620,7 @@ final class AudioLink {
                     long realNow = android.os.SystemClock.uptimeMillis();
                     boolean wasHolding = idlePolicy.isHolding();
                     idlePolicy.onRealAudio(realNow);
+                    if (wasHolding && quiet != null) quiet.onGap(realNow);
                     if (drainDeadline != 0 || wasHolding) {
                         drainDeadline = 0;
                         if (trackActive) s.setSoTimeout(IDLE_MS);
@@ -612,7 +635,7 @@ final class AudioLink {
                         // Apply the just-granted gain BEFORE play(), so a synchronous grant
                         // is never heard at full volume for one buffer. A denied request
                         // leaves gain at 0 and the frames are written but inaudible.
-                        float startGain = focusGain;
+                        float startGain = gain(realNow);
                         try { track.setVolume(startGain); } catch (IllegalStateException e) { return; }
                         appliedGain = startGain;
                         lastHead = track.getPlaybackHeadPosition();
@@ -626,6 +649,8 @@ final class AudioLink {
                         latencyMs = clampSyncMs(halLatencyMs + target * 1000 / rate);
                         track.play();
                         trackActive = true;
+                        burstAt = statsAt = android.os.SystemClock.uptimeMillis();
+                        burstUnderruns = underruns(track);
                         int w = writeFully(track, pcm, buf, usable);
                         written += w / frame;
                         realEndFrame = written;
@@ -643,6 +668,7 @@ final class AudioLink {
                         if (joined != 0) catchUp.blend(joined, ahead <= 0);
                         if (ahead <= 0) {
                             // Underrun after a host stall: re-prime a short jitter cushion.
+                            if (quiet != null) quiet.onGap(realNow);
                             int cw = writeFully(track, pcm, cushion, cushion.length);
                             written += cw / frame;
                             ahead = cw / frame;
@@ -675,6 +701,11 @@ final class AudioLink {
                         } else {
                             latencyMs = clampSyncMs(halLatencyMs + queuedMs);
                         }
+                        burstLatency = latencyMs;
+                        if (realNow - statsAt >= STATS_MS) {
+                            statsAt = realNow;
+                            stats(track, "playing", burstAt, burstUnderruns, written, rate, playing, burstLatency);
+                        }
                     }
                     if (rem > 0) System.arraycopy(buf, usable, buf, 0, rem);
                     carry = rem;
@@ -701,6 +732,23 @@ final class AudioLink {
                 return;
             }
         }
+    }
+
+    /** Android's underrun count for the track (frames the mixer found missing), or -1. */
+    private static int underruns(AudioTrack track) {
+        return Build.VERSION.SDK_INT >= 24 ? track.getUnderrunCount() : -1;
+    }
+
+    /**
+     * One line for checks on a device without listening (scripts, dumpsys beside it): how long
+     * the burst has played, the latency measured to the speaker, the track's underruns during
+     * the burst and the playback rate the drift compensation has settled on.
+     */
+    private static void stats(AudioTrack track, String what, long burstAt, int underrunsAtStart, long written, int rate, int playing, int latency) {
+        int now = underruns(track);
+        Log.i(TAG, "speaker " + what + ": " + (android.os.SystemClock.uptimeMillis() - burstAt) + " ms, "
+                + written * 1000L / rate + " ms written, latency " + latency + " ms, underruns "
+                + (now < 0 ? "?" : String.valueOf(now - underrunsAtStart)) + ", rate " + playing);
     }
 
     private static int writeFully(AudioTrack track, ByteBuffer pcm, byte[] samples, int length) throws IOException {

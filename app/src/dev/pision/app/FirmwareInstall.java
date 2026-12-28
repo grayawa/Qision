@@ -59,6 +59,8 @@ final class FirmwareInstall {
     private final Uri local;
     private volatile Process process;
     private volatile boolean stopped;
+    private volatile boolean held;  // hold's
+    private long heldAt;
 
     FirmwareInstall(Context c) {
         this(c, null);
@@ -97,6 +99,31 @@ final class FirmwareInstall {
         stopped = true;
         Process p = process;
         if (p != null) p.destroyForcibly();
+    }
+
+    /**
+     * Pision: the install stands still, or goes on, where it is; nothing of it is lost while the app lives. False where
+     * Android's Process does not say its number.
+     */
+    synchronized boolean hold(boolean on) {
+        Process p = process;
+        java.util.regex.Matcher pid = java.util.regex.Pattern.compile("pid=(\\d+)").matcher(String.valueOf(p));
+        if (p == null || !p.isAlive() || !pid.find()) return false;
+        if (on == held) return true;
+        try {
+            Os.kill(Integer.parseInt(pid.group(1)), on ? OsConstants.SIGSTOP : OsConstants.SIGCONT);
+        } catch (android.system.ErrnoException e) {
+            Log.w(TAG, "the install cannot be paused", e);
+            return false;
+        }
+        if (on) heldAt = System.nanoTime();
+        else status.startedAt += System.nanoTime() - heldAt;  // for the time that is left
+        held = on;
+        return true;
+    }
+
+    boolean held() {
+        return held;
     }
 
     /** Runs the install to its end; returns whether the root is in place. */
@@ -162,13 +189,17 @@ final class FirmwareInstall {
             GuestFiles.cancelAppCryptexBackfill(root);
             if (root.exists() && !deleteTree(root)) throw new IOException("cannot remove the old " + root);
             if (!staging.renameTo(root)) throw new IOException("cannot rename " + staging);
+            if (device == Device.VISION) VisionStore.installed(context, root, device.build);  // Pision
             status.done = total();
             status.phase = Phase.DONE;
             Log.i(TAG, "firmware installed");
             return true;
         } catch (IOException | InterruptedException | RuntimeException e) {
             Log.e(TAG, "firmware install failed (files/fwprep.log)", e);
-            String message = stopped ? null : integrityError(device, lastError);
+            String message = stopped ? null : wrongFile(lastError)  // Pision
+                    ? context.getString(R.string.install_wrong_local, device.system, device.version, device.build, device.name)
+                    : lostFile(local != null, process != null, lastError) ? context.getString(R.string.install_lost_local)
+                    : integrityError(device, lastError);
             status.error = message != null ? message : context.getString(R.string.install_failed, e.getMessage());
             status.phase = stopped ? Phase.IDLE : Phase.FAILED;
             return false;
@@ -186,6 +217,21 @@ final class FirmwareInstall {
             // fails: free it, or the guide's storage check counts it against the retry.
             if (status.phase != Phase.DONE) deleteTree(staging);
         }
+    }
+
+    /** Pision: fwprep's words for a picked file that is not the device's firmware (tools/fwprep/localipsw.go). */
+    static final String WRONG_FILE = "not this device's IPSW";
+
+    static boolean wrongFile(String error) {
+        return error != null && error.contains(WRONG_FILE);
+    }
+
+    /** And for one that was there and cannot be read any more. */
+    static final String LOST_FILE = "the IPSW cannot be read any more";
+
+    /** Also a file that could not be opened, or not be read in place, before fwprep had started. */
+    static boolean lostFile(boolean local, boolean began, String error) {
+        return local && (!began || error != null && error.contains(LOST_FILE));
     }
 
     private String integrityError(Device device, String error) {

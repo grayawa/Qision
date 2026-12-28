@@ -147,7 +147,7 @@
 
     <string name="notification_channel">Firmware-Download</string>
     <string name="notification_title">iOS-Firmware wird heruntergeladen</string>
-    <!-- Installing an IPA file shared to Pision or opened with it (InstallActivity, Installer). -->
+    <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">IPA installieren</string>
     <string name="ipa_pick_detail">Wähle eine lokale .ipa- oder .tipa-Datei zur Installation in %1$s</string>
     <string name="share_install">Pision Assistant</string>
@@ -163,7 +163,7 @@
     <string name="helper_install_pad">Pision Assistant installieren, um geteilte IPA- und TIPA-Dateien auf dem iPad zu öffnen?</string>
     <string name="helper_remove_pad">Pision Assistant und seine iPad-Teilen-Erweiterung deinstallieren?</string>
     <string name="helper_unavailable">Diese Version enthält Pision Assistant nicht.</string>
-    <string name="helper_install_confirm">Pision Assistant in iOS installieren? Es ersetzt Pision Clip.</string>
+    <string name="helper_install_confirm">Pision Assistant in iOS installieren? Es ersetzt iDroid Clip.</string>
     <string name="helper_remove_confirm">Pision Assistant deinstallieren? Dadurch entfallen Zwischenablage-Übertragungen und die iOS-Teilen-Erweiterung.</string>
     <string name="helper_install">Installieren</string>
     <string name="helper_update">Assistant aktualisieren</string>
@@ -331,7 +331,7 @@
     <string name="about_source">Quellcode</string>
     <string name="about_releases">Alle Releases</string>
     <string name="about_firmware">Die iOS-Firmware ist Apples Software, heruntergeladen von Apples Servern und unter Apples Lizenz verwendet; Pision enthält nichts davon. Pision ist weder mit Apple noch mit Google verbunden.</string>
-    <string name="about_trademark">Der Name Pision und sein Bild gehören dem Projekt: Die Lizenz des Codes gewährt keine Rechte daran (TRADEMARKS.md im Quellcode).</string>
+    <string name="about_trademark">Pision ist ein unabhängiges Projekt auf der Grundlage von iDroid. Der Name iDroid und sein Bild gehören dem Projekt iDroid, und die Lizenz des Codes gewährt keine Rechte daran (TRADEMARKS.md im Quellcode).</string>
     <string name="licenses_body">Pision ist freie Software: Du darfst es unter der GNU General Public License, Version 3 oder (nach deiner Wahl) jeder späteren Version, weitergeben und ändern. Es kommt ohne Gewährleistung.</string>
     <string name="licenses_gpl">GNU General Public License</string>
     <string name="licenses_notices">Hinweise zu den Bestandteilen</string>
@@ -340,7 +340,7 @@
     <string name="licenses_missing">Diese Version enthält %1$s nicht.</string>
 
     <!-- New versions (UpdateCheck). -->
-    <string name="update_title">Pision %1$s ist verfügbar (dies ist %2$s)</string>
+    <string name="update_title">iDroid %1$s ist verfügbar (dies ist %2$s)</string>
     <string name="update_title_beta">Beta-Build %1$s ist verfügbar (dies ist %2$s)</string>
     <string name="update_no_notes">Diese Version hat keine Hinweise.</string>
     <string name="update_download">Herunterladen</string>

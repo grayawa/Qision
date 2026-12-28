@@ -1,0 +1,19 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="xr_home_hold">按住回到正前方</string>
+    <string name="xr_home_ahead">请抬头看前方</string>
+    <string name="xr_immersion">沉浸感</string>
+    <string name="xr_leave">退出 Pision</string>
+    <string name="xr_leave_hold">捏住不放即可退出</string>
+    <string name="xr_room">在 visionOS 背后显示房间</string>
+    <string name="xr_room_detail">关闭后，窗口周围全黑，visionOS 正在启动或没有响应时也一样。无论走到哪里都保持全黑，安全边界由头显自己显示。只有头显找不到你头部的位置时，才会让你看到房间。下次打开 Pision 时生效。</string>
+    <string name="xr_fast">每秒 90 帧</string>
+    <string name="xr_fast_detail">GPU 负担更大，在沉浸式环境里开几个窗口时可能比 60 帧更慢。下次启动 visionOS 时生效。</string>
+    <string name="xr_silent">visionOS 没有响应</string>
+    <string name="xr_silent_detail">它恢复响应后，画面会自己回来。如果一直不恢复，visionOS 会自动重新启动。想离开时，看着下面的按钮，捏住不放。</string>
+    <string name="xr_again">visionOS 没有响应，正在重新启动</string>
+    <string name="xr_lost">头显找不到自己的位置</string>
+    <string name="xr_lost_detail">请在光线充足的房间里慢慢环顾四周。头显一确定你头部的位置，画面就会回来。</string>
+    <string name="xr_unavailable">这台头显的 OpenXR 运行时没有启动。</string>
+    <string name="xr_needs_gpu">visionOS 需要 GPU 渲染。</string>
+</resources>

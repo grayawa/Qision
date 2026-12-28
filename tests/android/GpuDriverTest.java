@@ -365,16 +365,29 @@ public class GpuDriverTest {
         Files.createDirectories(new File(rt, "g1").toPath());
         Files.createDirectories(mesa.toPath());
         Files.write(blob.toPath(), new byte[] { 42 });
+        File files = new File(rt, "driver-pipelines/g1/groups/ab/abcd");  // the same data in files
+        Files.createDirectories(files.getParentFile().toPath());
+        Files.write(files.toPath(), new byte[] { 43 });
+        Files.createDirectories(new File(rt, "g1/driver-pipelines").toPath());
         Files.createFile(new File(rt, name + ".tmp").toPath());
         Files.createFile(new File(rt, "g1/" + name).toPath());
         Files.createFile(new File(mesa, name).toPath());
         Files.createDirectory(new File(rt, name.replace('1', '2')).toPath());
         if (File.separatorChar == '/')
             Files.createSymbolicLink(new File(rt, name.replace('1', '3')).toPath(), blob.toPath());
+        Files.createDirectories(records.toPath());
+        List<String> exclusions = Arrays.asList("quarantine", "suspects", "current");
+        for (String file : exclusions) Files.createFile(new File(records, file).toPath());
+        Gpu.updateCaches(home, marker, Arrays.asList(old, key), now, key);
+        for (String file : exclusions)
+            if (!new File(records, file).exists()) throw new AssertionError("same GPU key lost " + file);
         Gpu.updateCaches(home, marker, Arrays.asList(old, key), now, "changed");
+        for (String file : exclusions)
+            if (new File(records, file).exists()) throw new AssertionError("new GPU key inherited " + file);
         if (!Arrays.equals(Files.readAllBytes(blob.toPath()), new byte[] { 42 })
-                || rt.list().length != 1 || mesa.exists() || !force.isFile())
-            throw new AssertionError("only regular top-level driver blobs survive a GPU update");
+                || !Arrays.equals(Files.readAllBytes(files.toPath()), new byte[] { 43 })
+                || rt.list().length != 2 || mesa.exists() || !force.isFile())
+            throw new AssertionError("only regular top-level driver blobs and the driver's files survive a GPU update");
         for (List<String> previous : Arrays.asList(Arrays.asList(old + "-ota", key),
                 Arrays.asList("v1|old.apk|1:2|3:4|5:6|system", key), Arrays.asList("broken", key),
                 Arrays.asList(old, "truncated"))) {

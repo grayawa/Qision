@@ -148,7 +148,7 @@
 
     <string name="notification_channel">Muat turun perisian tegar</string>
     <string name="notification_title">Memuat turun perisian tegar iOS</string>
-    <!-- Installing an IPA file shared to Pision or opened with it (InstallActivity, Installer). -->
+    <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Pasang IPA</string>
     <string name="ipa_pick_detail">Pilih fail .ipa atau .tipa tempatan untuk dipasang dalam %1$s</string>
     <string name="share_install">Pision Assistant</string>
@@ -164,7 +164,7 @@
     <string name="helper_install_pad">Pasang Pision Assistant untuk membuka fail IPA dan TIPA yang dikongsi pada iPad?</string>
     <string name="helper_remove_pad">Nyahpasang Pision Assistant dan sambungan kongsi iPad-nya?</string>
     <string name="helper_unavailable">Binaan ini tidak menyertakan Pision Assistant.</string>
-    <string name="helper_install_confirm">Pasang Pision Assistant dalam iOS? Ia menggantikan Pision Clip.</string>
+    <string name="helper_install_confirm">Pasang Pision Assistant dalam iOS? Ia menggantikan iDroid Clip.</string>
     <string name="helper_remove_confirm">Nyahpasang Pision Assistant? Ini mengalih keluar pemindahan papan keratan dan sambungan kongsi iOS.</string>
     <string name="helper_install">Pasang</string>
     <string name="helper_update">Kemas kini pembantu</string>
@@ -345,7 +345,6 @@
     <string name="about_source">Kod sumber</string>
     <string name="about_releases">Semua keluaran</string>
     <string name="about_firmware">Perisian tegar iOS ialah perisian Apple, dimuat turun dari pelayan Apple dan digunakan di bawah lesen Apple; Pision tidak mengandungi apa-apa daripadanya. Pision tidak bersekutu dengan Apple atau Google.</string>
-    <string name="about_trademark">Nama Pision dan gambarnya adalah milik projek: lesen kod tidak memberikan sebarang hak ke atasnya (TRADEMARKS.md dalam sumber).</string>
     <string name="licenses_body">Pision ialah perisian bebas: anda boleh mengedarkannya semula dan mengubahnya di bawah Lesen Awam Am GNU, versi 3 atau (mengikut pilihan anda) mana-mana versi yang lebih baharu. Ia datang tanpa sebarang waranti.</string>
     <string name="licenses_gpl">Lesen Awam Am GNU</string>
     <string name="licenses_notices">Notis bahagian</string>
@@ -354,7 +353,7 @@
     <string name="licenses_missing">Binaan ini tiada %1$s.</string>
 
     <!-- New versions (UpdateCheck). -->
-    <string name="update_title">Pision %1$s tersedia (ini ialah %2$s)</string>
+    <string name="update_title">iDroid %1$s tersedia (ini ialah %2$s)</string>
     <string name="update_title_beta">Binaan beta %1$s tersedia (ini ialah %2$s)</string>
     <string name="update_no_notes">Keluaran ini tiada nota.</string>
     <string name="update_download">Muat turun</string>

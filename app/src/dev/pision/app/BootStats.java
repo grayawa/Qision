@@ -55,7 +55,8 @@ final class BootStats {
     // values take. The input-device options (--keyboard, --mouse, --gamepad) take six values.
     static int optionWidth(String arg) {
         if ("--keyboard".equals(arg) || "--mouse".equals(arg) || "--gamepad".equals(arg)) return 7;
-        if ("--direct-lookup".equals(arg) || "--carplay-bluetooth".equals(arg) || "--carplay".equals(arg)) return 1;
+        if ("--direct-lookup".equals(arg) || "--carplay-bluetooth".equals(arg) || "--carplay".equals(arg)
+                || "--no-memory-notes".equals(arg)) return 1;
         return "--no-qos-nice".equals(arg) || "--sileo".equals(arg)
                 || "--tweaks".equals(arg) || decoderFlag(arg) || "--pacga-trap".equals(arg)
                 || "--home-cores".equals(arg) || "--adaptive-phase".equals(arg)
@@ -121,7 +122,7 @@ final class BootStats {
         while (i < n && spec.charAt(i) >= '0' && spec.charAt(i) <= '9') {
             h = Math.min(1_000_001, h * 10 + (spec.charAt(i++) - '0'));
         }
-        if (i == start || w < 320 || w > 4096 || h < 320 || h > 4096) return null;
+        if (i == start || w < 320 || w > 8192 || h < 320 || h > 4096) return null;
         long ppi = 0;
         if (i < n && spec.charAt(i) == '@') {
             i++;

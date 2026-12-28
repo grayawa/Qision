@@ -161,7 +161,7 @@
     <string name="helper_install_pad">I-install ang Pision Assistant upang buksan ang mga ibinahaging IPA at TIPA file sa iPad?</string>
     <string name="helper_remove_pad">I-uninstall ang Pision Assistant at ang iPad share extension nito?</string>
     <string name="helper_unavailable">Hindi kasama sa build na ito ang Pision Assistant.</string>
-    <string name="helper_install_confirm">I-install ang Pision Assistant sa iOS? Pinapalitan nito ang Pision Clip.</string>
+    <string name="helper_install_confirm">I-install ang Pision Assistant sa iOS? Pinapalitan nito ang iDroid Clip.</string>
     <string name="helper_remove_confirm">I-uninstall ang Pision Assistant? Tinatanggal nito ang paglilipat ng clipboard at ang iOS share extension.</string>
     <string name="helper_install">I-install</string>
     <string name="helper_update">I-update ang assistant</string>
@@ -340,7 +340,6 @@
     <string name="about_source">Source code</string>
     <string name="about_releases">Lahat ng release</string>
     <string name="about_firmware">Ang firmware ng iOS ay software ng Apple, na dina-download mula sa mga server ng Apple at ginagamit sa ilalim ng lisensya ng Apple; walang laman nito ang Pision. Hindi kaakibat ang Pision sa Apple o Google.</string>
-    <string name="about_trademark">Ang pangalang Pision at ang larawan nito ay pag-aari ng proyekto: hindi nagbibigay ng karapatan sa mga ito ang lisensya ng code (TRADEMARKS.md sa source).</string>
     <string name="licenses_body">Ang Pision ay libreng software: maaari mo itong ipasa at baguhin sa ilalim ng GNU General Public License, bersyon 3 o (sa iyong opsyon) anumang mas bagong bersyon. Walang kasamang warranty ito.</string>
     <string name="licenses_gpl">GNU General Public License</string>
     <string name="licenses_notices">Mga abiso ng mga bahagi</string>
@@ -348,7 +347,7 @@
     <string name="licenses_robot">Ang Android robot (Google)</string>
     <string name="licenses_missing">Walang %1$s ang build na ito.</string>
 
-    <string name="update_title">Magagamit na ang Pision %1$s (ito ay %2$s)</string>
+    <string name="update_title">Magagamit na ang iDroid %1$s (ito ay %2$s)</string>
     <string name="update_title_beta">Magagamit na ang beta build %1$s (ito ay %2$s)</string>
     <string name="update_no_notes">Walang tala ang release na ito.</string>
     <string name="update_download">I-download</string>

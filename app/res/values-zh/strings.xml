@@ -145,7 +145,7 @@
 
     <string name="notification_channel">固件下载</string>
     <string name="notification_title">正在下载 iOS 固件</string>
-    <!-- 安装分享给 Pision 或用它打开的 IPA 文件（InstallActivity、Installer）。 -->
+    <!-- 安装分享给 iDroid 或用它打开的 IPA 文件（InstallActivity、Installer）。 -->
     <string name="ipa_pick">安装 IPA</string>
     <string name="ipa_pick_detail">从安卓本地选择 .ipa 或 .tipa 文件并安装到 %1$s</string>
     <string name="share_install">Pision 助手</string>
@@ -161,7 +161,7 @@
     <string name="helper_install_pad">在 iPad 中安装 Pision 助手，以便从分享菜单安装 IPA、TIPA 文件？</string>
     <string name="helper_remove_pad">是否卸载 Pision 助手及其 iPad 分享扩展？</string>
     <string name="helper_unavailable">此版本未包含 Pision 助手。</string>
-    <string name="helper_install_confirm">在 iOS 中安装 Pision 助手？助手会替代原有的 Pision Clip。</string>
+    <string name="helper_install_confirm">在 iOS 中安装 Pision 助手？助手会替代原有的 iDroid Clip。</string>
     <string name="helper_remove_confirm">是否卸载 Pision 助手？卸载后将无法从 iOS 分享安装包或传递剪贴板文字。</string>
     <string name="helper_install">安装</string>
     <string name="helper_update">更新助手</string>
@@ -343,12 +343,12 @@
     <string name="logs_collecting">正在收集日志…</string>
     <string name="logs_failed">收集日志失败：%1$s</string>
     <string name="settings_licenses">开源许可</string>
-    <string name="about_body">Pision 在一个 Android App 里运行 iPhone 的系统 iOS，直接跑在这台设备的处理器上。</string>
+    <string name="about_body">Pision 在一个 Android App 里运行 Apple Vision Pro 的系统 visionOS，直接跑在这台头显的处理器上。</string>
     <string name="about_site">网站</string>
     <string name="about_source">源代码</string>
     <string name="about_releases">所有版本</string>
-    <string name="about_firmware">iOS 固件是 Apple 的软件，从 Apple 的服务器下载，按 Apple 的许可协议使用；Pision 本身不含任何固件。Pision 与 Apple、Google 均无关联。</string>
-    <string name="about_trademark">Pision 的名称和图标属于本项目：代码的许可证不授予对它们的任何权利（见源代码中的 TRADEMARKS.md）。</string>
+    <string name="about_firmware">visionOS 固件是 Apple 的软件，从 Apple 的服务器下载，按 Apple 的许可协议使用；Pision 本身不含任何固件。Pision 与 Apple、PICO、字节跳动、Google 均无关联。</string>
+    <string name="about_trademark">Pision 是基于 iDroid 的独立项目。iDroid 的名称和图标属于 iDroid 项目，代码的许可证不授予对它们的任何权利（见源代码中的 TRADEMARKS.md）。</string>
     <string name="licenses_body">Pision 是自由软件：你可以按 GNU 通用公共许可证第 3 版或（由你选择）任何更新的版本分发和修改它。它不提供任何担保。</string>
     <string name="licenses_gpl">GNU 通用公共许可证</string>
     <string name="licenses_notices">各组件的许可声明</string>
@@ -356,7 +356,7 @@
     <string name="licenses_robot">Android 机器人（Google）</string>
     <string name="licenses_missing">这个版本没有 %1$s。</string>
 
-    <string name="update_title">Pision %1$s 已发布（当前 %2$s）</string>
+    <string name="update_title">iDroid %1$s 已发布（当前 %2$s）</string>
     <string name="update_title_beta">测试版 %1$s 已发布（当前 %2$s）</string>
     <string name="update_no_notes">这个版本没有更新说明。</string>
     <string name="update_download">下载</string>

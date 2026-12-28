@@ -12,8 +12,44 @@ public class GpuCacheKeyTest {
     }
 
     private static final String[] NOT_GPU = {
-        "libikernel.so", "libidroidpanel.so", "libidroidrelay.so", "libfwprep.so"
+        "libikernel.so", "libidroidpanel.so", "libidroidrelay.so", "libfwprep.so",
+        "libpisionxr.so", "libopenxr_loader.so"
     };
+
+    /** The other native libraries of a Pision package: gpu-host, its compiler, a driver and what loads it. */
+    private static final String[] GPU = {
+        "libgpuhost.so", "libreims_vgpu.so", "libreims_vgpu_compile.so", "libidroid_vulkan.so",
+        "libvulkan_freedreno.so", "libfile_redirect_hook.so", "libgsl_alloc_hook.so", "libhook_impl.so",
+        "libmain_hook.so"
+    };
+
+    /** A whole package, with one file changed at a time. */
+    private static void eachAlone(Path root) throws IOException {
+        Path libs = Files.createDirectory(root.resolve("all"));
+        File bundle = root.resolve("all-bundle").toFile(), host = libs.resolve("libgpuhost.so").toFile();
+        try {
+            for (String name : GPU) Files.write(libs.resolve(name), new byte[]{1});
+            for (String name : NOT_GPU) Files.write(libs.resolve(name), new byte[]{1});
+            Files.write(bundle.toPath(), new byte[]{1});
+            String key = GpuCacheKey.content(host, bundle, "os");
+            for (String name : NOT_GPU) {
+                Files.write(libs.resolve(name), new byte[]{2});
+                same(key, host, bundle, "os", name + " changed the key");
+                Files.write(libs.resolve(name), new byte[]{1});
+            }
+            for (String name : GPU) {
+                Files.write(libs.resolve(name), new byte[]{2});
+                different(key, host, bundle, "os");
+                Files.write(libs.resolve(name), new byte[]{1});
+            }
+            same(key, host, bundle, "os", "the key is not of the contents alone");
+        } finally {
+            for (String name : GPU) Files.deleteIfExists(libs.resolve(name));
+            for (String name : NOT_GPU) Files.deleteIfExists(libs.resolve(name));
+            Files.deleteIfExists(bundle.toPath());
+            Files.deleteIfExists(libs);
+        }
+    }
 
     private static void same(String key, File host, File bundle, String system, String what)
             throws IOException {
@@ -55,6 +91,7 @@ public class GpuCacheKeyTest {
                 GpuCacheKey.content(host, bundle, "os");
                 throw new AssertionError("missing bundle accepted");
             } catch (IOException expected) { }
+            eachAlone(root);
         } finally {
             Files.deleteIfExists(bundle.toPath());
             Files.deleteIfExists(compiler);

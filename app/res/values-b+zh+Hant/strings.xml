@@ -136,7 +136,7 @@
 
     <string name="notification_channel">韌體下載</string>
     <string name="notification_title">正在下載 iOS 韌體</string>
-    <!-- 安裝分享給 Pision 或用它開啟的 IPA 檔案（InstallActivity、Installer）。 -->
+    <!-- 安裝分享給 iDroid 或用它開啟的 IPA 檔案（InstallActivity、Installer）。 -->
     <string name="ipa_pick">安裝 IPA</string>
     <string name="ipa_pick_detail">從安卓本地選擇 .ipa 或 .tipa 檔案並安裝到 %1$s</string>
     <string name="share_install">Pision 助手</string>
@@ -152,7 +152,7 @@
     <string name="helper_install_pad">在 iPad 中安裝 Pision 助手，以便從分享選單安裝 IPA、TIPA 檔案？</string>
     <string name="helper_remove_pad">是否解除安裝 Pision 助手及其 iPad 分享擴充套件？</string>
     <string name="helper_unavailable">此版本未包含 Pision 助手。</string>
-    <string name="helper_install_confirm">在 iOS 中安裝 Pision 助手？助手會替代原有的 Pision Clip。</string>
+    <string name="helper_install_confirm">在 iOS 中安裝 Pision 助手？助手會替代原有的 iDroid Clip。</string>
     <string name="helper_remove_confirm">是否解除安裝 Pision 助手？解除安裝後將無法從 iOS 分享安裝包或傳遞剪貼簿文字。</string>
     <string name="helper_install">安裝</string>
     <string name="helper_update">更新助手</string>
@@ -284,7 +284,7 @@
     <string name="about_source">原始碼</string>
     <string name="about_releases">所有版本</string>
     <string name="about_firmware">iOS 韌體是 Apple 的軟體，從 Apple 的伺服器下載，按 Apple 的許可協議使用；Pision 本身不含任何韌體。Pision 與 Apple、Google 均無關聯。</string>
-    <string name="about_trademark">Pision 的名稱和圖示屬於本專案：程式碼的許可證不授予對它們的任何權利（見原始碼中的 TRADEMARKS.md）。</string>
+    <string name="about_trademark">Pision 是基於 iDroid 的獨立專案。iDroid 的名稱和圖示屬於 iDroid 專案，程式碼的許可證不授予對它們的任何權利（見原始碼中的 TRADEMARKS.md）。</string>
     <string name="licenses_body">Pision 是自由軟體：你可以按 GNU 通用公共許可證第 3 版或（由你選擇）任何更新的版本分發和修改它。它不提供任何擔保。</string>
     <string name="licenses_gpl">GNU 通用公共許可證</string>
     <string name="licenses_notices">各元件的許可宣告</string>
@@ -292,7 +292,7 @@
     <string name="licenses_robot">Android 機器人（Google）</string>
     <string name="licenses_missing">這個版本沒有 %1$s。</string>
 
-    <string name="update_title">Pision %1$s 已釋出（當前 %2$s）</string>
+    <string name="update_title">iDroid %1$s 已釋出（當前 %2$s）</string>
     <string name="update_title_beta">測試版 %1$s 已釋出（當前 %2$s）</string>
     <string name="update_no_notes">這個版本沒有更新說明。</string>
     <string name="update_download">下載</string>

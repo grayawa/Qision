@@ -25,4 +25,14 @@
     <string name="nav_pin">Pin screen (block Android gestures)</string>
     <string name="nav_unpin">Unpin screen</string>
     <string name="nav_pin_unavailable">Enable App Pinning in Android Security settings first</string>
+    <!-- Pision: visionOS's Home button and its start (XrButtons, XrWords), and the notice of its end (VisionEnded). -->
+    <string name="vision_home">Home View</string>
+    <string name="vision_boot">visionOS is starting</string>
+    <string name="vision_boot_detail">The first start after an installation or an update takes about 4 minutes. Keep the headset on. Later starts take less than one.</string>
+    <string name="vision_boot_minutes">The first start takes about 4 minutes. So far: %1$d min. Keep the headset on.</string>
+    <string name="vision_boot_long">This start takes longer than usual. Please wait: if visionOS is not there after 10 minutes, Pision ends it and says so.</string>
+    <string name="vision_boot_after_memory">Last time the headset ran out of memory and closed visionOS. If it happens again, close other apps first.</string>
+    <string name="vision_ended_channel">visionOS was closed</string>
+    <string name="vision_ended">The headset ran out of memory and closed visionOS</string>
+    <string name="vision_ended_detail">Tap to start it again. Closing other apps first helps. Unsaved work in its apps is lost.</string>
 </resources>

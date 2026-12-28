@@ -487,7 +487,7 @@ final class MotionSensors implements SensorEventListener {
             cm[17] = accDeg;
             if (!loggedFirstCompass) {
                 loggedFirstCompass = true;
-                Log.i("iDroid.MotionSensors", "compass motion active: heading=" + cm[16] + " acc=" + accDeg
+                Log.i("iDroid.MotionSensors", "compass motion active: acc=" + accDeg
                         + " cal=" + calLevel + " gyro=" + hasGyro);
             }
             long nanos = e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());

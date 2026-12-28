@@ -33,7 +33,7 @@ import java.util.Locale;
  * browser: Android installs it over this one (same signing key).
  *
  * With beta builds on (the settings' switch), the pre-release "beta" is asked as well: the
- * latest main, built at every change to it (.github/workflows/apk.yml), its version in
+ * latest main, built by iDroid's workflow at every change to it, its version in
  * the release's name. A beta build and a release are then put in the order they were built
  * (compareBuild), and the newer of the two is offered.
  *
@@ -42,10 +42,15 @@ import java.util.Locale;
  * Where the site's answer is not read, the API is asked all the same.
  */
 final class UpdateCheck {
+    /**
+     * Off in Pision: REPO is iDroid's, whose releases are not this app's (another application
+     * id and signing key). Neither a start nor the settings ask GitHub while this is false.
+     */
+    static final boolean ENABLED = false;
     static final String REPO = UpdateSite.REPO;
     // Gone to where the site's answer is not read: with a count of answers to an address.
     private static final String API = "https://api.github.com/repos/" + REPO + "/releases/";
-    static final String BETA_TAG = UpdateSite.BETA_TAG;  // the pre-release apk.yml keeps at the latest beta build
+    static final String BETA_TAG = UpdateSite.BETA_TAG;  // the pre-release iDroid keeps at the latest beta build
     private static final String PREFS = "update", SKIPPED = "skipped", LATER = "later-version", LATER_UNTIL = "later-until",
             BETA = "beta";
     private static final long LATER_FOR = 24 * 3600 * 1000L;
@@ -82,6 +87,7 @@ final class UpdateCheck {
 
     /** At a start of the app (an activity's onCreate): a newer release the user has not put off is offered. */
     static void onLaunch(Activity a) {
+        if (!ENABLED) return;
         showOn = new java.lang.ref.WeakReference<>(a);
         if (launched) {
             showPending();
@@ -118,6 +124,7 @@ final class UpdateCheck {
 
     /** Asks GitHub on a thread of its own; the answer comes on the main thread. */
     static void check(Context c, Result result) {
+        if (!ENABLED) return;
         final String current = currentVersion(c);
         final boolean chinese = AppLanguage.locale(c).getLanguage().equals("zh");
         final boolean beta = beta(c);

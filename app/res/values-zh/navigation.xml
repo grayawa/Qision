@@ -22,6 +22,16 @@
     <string name="nav_back">返回</string>
     <string name="nav_switcher">多任务</string>
     <string name="nav_output">安卓媒体输出</string>
+    <!-- Pision: visionOS's Home button and its start (XrButtons, XrWords), and the notice of its end (VisionEnded). -->
+    <string name="vision_home">主视图</string>
+    <string name="vision_boot">visionOS 正在启动</string>
+    <string name="vision_boot_detail">安装或更新后的第一次启动大约需要 4 分钟，请一直戴着头显。之后不到一分钟。</string>
+    <string name="vision_boot_minutes">第一次启动大约需要 4 分钟，已经过了 %1$d 分钟。请一直戴着头显。</string>
+    <string name="vision_boot_long">这次启动比平时久，请再等一会儿。如果 10 分钟后还没有好，Pision 会结束它并告诉你。</string>
+    <string name="vision_boot_after_memory">上次头显内存不足，visionOS 被关闭了。如果再次发生，请先关闭其他应用。</string>
+    <string name="vision_ended_channel">visionOS 已被关闭</string>
+    <string name="vision_ended">头显内存不足，visionOS 已被关闭</string>
+    <string name="vision_ended_detail">点按即可重新启动。先关闭其他应用会有帮助。visionOS 应用中未保存的内容已丢失。</string>
     <string name="nav_pin">固定屏幕（阻止安卓手势）</string>
     <string name="nav_unpin">取消固定屏幕</string>
     <string name="nav_pin_unavailable">请先在安卓的安全设置中开启“固定应用”</string>

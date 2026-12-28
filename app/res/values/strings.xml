@@ -147,7 +147,7 @@
 
     <string name="notification_channel">Firmware download</string>
     <string name="notification_title">Downloading the iOS firmware</string>
-    <!-- Installing an IPA file shared to Pision or opened with it (InstallActivity, Installer). -->
+    <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Install IPA</string>
     <string name="ipa_pick_detail">Choose a local .ipa or .tipa file to install in %1$s</string>
     <string name="share_install">Pision Assistant</string>
@@ -163,7 +163,7 @@
     <string name="helper_install_pad">Install Pision Assistant to open shared IPA and TIPA files on iPad?</string>
     <string name="helper_remove_pad">Uninstall Pision Assistant and its iPad share extension?</string>
     <string name="helper_unavailable">This build does not include Pision Assistant.</string>
-    <string name="helper_install_confirm">Install Pision Assistant in iOS? It replaces Pision Clip.</string>
+    <string name="helper_install_confirm">Install Pision Assistant in iOS? It replaces iDroid Clip.</string>
     <string name="helper_remove_confirm">Uninstall Pision Assistant? This removes clipboard transfers and the iOS share extension.</string>
     <string name="helper_install">Install</string>
     <string name="helper_update">Update assistant</string>
@@ -345,12 +345,12 @@
     <string name="logs_collecting">Collecting the logs…</string>
     <string name="logs_failed">Could not collect the logs: %1$s</string>
     <string name="settings_licenses">Licenses</string>
-    <string name="about_body">Pision runs the system of an iPhone, iOS, inside an Android app, directly on this device\'s processor.</string>
+    <string name="about_body">Pision runs visionOS, the system of Apple Vision Pro, inside an Android app, directly on this headset\'s processor.</string>
     <string name="about_site">Website</string>
     <string name="about_source">Source code</string>
     <string name="about_releases">All releases</string>
-    <string name="about_firmware">The iOS firmware is Apple\'s software, downloaded from Apple\'s servers and used under Apple\'s license; Pision contains none of it. Pision is not affiliated with Apple or Google.</string>
-    <string name="about_trademark">The name Pision and its picture are the project\'s: the license of the code grants no rights to them (TRADEMARKS.md in the source).</string>
+    <string name="about_firmware">The visionOS firmware is Apple\'s software, downloaded from Apple\'s servers and used under Apple\'s license; Pision contains none of it. Pision is not affiliated with Apple, PICO, ByteDance or Google.</string>
+    <string name="about_trademark">Pision is an independent project based on iDroid. The name iDroid and its picture belong to the iDroid project, and the license of the code grants no rights to them (TRADEMARKS.md in the source).</string>
     <string name="licenses_body">Pision is free software: you can pass it on and change it under the GNU General Public License, version 3 or (at your option) any later version. It comes with no warranty.</string>
     <string name="licenses_gpl">GNU General Public License</string>
     <string name="licenses_notices">Notices of the parts</string>
@@ -359,7 +359,7 @@
     <string name="licenses_missing">This build has no %1$s.</string>
 
     <!-- New versions (UpdateCheck). -->
-    <string name="update_title">Pision %1$s is available (this is %2$s)</string>
+    <string name="update_title">iDroid %1$s is available (this is %2$s)</string>
     <string name="update_title_beta">Beta build %1$s is available (this is %2$s)</string>
     <string name="update_no_notes">This release has no notes.</string>
     <string name="update_download">Download</string>

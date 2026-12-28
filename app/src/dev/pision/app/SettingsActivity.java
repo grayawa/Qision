@@ -46,7 +46,7 @@ import java.util.List;
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
-    private enum Page { MAIN, DEVICE, DISPLAY, CONTROLS, APPS, HARDWARE, LANGUAGE, SUPPORT, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
+    private enum Page { MAIN, WEARER, DEVICE, DISPLAY, CONTROLS, APPS, HARDWARE, LANGUAGE, SUPPORT, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
 
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
@@ -56,6 +56,21 @@ public final class SettingsActivity extends Activity {
     private static final String EXTRA_PAGE = "page";
     private static final String EXTRA_FOCUS = "focus";
     private static final String EXTRA_TEXT_ASSET = "text";
+
+    /** Pision: the few things a wearer comes here for, without the pages that are a developer's. */
+    static Intent wearers(android.content.Context c) {
+        return page(c, Page.WEARER);
+    }
+
+    /** Pision: the logs, from where something went wrong. */
+    static Intent logs(android.content.Context c) {
+        return page(c, Page.SUPPORT);
+    }
+
+    private static Intent page(android.content.Context c, Page p) {
+        return new Intent(c, SettingsActivity.class).putExtra(EXTRA_PAGE, p.name())
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);  // not the page left open there
+    }
 
     private Page page = Page.MAIN;
     private String homeQuery = "";
@@ -516,6 +531,7 @@ public final class SettingsActivity extends Activity {
         padZoomShown = null;
         switch (page) {
             case MAIN: main(); break;
+            case WEARER: wearer(); break;
             case DEVICE: device(); break;
             case DISPLAY: display(); break;
             case CONTROLS: controls(); break;
@@ -569,6 +585,33 @@ public final class SettingsActivity extends Activity {
             case MAC_DESKTOP: return current == Device.MAC;
             default: return true;
         }
+    }
+
+    /** Pision: the wearer's two switches: the room behind visionOS, where the headset can show it, and 90 pictures a second. */
+    private void picture() {
+        LinearLayout g = group(null);
+        if (VisionMode.roomPossible(this))
+            ui.switchRow(g, getString(R.string.xr_room), getString(R.string.xr_room_detail), VisionMode.room(this),
+                    (button, checked) -> VisionMode.setRoom(this, checked));
+        java.io.File home = Device.VISION.home(this);
+        ui.switchRow(g, getString(R.string.xr_fast), getString(R.string.xr_fast_detail), VisionMode.fastClock(home),
+                (button, checked) -> {
+                    if (!VisionMode.setFastClock(home, checked)) button.setChecked(!checked);
+                });
+    }
+
+    private void wearer() {
+        title.setText(R.string.settings_title);
+        LinearLayout g = group(null);
+        row(g, getString(R.string.wearer_logs), null, v -> go(Page.SUPPORT));
+        row(g, getString(R.string.settings_language), AppLanguage.summary(this), v -> go(Page.LANGUAGE));
+        row(g, getString(R.string.wearer_about), getString(R.string.settings_version, version()), v -> go(Page.ABOUT));
+        picture();
+        if (!deleting && Kernel.trash(this).exists())
+            finishDeleting(null);  // as on the first page
+        if (Device.VISION.installed(this))
+            row(group(null), getString(R.string.settings_delete_system), getString(R.string.settings_delete_system_detail),
+                    v -> deleteSystem());
     }
 
     /** The categories, a page each: a control has one home, on the page of what it is for. */
@@ -895,7 +938,7 @@ public final class SettingsActivity extends Activity {
 
         // DEVICE
         indexSetting(R.string.settings_device,
-                "system device switch ios ipados macos watchos tvos homeview 系统 设备 切换", Page.DEVICE,
+                "system device switch ios ipados macos watchos tvos homeview visionos 系统 设备 切换 头显", Page.DEVICE,
                 R.drawable.ic_ui_home_device, grey);
         indexSetting(R.string.settings_advanced,
                 "advanced serial download connection 高级 序列号 下载 连接", Page.DEVICE,
@@ -1579,6 +1622,7 @@ public final class SettingsActivity extends Activity {
             });
             ui.footer(islandGroup, getString(R.string.settings_dynamic_island_detail));
         }
+        if (Device.current(this) == Device.VISION) picture();  // Pision
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
         android.widget.Switch follow = WindowBrightness.controls(this, null, brightness);
@@ -1859,8 +1903,9 @@ public final class SettingsActivity extends Activity {
         title.setText(R.string.settings_cat_support);
         Device current = Device.current(this);
         LinearLayout g = group(null);
-        row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
-        logsDetail = ui.row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail),
+        if (current != Device.VISION)  // Pision: that form is iDroid's, and a fault here is none of theirs
+            row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
+        logsDetail = ui.row(g, getString(R.string.settings_logs), ui.words(getString(R.string.settings_logs_detail)).toString(),
                 R.string.settings_logs_help, v -> shareLogs());
         row(g, getString(R.string.logs_text), getString(R.string.logs_text_detail), v -> previewLogs());
         if (collecting || logsFinished) applyLogsResult(logsDetail);
@@ -1883,7 +1928,7 @@ public final class SettingsActivity extends Activity {
     private void chooseLanguage() {
         String[] labels = AppLanguage.labels(this);
         ui.choose(getString(R.string.settings_language), labels, AppLanguage.selected(this), which -> {
-            AppLanguage.save(this, AppLanguage.TAGS[which]);
+            AppLanguage.save(this, AppLanguage.OFFERED[which]);
             IosFiles.rootsChanged(this);
             recreate();
         });
@@ -2368,6 +2413,8 @@ public final class SettingsActivity extends Activity {
                         boolean moved;
                         try {
                             moved = Installer.between(() -> Kernel.deleteSystem(app, d));
+                            Kernel.EndListener shows = Kernel.onEnd;  // Pision: what showed it in space closes
+                            if (now && d == Device.VISION && shows != null) shows.onEnd(false);
                         } catch (Exception e) {
                             android.util.Log.e("iDroid", "cannot delete the system of " + d.name, e);
                             moved = false;
@@ -3167,35 +3214,37 @@ public final class SettingsActivity extends Activity {
         ImageView icon = new ImageView(this);
         icon.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
         head.addView(icon, new LinearLayout.LayoutParams(dp(88), dp(88)));
-        TextView name = label(head, "iDroid", 24, WHITE);
+        TextView name = label(head, "Pision", 24, WHITE);
         name.setTypeface(Typeface.DEFAULT_BOLD);
         name.setPadding(0, dp(10), 0, 0);
         name.setGravity(Gravity.CENTER_HORIZONTAL);
         label(head, getString(R.string.settings_version, version()), 14, GREY).setGravity(Gravity.CENTER_HORIZONTAL);
         body.addView(head);
 
-        LinearLayout g = group(null);
-        updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
-        if (checking || updateFinished) applyUpdateResult(updateDetail);
-        ui.switchRow(g, getString(R.string.settings_beta), getString(R.string.settings_beta_detail), UpdateCheck.beta(this),
-                (button, checked) -> {
-                    UpdateCheck.setBeta(this, checked);
-                    if (checked) {
-                        button.post(this::checkUpdate);  // what turning it on is for
-                    } else {
-                        clearUpdateResult();
-                        if (updateDetail != null) {
-                            updateDetail.setText(getString(R.string.settings_version, version()));
-                            updateDetail.setTextColor(GREY);
+        LinearLayout g;
+        if (UpdateCheck.ENABLED) {  // the update check's row and the beta switch only where there is a check
+            g = group(null);
+            updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
+            if (checking || updateFinished) applyUpdateResult(updateDetail);
+            ui.switchRow(g, getString(R.string.settings_beta), getString(R.string.settings_beta_detail), UpdateCheck.beta(this),
+                    (button, checked) -> {
+                        UpdateCheck.setBeta(this, checked);
+                        if (checked) {
+                            button.post(this::checkUpdate);  // what turning it on is for
+                        } else {
+                            clearUpdateResult();
+                            if (updateDetail != null) {
+                                updateDetail.setText(getString(R.string.settings_version, version()));
+                                updateDetail.setTextColor(GREY);
+                            }
                         }
-                    }
-                });
-        ui.footer(g, getString(R.string.settings_beta_note));
+                    });
+            ui.footer(g, getString(R.string.settings_beta_note));
+        }
         paragraph(getString(R.string.about_body));
         g = group(null);
-        row(g, getString(R.string.about_site), "idroid.run", v -> UpdateCheck.open(this, SITE));
-        row(g, getString(R.string.about_source), "github.com/" + UpdateCheck.REPO, v -> UpdateCheck.open(this, SOURCE));
-        row(g, getString(R.string.about_releases), null, v -> UpdateCheck.open(this, SOURCE + "/releases"));
+        // Pision: iDroid's page and releases are not this app's, so only what it is based on.
+        row(g, "iDroid", "github.com/" + UpdateCheck.REPO, v -> UpdateCheck.open(this, SOURCE));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
         paragraph(getString(R.string.about_firmware));
         paragraph(getString(R.string.about_trademark));
@@ -3230,9 +3279,27 @@ public final class SettingsActivity extends Activity {
         go(Page.TEXT);
     }
 
+    /** The parts of the notices, each a page: together they are too long for one. "NOTICES.txt#3" is the third. */
+    private static String[] parts(String notices) {
+        return notices.split("(?m)^(?=== )");
+    }
+
     private void text() {
+        int part = textAsset.indexOf('#');
+        if (part < 0 && !"LICENSE".equals(textAsset)) {
+            title.setText(R.string.licenses_notices);
+            LinearLayout g = group(null);
+            String[] parts = parts(readAsset(textAsset));
+            for (int i = 0; i < parts.length; i++) {
+                if (!parts[i].startsWith("== ")) continue;
+                String of = textAsset + "#" + i;
+                row(g, parts[i].substring(3, (parts[i] + "\n").indexOf('\n')), null, v -> showText(of));
+            }
+            return;
+        }
         title.setText("LICENSE".equals(textAsset) ? R.string.licenses_gpl : R.string.licenses_notices);
-        TextView t = label(body, reflow(readAsset(textAsset)), 13, WHITE);
+        TextView t = label(body, reflow(part < 0 ? readAsset(textAsset)
+                : parts(readAsset(textAsset.substring(0, part)))[Integer.parseInt(textAsset.substring(part + 1))]), 13, WHITE);
         t.setTextIsSelectable(true);
     }
 
@@ -3421,7 +3488,7 @@ public final class SettingsActivity extends Activity {
                     clearLogsResult();
                     SettingsActivity target = activeInstance();
                     if (target != null && target.page == Page.SUPPORT && target.logsDetail != null) {
-                        target.logsDetail.setText(R.string.settings_logs_detail);
+                        target.logsDetail.setText(target.ui.words(target.getString(R.string.settings_logs_detail)));
                         target.logsDetail.setTextColor(target.GREY);
                     }
                     return;
@@ -3445,7 +3512,7 @@ public final class SettingsActivity extends Activity {
         String model = Device.current(this).model;
         if (collecting) {
             if (collectingModel != null && !model.equals(collectingModel)) {
-                detail.setText(R.string.settings_logs_detail);
+                detail.setText(ui.words(getString(R.string.settings_logs_detail)));
                 detail.setTextColor(GREY);
                 return;
             }
@@ -3455,11 +3522,11 @@ public final class SettingsActivity extends Activity {
         }
         if (!logsFinished || !model.equals(logsFinishModel)) {
             clearLogsResult();
-            detail.setText(R.string.settings_logs_detail);
+            detail.setText(ui.words(getString(R.string.settings_logs_detail)));
             detail.setTextColor(GREY);
             return;
         }
-        detail.setText(logsFinishOk ? getString(R.string.settings_logs_detail)
+        detail.setText(logsFinishOk ? ui.words(getString(R.string.settings_logs_detail))
                 : getString(R.string.logs_failed, logsFinishError));
         detail.setTextColor(logsFinishOk ? GREY : RED);
     }
@@ -3488,7 +3555,7 @@ public final class SettingsActivity extends Activity {
     /** This device and app, as a Markdown list: the logs' device.txt. */
     static String device(android.content.Context c) {
         StringBuilder s = new StringBuilder();
-        s.append("- iDroid: ").append(UpdateCheck.currentVersion(c)).append('\n');
+        s.append("- Pision: ").append(UpdateCheck.currentVersion(c)).append('\n');
         try (BufferedReader in = new BufferedReader(new InputStreamReader(c.getAssets().open("revision.txt"), "UTF-8"))) {
             String revision = in.readLine();
             if (!TextUtils.isEmpty(revision)) s.append("- APK source revision: ").append(revision).append('\n');
@@ -3529,7 +3596,7 @@ public final class SettingsActivity extends Activity {
     }
 
     private void paragraph(CharSequence s) {
-        ui.paragraph(body, s);
+        ui.paragraph(body, ui.words(s));
     }
 
     /** A card of rows, with a heading above it if one is given. */

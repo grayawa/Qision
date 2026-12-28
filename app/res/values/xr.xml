@@ -1,0 +1,20 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- visionOS all around the wearer (app/xr, XrActivity): below it, in its place while it does not show, and in the settings. -->
+<resources>
+    <string name="xr_home_hold">hold to recentre</string>
+    <string name="xr_home_ahead">Now look ahead</string>
+    <string name="xr_immersion">Immersion</string>
+    <string name="xr_leave">Leave Pision</string>
+    <string name="xr_leave_hold">Pinch and hold to leave</string>
+    <string name="xr_room">Show the room behind visionOS</string>
+    <string name="xr_room_detail">Off: everything around the windows is black, also while visionOS starts or does not answer. It stays black wherever you walk; the headset shows its own boundary. You still see the room when the headset cannot tell where your head is. Takes effect the next time Pision opens.</string>
+    <string name="xr_fast">90 frames per second</string>
+    <string name="xr_fast_detail">Heavier for the GPU, and can be slower than 60 in environments with several windows. Takes effect at the next start of visionOS.</string>
+    <string name="xr_silent">visionOS is not answering</string>
+    <string name="xr_silent_detail">Its picture comes back by itself when it answers again. If it does not, visionOS is started again. To leave, look at the button below, pinch and hold.</string>
+    <string name="xr_again">visionOS stopped answering and is starting again</string>
+    <string name="xr_lost">The headset has lost its place</string>
+    <string name="xr_lost_detail">Look around slowly, in a lit room. The picture comes back as soon as the headset knows where your head is.</string>
+    <string name="xr_unavailable">This headset\'s OpenXR runtime could not start.</string>
+    <string name="xr_needs_gpu">visionOS needs GPU rendering.</string>
+</resources>

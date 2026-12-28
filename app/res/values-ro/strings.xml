@@ -148,7 +148,7 @@
 
     <string name="notification_channel">Descărcare firmware</string>
     <string name="notification_title">Se descarcă firmware-ul iOS</string>
-    <!-- Installing an IPA file shared to Pision or opened with it (InstallActivity, Installer). -->
+    <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Instalează IPA</string>
     <string name="ipa_pick_detail">Alege un fișier local .ipa sau .tipa pentru a-l instala în %1$s</string>
     <string name="share_install">Pision Assistant</string>
@@ -164,7 +164,7 @@
     <string name="helper_install_pad">Instalezi Pision Assistant pentru a deschide fișiere IPA și TIPA partajate pe iPad?</string>
     <string name="helper_remove_pad">Dezinstalezi Pision Assistant și extensia sa de partajare pentru iPad?</string>
     <string name="helper_unavailable">Această versiune nu include Pision Assistant.</string>
-    <string name="helper_install_confirm">Instalezi Pision Assistant în iOS? Înlocuiește Pision Clip.</string>
+    <string name="helper_install_confirm">Instalezi Pision Assistant în iOS? Înlocuiește iDroid Clip.</string>
     <string name="helper_remove_confirm">Dezinstalezi Pision Assistant? Aceasta elimină transferurile prin clipboard și extensia de partajare iOS.</string>
     <string name="helper_install">Instalează</string>
     <string name="helper_update">Actualizează asistentul</string>
@@ -345,7 +345,6 @@
     <string name="about_source">Cod sursă</string>
     <string name="about_releases">Toate versiunile</string>
     <string name="about_firmware">Firmware-ul iOS este software Apple, descărcat de pe serverele Apple și utilizat sub licența Apple; Pision nu conține nicio parte din el. Pision nu este afiliat cu Apple sau Google.</string>
-    <string name="about_trademark">Numele Pision și sigla sa aparțin proiectului: licența codului nu acordă drepturi asupra lor (TRADEMARKS.md în codul sursă).</string>
     <string name="licenses_body">Pision este software liber: îl poți redistribui și modifica sub licența GNU General Public License, versiunea 3 sau (la alegerea ta) orice versiune ulterioară. Este furnizat fără nicio garanție.</string>
     <string name="licenses_gpl">GNU General Public License</string>
     <string name="licenses_notices">Notificări ale componentelor</string>
@@ -354,7 +353,7 @@
     <string name="licenses_missing">Această versiune nu are %1$s.</string>
 
     <!-- New versions (UpdateCheck). -->
-    <string name="update_title">Pision %1$s este disponibil (aceasta este %2$s)</string>
+    <string name="update_title">iDroid %1$s este disponibil (aceasta este %2$s)</string>
     <string name="update_title_beta">Versiunea beta %1$s este disponibilă (aceasta este %2$s)</string>
     <string name="update_no_notes">Această versiune nu are note.</string>
     <string name="update_download">Descarcă</string>

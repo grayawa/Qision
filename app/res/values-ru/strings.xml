@@ -149,7 +149,7 @@
     <string name="helper_install_pad">Установить Помощник Pision для открытия общих файлов IPA и TIPA на iPad?</string>
     <string name="helper_remove_pad">Удалить Помощник Pision и его расширение общего доступа iPad?</string>
     <string name="helper_unavailable">Эта сборка не включает Помощник Pision.</string>
-    <string name="helper_install_confirm">Установить Помощник Pision в iOS? Он заменяет Pision Clip.</string>
+    <string name="helper_install_confirm">Установить Помощник Pision в iOS? Он заменяет iDroid Clip.</string>
     <string name="helper_remove_confirm">Удалить Помощник Pision? Это удалит передачу буфера обмена и расширение общего доступа iOS.</string>
     <string name="helper_install">Установить</string>
     <string name="helper_update">Обновить помощник</string>
@@ -326,7 +326,7 @@
     <string name="about_source">Исходный код</string>
     <string name="about_releases">Все релизы</string>
     <string name="about_firmware">Прошивка iOS — это ПО Apple, загружаемое с серверов Apple и используемое по её лицензии; Pision её не содержит. Pision не связан с Apple или Google.</string>
-    <string name="about_trademark">Название Pision и его логотип принадлежат проекту: лицензия кода не даёт прав на них (TRADEMARKS.md в исходном коде).</string>
+    <string name="about_trademark">Pision — независимый проект на основе iDroid. Название iDroid и его логотип принадлежат проекту iDroid, а лицензия кода не даёт прав на них (TRADEMARKS.md в исходном коде).</string>
     <string name="licenses_body">Pision — свободное ПО: вы можете распространять и изменять его по лицензии GNU General Public License версии 3 или (по вашему выбору) более поздней. Оно поставляется без гарантий.</string>
     <string name="licenses_gpl">GNU General Public License</string>
     <string name="licenses_notices">Уведомления о частях</string>

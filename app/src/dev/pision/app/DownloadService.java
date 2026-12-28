@@ -57,6 +57,15 @@ public final class DownloadService extends Service {
         Toast.makeText(c, R.string.staging_failed, Toast.LENGTH_LONG).show();
     }
     static boolean localRunning() { return localRun; }
+    /** Pision: the install from a picked file stands still, or goes on (FirmwareInstall.hold). */
+    static void holdLocal(boolean on) {
+        FirmwareInstall i = installing;
+        if (localRun && i != null) i.hold(on);
+    }
+    static boolean localHeld() {
+        FirmwareInstall i = installing;
+        return localRun && i != null && i.held();
+    }
     // Started from the guide on screen, so a plain start is allowed; the service then puts itself
     // in the foreground, and a phone that refuses that leaves no foreground owed (see onStartCommand).
     static void startLocal(Context c, Uri uri) {
@@ -133,7 +142,8 @@ public final class DownloadService extends Service {
                     main.post(() -> Toast.makeText(this, notice, Toast.LENGTH_LONG).show());
                 } else if (local != null) {
                     installing = new FirmwareInstall(this, local);
-                    if (!cancelled && !Kernel.hasFirmware(this)) installing.run();
+                    // Pision: what a download had fetched before is of no use any more.
+                    if (!cancelled && !Kernel.hasFirmware(this) && installing.run()) FirmwareDownload.delete(this);
                 } else {
                     if (!FirmwareDownload.downloaded(this)) d.run();
                     else FirmwareDownload.status.phase = FirmwareDownload.Phase.DONE;

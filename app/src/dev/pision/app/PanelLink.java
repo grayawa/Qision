@@ -22,6 +22,10 @@ final class PanelLink {
     private static final int FRAME = 0x42464449;  // 'IDFB'
     static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
     private static final int TOUCH = 0x43544449;  // 'IDTC'
+    private static final int NATURAL_INPUT = 0x494E5849;  // 'IXNI': visionOS alone (Pision)
+    private static final int HEAD_POSE = 0x50485849;  // 'IXHP': visionOS alone (Pision)
+    private static final int TRACKING_WANT = 0x57545849;  // 'IXTW': visionOS alone (Pision)
+    private static final int VISION_WORN = 0x57565849;  // 'IXVW': visionOS alone (Pision)
     private static final int TRACKPAD = 0x50544449;  // 'IDTP'
     private static final int POINTER = 0x54504449;  // 'IDPT'
     private static final int KEY = 0x594B4449;    // 'IDKY'
@@ -53,6 +57,8 @@ final class PanelLink {
     volatile int panelOrientation = 1;
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
+    /** visionOS alone (Pision): a pointer over the panel with nothing pressed, a look there, and its end. */
+    static final int HOVER = 4, HOVER_END = 5;
     static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
             STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6;
     static final int STYLUS_FLAG_IN_RANGE = 1, STYLUS_FLAG_TOUCH = 2,
@@ -80,6 +86,8 @@ final class PanelLink {
         default void onCursorPos(int x, int y, int w, int h, int panelW, int panelH, boolean visible) {}
         /** The display's colour matrix (Night Shift, True Tone): row-major, on linear RGB. */
         default void onColorMatrix(PanelLink source, float[] matrix) {}
+        /** Which kinds of the headset's tracking visionOS wants from now on (tracking); 0: none. */
+        default void onTrackingWanted(PanelLink source, int kinds) {}
     }
 
     private final Listener listener;
@@ -92,6 +100,7 @@ final class PanelLink {
     private long macTextUntil;
     private int connection;
     private boolean inputReady;  // UI thread has reset its input state for this connection
+    private volatile boolean offersTracking;  // the headset's, to a visionOS that has the service for it
     private volatile boolean running = true;
     private boolean started;
     private File path;
@@ -181,6 +190,51 @@ final class PanelLink {
             sensors.refreshOrientation();
         }
         sample(nanos, trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y);
+    }
+
+    /** 'IXNI' flags: the sender's last. */
+    private static final int NATURAL_INPUT_ENDED = 16;
+
+    /**
+     * visionOS's own input (Pision), the gaze and both hands as they are now: hostlink.h's 'IXNI', its
+     * flags and 20 floats. False where it did not go: no connection, or a link so far behind that
+     * the next state will do. The sender's last one always waits its turn.
+     */
+    synchronized boolean naturalInput(int flags, float[] values) {
+        if (!inputReady || (outgoing.size() > 16 && (flags & NATURAL_INPUT_ENDED) == 0)) return false;
+        ByteBuffer b = sample(0, NATURAL_INPUT).putInt(flags);
+        for (int i = 0; i < 20; ++i) b.putFloat(values[i]);
+        return true;
+    }
+
+    /** 'IXHP' flags: the sender's last. */
+    private static final int HEAD_POSE_ENDED = 2;
+
+    /**
+     * visionOS's head (Pision), where it will be at `nanos` of the monotonic clock: hostlink.h's 'IXHP',
+     * its flags and position, orientation, velocity and angular velocity. False as naturalInput.
+     */
+    synchronized boolean headPose(int flags, long nanos, float[] values) {
+        if (!inputReady || (outgoing.size() > 16 && (flags & HEAD_POSE_ENDED) == 0)) return false;
+        ByteBuffer b = sample(0, HEAD_POSE).putInt(flags).putLong(nanos);
+        for (int i = 0; i < 13; ++i) b.putFloat(values[i]);
+        return true;
+    }
+
+    /** Before start: this client can send the headset's tracking (hostlink.h's 'IXTR', version 1). */
+    void offerTracking() {
+        offersTracking = true;
+    }
+
+    /**
+     * The headset's tracking for one frame ('IXTR'), or where the head is now ('IXHN'): the whole record as the native
+     * host made it, only the kinds visionOS asked for (Listener.onTrackingWanted). False as naturalInput; the sender's last one waits.
+     */
+    synchronized boolean tracking(ByteBuffer record, boolean last) {
+        if (!inputReady || !offersTracking || (outgoing.size() > 16 && !last)) return false;
+        if (outgoing.size() == 0) notifyAll();
+        outgoing.add(record);
+        return true;
     }
 
     /** An Apple Pencil stylus pose and sample (hostlink.h), taken at `nanos` of the monotonic clock. */
@@ -390,6 +444,20 @@ final class PanelLink {
         packet(WHEEL).putFloat(dy).putFloat(dx).putInt(0).putInt(0);
     }
 
+    /** Pision: visionOS's Digital Crown, turned by so many notches (up: more immersion). */
+    synchronized void crown(float notches) {
+        if (!running || socket == null) return;
+        packet(WHEEL).putFloat(notches).putFloat(0f).putInt(1).putInt(0);
+    }
+
+    /** Pision, a test's: hostlink.h's 'IXVW', and its words. */
+    static final int WORN_NO = 2, WORN_AS_IT_IS = 3, WORN_YES = 4;
+
+    synchronized void visionWorn(int what) {
+        if (!running || socket == null) return;
+        packet(VISION_WORN).putInt(what).putInt(0).putInt(0).putInt(0);
+    }
+
     synchronized void mouseReport(long nanos, int slot, int buttons, float dx, float dy, float sx, float sy) {
         if (!inputReady) return;
         if (outgoing.size() == 0) notifyAll();
@@ -452,6 +520,7 @@ final class PanelLink {
                     if (DisplayLink.LOADED) packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0);
                     packet(CURSOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0);
                     packet(COLOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0);
+                    if (offersTracking) packet(TRACKING_WANT).putInt(1).putInt(0).putInt(0).putInt(0);
                 }
                 sendRinger();
                 sensors.seedHostOrientation();
@@ -491,6 +560,8 @@ final class PanelLink {
                         gamepad.vibrate(this, c, a, b);
                     } else if (magic == SENSOR_RATE) {
                         sensors.rate(a, b);
+                    } else if (magic == TRACKING_WANT) {
+                        listener.onTrackingWanted(this, a);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
                         readFrame(in, a, b);
                     } else if (magic == CURSOR_IMAGE && a > 0 && b > 0 && a <= 1024 && b <= 1024) {

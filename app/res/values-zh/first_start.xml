@@ -1,0 +1,51 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="headset_title">Pision 无法在这里运行</string>
+    <string name="headset_body">不会下载任何内容：visionOS 在这台设备上无法启动。</string>
+    <string name="headset_item">这台头显</string>
+    <string name="headset_ok">%1$s，PICO OS %2$s，内存 %3$s</string>
+    <string name="headset_openxr">OpenXR</string>
+    <string name="headset_no_openxr">缺少。没有它就无法在你周围显示 visionOS。Pision 需要 PICO Space Pro 头显。</string>
+    <string name="headset_other_maker">%1$s。Pision 只能在 PICO Space Pro 上运行。</string>
+    <string name="headset_other_pico">%1$s。Pision 是在 PICO Space Pro 上开发的，没有在这款头显上试过，可能无法启动。</string>
+    <string name="headset_system">PICO OS</string>
+    <string name="headset_old_system">%1$s。Pision 是在 PICO OS 6.3.3 上开发的，请先在头显的设置里更新系统。</string>
+    <string name="headset_little_memory">%1$s。visionOS 需要 16 GB 内存的头显。</string>
+    <string name="headset_local_hint">如果你已经有完整的固件文件 %1$s（%2$s），也可以用它安装。请先把它复制到头显里。Pision 会直接读取，不会复制，也不会删除它。仍需联网向 Apple 获取少量密钥数据。</string>
+    <string name="headset_local_open">已经有固件文件</string>
+    <string name="install_wrong_local">这不是 %4$s 的 %1$s %2$s（%3$s）固件，或者文件不完整。请选择正确的文件，或在这里下载。</string>
+    <string name="install_lost_local">文件读不到了，或者无法从所在的位置直接读取。请把它复制到头显自己的存储空间，例如“Download”文件夹，再从那里选择。</string>
+
+    <string name="pico_limit_title">先改一项设置</string>
+    <string name="pico_limit_body">visionOS 由几百个进程组成。Android 只给每个应用留 32 个，其余的会被结束，visionOS 也就停了，所以要先关掉这个限制。只需要做一次。</string>
+    <string name="pico_limit_steps">在头显的设置里分两步完成。如果在那里做不到，请按下面的说明用电脑操作。</string>
+    <string name="pico_limit_devoptions">点下面的按钮，找到<b>版本号</b>或<b>软件版本</b>，连点七次，然后回到这里做第 2 步。</string>
+    <string name="pico_limit_open_about">打开头显的设备信息</string>
+    <string name="pico_limit_adb">用电脑操作：在头显的开发者选项里打开<b>USB 调试</b>，用 USB 连接头显，在头显里允许连接，然后用 ADB 运行这条命令。完成后，这个页面会自动继续。</string>
+    <string name="pico_limit_adb_copy">复制命令</string>
+
+    <string name="allow_title">还有权限没有允许</string>
+    <string name="allow_hands">Pision 没有获得手势追踪权限。在 visionOS 里捏合手指不会有反应，手柄仍然可以用。</string>
+    <string name="allow_eyes">Pision 没有获得眼动追踪权限。visionOS 会以头部的朝向代替你的视线。</string>
+    <string name="allow_how">要允许的话，请打开头显设置里 Pision 的页面，进入“权限”，改好后回到这里。</string>
+    <string name="allow_settings">打开设置</string>
+    <string name="allow_go_on">继续</string>
+
+    <string name="failed_title">visionOS 没有启动</string>
+    <string name="failed_no_picture">Pision 收不到 visionOS 的画面：传送画面的连接还被头显上的其他程序占用，或者上一次的 Pision 还没有完全退出。请重启头显，再试一次。</string>
+    <string name="failed_process_limit">Android 的子进程限制还开着，visionOS 的进程已经或将会被结束。点“再试一次”可以前往这项设置。</string>
+    <string name="failed_no_room">头显的存储空间已满，只剩 %1$s。请先腾出空间，再试一次。</string>
+    <string name="failed_memory">头显内存不足。请关闭其他应用或重启头显，再试一次。</string>
+    <string name="failed_unprepared">Pision 没能把 visionOS 准备好，因此没有启动它。你的内容不会丢失。请再试一次，会从中断的地方继续；如果再次发生，请重启头显。日志里写有是哪一步失败了。</string>
+    <string name="failed_gpu">用头显 GPU 绘制 visionOS 的部分没有启动。请重启头显，再试一次。</string>
+    <string name="failed_ended">visionOS 在启动过程中结束了。请再试一次；如果再次发生，请重启头显。</string>
+    <string name="failed_not_started">运行 visionOS 的程序无法启动。请重启头显，再试一次。</string>
+    <string name="failed_slow">等了 10 分钟，主屏幕还是没有出现，Pision 已经结束了这次启动。请再试一次；如果又这样，请重启头显。</string>
+    <string name="failed_logs">如果一直这样，日志里有更多信息，可以打包成 ZIP 文件分享。分享前请先看一遍：里面有头显的信息、文件名、应用名、网址和崩溃报告。Pision 不会把眼睛、手和头的位置写进去。</string>
+    <string name="failed_again">再试一次</string>
+    <string name="failed_open_logs">日志</string>
+
+    <string name="wearer_settings_detail">visionOS 背后的房间、日志、许可证、删除 visionOS</string>
+    <string name="wearer_logs">日志</string>
+    <string name="wearer_about">关于和许可证</string>
+</resources>

@@ -11,10 +11,10 @@ import java.nio.file.Files;
 
 /**
  * Each device has its own firmware. tools/fwprep/install.go lists the downloadable ones.
- * The iPhone uses files/ itself. Apple Watch, iPad, Mac, Apple TV and HomeView use
- * files/watch/, files/pad/, files/mac/, files/tv/ and files/homeview/. The welcome screen or
- * Settings selects one device at a time and records its model in files/device, absent for the
- * phone.
+ * The iPhone uses files/ itself. Apple Watch, iPad, Mac, Apple TV, HomeView and Apple Vision
+ * Pro use files/watch/, files/pad/, files/mac/, files/tv/, files/homeview/ and files/vision/.
+ * The welcome screen or Settings selects one device at a time and records its model in
+ * files/device, absent for the phone.
  */
 enum Device {
     PHONE("iPhone14,7", "iPhone 14", "iPhone", "iOS", "27.2.1", "24B156", null,
@@ -98,7 +98,22 @@ enum Device {
             new String[] {"e5684ea174d0f327dbd3b8ecb297520eb0aa24f6d6d0a79facce1273800e80b3.aea"},
             new long[] {4966055936L},
             new long[] {11_990_000_000L, 0L, 10_000_000L, 10_000_000L, 300_000_000L},
-            26_000_000_000L, 16f / 9f, 3840);
+            26_000_000_000L, 16f / 9f, 3840),
+    /**
+     * Pision: Apple Vision Pro (M2, N301AP), visionOS 27.3 (24N311). Its IPSW has no cryptexes:
+     * the shared cache is on the System volume, as on a watch (tools/fwprep/vision.go). The
+     * panel is fwprep's own 2560x1440 (visionPanel), which full VR replaces (VisionStart).
+     */
+    VISION("RealityDevice14,1", "Apple Vision Pro", "Apple Vision Pro", "visionOS", "27.3", "24N311", "vision",
+            "https://updates.cdn-apple.com/2026FallFCS/7896b2d9-5352-4ed1-b1a3-58b51bb2f714/"
+                    + "Apple_Vision_Pro_27.3_24N311_Restore.ipsw",
+            13160895523L,
+            new String[] {"Firmware/all_flash/DeviceTree.n301ap.im4p", "141-78498-077.dmg.aea"},
+            // The ZIP stores 47100 bytes for the tree. fwprep checks its 47085 bytes after inflation.
+            new long[] {47100L, 12482248704L},
+            // The root is about 21 GB, the System volume and its shared cache together.
+            new long[] {21_000_000_000L, 0L, 10_000_000L, 10_000_000L, 300_000_000L},
+            40_000_000_000L, 2560f / 1440f, 2560);
 
     /** The model, as fwprep's `-device` takes it, and what the guide calls the device and its system. */
     final String model, name, kind, system, version, build;
@@ -190,12 +205,9 @@ enum Device {
         return d;
     }
 
-    /**
-     * The devices in the order the guide and Settings list them: the phone, then the others
-     * from the nearest to it to the furthest.
-     */
+    /** The devices the guide and Settings list. Pision's is visionOS alone; the others' code stays for now (docs/upstream.md). */
     static Device[] listed() {
-        return new Device[] {PHONE, PAD, MAC, WATCH, TV, HOMEVIEW};
+        return new Device[] {VISION};
     }
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */
@@ -337,25 +349,13 @@ enum Device {
         return b;
     }
 
-    private static volatile Device current;
-
     private static File choice(Context c) {
         return new File(c.getFilesDir(), "device");
     }
 
-    /** The device the app is now. */
+    /** The device the app is: Pision is visionOS, whatever files/device of an earlier version says. */
     static Device current(Context c) {
-        Device d = current;
-        if (d != null) return d;
-        d = PHONE;
-        try {
-            String name = new String(Files.readAllBytes(choice(c).toPath()), StandardCharsets.UTF_8).trim();
-            for (Device x : values()) if (x.model.equals(name)) d = x;
-        } catch (IOException e) {
-            // no choice made: the phone
-        }
-        current = d;
-        return d;
+        return VISION;
     }
 
     /** Makes the app this device from now on; through Kernel.switchTo, which ends the one that runs. */
@@ -365,8 +365,6 @@ enum Device {
             else Files.write(choice(c).toPath(), d.model.getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
             android.util.Log.w("iDroid", "cannot keep the choice of device", e);
-            return;
         }
-        current = d;
     }
 }

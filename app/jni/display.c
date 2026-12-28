@@ -39,10 +39,12 @@
 #include <unistd.h>
 
 #include "../../kernel/display_link.h"
+#include "../../kernel/display_listen.h"
+#include "display_sink.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
 
-enum { kBuffers = 16 };
+enum { kBuffers = kDisplayKnownBuffers };
 struct Buffer {
   uint64_t id;
   AHardwareBuffer* buffer;
@@ -90,6 +92,7 @@ static int32_t g_transform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
 static int g_shown = 1;                       // the panel is on
 static int g_has_surface;                     // Android currently gave us a Surface (even if layer setup failed)
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
+static enum ADataSpace g_colours = ADATASPACE_SRGB;  // what the frames' colours are (g_lock)
 static int64_t g_frames;                      // frames the host has sent, all told
 static int g_client = -1;                     // the host's connection
 static uint32_t g_generation;                 // of g_client
@@ -102,6 +105,9 @@ static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static int g_size_changed;                     // the frames' size is not the one last told
 static struct Buffer g_buffers[kBuffers];
 static int g_started;
+// Pision: what became of listening (g_lock): 0 not known yet, 1 it does, below 0 it cannot, as errno.
+static int g_listens;
+static pthread_cond_t g_listen_told = PTHREAD_COND_INITIALIZER;
 static float g_rate;      // the pictures a second the layer gets at most (0: not said)
 static float g_rate_set;  // what the layer was last told
 static ASurfaceControl* g_cursor_control;
@@ -110,6 +116,8 @@ static uint32_t g_cursor_img_w, g_cursor_img_h;
 static int32_t g_cursor_x, g_cursor_y, g_cursor_w, g_cursor_h;
 static uint32_t g_cursor_panel_w, g_cursor_panel_h;
 static int g_cursor_visible;
+// Another consumer of the frames (display_sink.h), in place of the layer while set (g_lock).
+static struct IdroidDisplaySink g_sink;
 
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
 // Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
@@ -247,9 +255,14 @@ static SetBufferWithRelease buffer_release_api(void) {  // g_lock held
 
 static void send_showing(void) {  // g_lock held
   if (g_client < 0) return;
-  const uint32_t flags = ((!g_layer && !g_has_surface) ? kDisplayShowingHidden : 0u) | kDisplayTellsGlassTimes |
-                         kDisplayPacesFrames;
-  struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, buffer_release_api() != NULL, kDisplayVersion, flags};
+  // A sink shows the frames in a compositor of its own, which neither tells when a frame is on
+  // the glass nor keeps a frame to its time: the host then paces as for an app that does neither.
+  const int sink = g_sink.frame != NULL;
+  const uint32_t flags = sink ? (g_sink.view ? kDisplayTakesViews : 0u) | (g_sink.making ? kDisplayTakesMaking : 0u)
+                              : ((!g_layer && !g_has_surface) ? kDisplayShowingHidden : 0u) | kDisplayTellsGlassTimes |
+                                    kDisplayPacesFrames;
+  struct DisplayPacket p = {kDisplayShowing, g_layer != NULL || sink, buffer_release_api() != NULL || sink,
+                            kDisplayVersion, flags | kDisplayRetiresBuffers};
   ssize_t sent;
   do sent = send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT);
   while (sent < 0 && errno == EINTR);
@@ -952,7 +965,7 @@ static void set_look(ASurfaceTransaction* t) {
   look_now(&look);
   if (look.has_buffer) {
     ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
-    ASurfaceTransaction_setBufferDataSpace(t, g_layer->control, ADATASPACE_SRGB);
+    ASurfaceTransaction_setBufferDataSpace(t, g_layer->control, g_colours);
   }
   if (look.placed) ASurfaceTransaction_setGeometry(t, g_layer->control, &look.source, &look.dest, look.transform);
   ASurfaceTransaction_setVisibility(t, g_layer->control,
@@ -1076,6 +1089,8 @@ static void serve(int fd) {
   LOGI("display link: the host is here");
   // The time sent ahead of a frame ('IDTM'), and the sequence of the frame it is of.
   uint32_t timed_seq = 0;
+  struct FrameView view = {0};  // Pision: of the next frame, where one was sent ahead of it
+  int viewed = 0;
   int64_t timed_ns = 0;
   for (;;) {
     struct DisplayPacket p;
@@ -1106,7 +1121,22 @@ static void serve(int fd) {
       break;
     }
     uint64_t id = (uint64_t)p.b << 32 | p.a;
-    if (p.magic == kDisplayBuffer) {
+    if (p.magic == kDisplayRetire) {
+      if (fence >= 0) close(fence);
+      if (descriptors || !id || p.c || p.d) break;
+      // IXRT follows the last release, including a layer's replacement
+      // transaction or an XR copy's fence. It never acknowledges a frame.
+      pthread_mutex_lock(&g_lock);
+      for (int i = 0; i < kBuffers; ++i) {
+        struct Buffer* b = &g_buffers[i];
+        if (!b->buffer || b->id != id) continue;
+        if (g_sink.retire) g_sink.retire(g_sink.context, b->buffer);
+        AHardwareBuffer_release(b->buffer);
+        b->buffer = NULL;
+        break;
+      }
+      pthread_mutex_unlock(&g_lock);
+    } else if (p.magic == kDisplayBuffer) {
       if (fence >= 0) close(fence);
       AHardwareBuffer* buffer = NULL;
       if (AHardwareBuffer_recvHandleFromUnixSocket(fd, &buffer) != 0 || !buffer) break;
@@ -1116,6 +1146,7 @@ static void serve(int fd) {
         if (g_buffers[i].buffer && g_buffers[i].id == id) slot = i;
       for (int i = 0; slot < 0 && i < kBuffers; ++i)
         if (!g_buffers[i].buffer) slot = i;
+      // Legacy hosts do not retire. An IXRT host makes space before IDBF.
       if (slot < 0) slot = (int)(id % kBuffers);
       if (g_buffers[slot].buffer && g_buffers[slot].id == id) {
         // The same buffer again (the host forgets what this end knows while the panel has no
@@ -1133,7 +1164,38 @@ static void serve(int fd) {
       if (fence >= 0) close(fence);
       timed_seq = p.a;
       timed_ns = (int64_t)((uint64_t)p.c << 32 | p.b);
+    } else if (p.magic == kDisplayViewPlace) {  // Pision: the next frame's view
+      if (fence >= 0) close(fence);
+      memcpy(view.position, &p.a, sizeof view.position);
+      view.kind = (uint8_t)p.d, view.flags = (uint8_t)(p.d >> 8), view.room = (uint16_t)(p.d >> 16);
+    } else if (p.magic == kDisplayViewTurn) {
+      if (fence >= 0) close(fence);
+      memcpy(view.orientation, &p.a, sizeof view.orientation);
+      viewed = 1;
+    } else if (p.magic == kDisplayMaking) {  // Pision
+      if (fence >= 0) close(fence);
+      pthread_mutex_lock(&g_lock);
+      if (g_sink.making) g_sink.making(g_sink.context, p.a);
+      pthread_mutex_unlock(&g_lock);
+    } else if (p.magic == kDisplayImageFrame) {  // Pision: a picture in an image of the sink's
+      const int has_view = viewed;
+      viewed = 0;
+      if (descriptors != ((p.d & kDisplayAcquireFence) != 0)) {
+        if (fence >= 0) close(fence);
+        break;
+      }
+      pthread_mutex_lock(&g_lock);
+      if (g_sink.image) {
+        ++g_frames;
+        if (has_view && g_sink.view) g_sink.view(g_sink.context, &view);
+        g_sink.image(g_sink.context, p.a, p.b, fence, g_generation, p.c);
+      } else if (fence >= 0) {
+        close(fence);
+      }
+      pthread_mutex_unlock(&g_lock);
     } else if (p.magic == kDisplayFrame) {
+      const int has_view = viewed;
+      viewed = 0;
       if (descriptors != ((p.d & kDisplayAcquireFence) != 0)) {
         if (fence >= 0) close(fence);
         break;
@@ -1163,9 +1225,17 @@ static void serve(int fd) {
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
-      const int had_frame = b && g_layer;
+      const int had_frame = b && (g_layer || g_sink.frame);
       if (had_frame) ++g_frames;
-      if (had_frame && !skip) {
+      if (had_frame && g_sink.frame) {
+        // The sink takes every frame (it keeps the newest itself) and gives each back.
+        resized = g_size_changed || b->width != g_frame_width || b->height != g_frame_height;
+        g_size_changed = 0;
+        g_frame_width = b->width, g_frame_height = b->height;
+        if (has_view && g_sink.view) g_sink.view(g_sink.context, &view);
+        g_sink.frame(g_sink.context, b->buffer, b->width, b->height, fence, g_generation, p.c, p.d);
+        pthread_mutex_unlock(&g_lock);
+      } else if (had_frame && !skip) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d, not_before_ns);
         resized = g_size_changed;
         g_size_changed = 0;
@@ -1236,6 +1306,7 @@ static void serve(int fd) {
   g_size_changed = 1;
   forget_buffers();
   apply(NULL, 0, 0, -1, 0, 0, 0);  // the layer hides: what is under it shows
+  if (g_sink.gone) g_sink.gone(g_sink.context);  // Pision
   pthread_mutex_unlock(&g_lock);
   close(fd);
   LOGI("display link: the host is gone");
@@ -1299,6 +1370,15 @@ static void pin_to_perf_cores(void) {
   if (CPU_COUNT(&eff) > 0) sched_setaffinity(0, sizeof eff, &eff);
 }
 
+// Pision: tells whoever waits for it (DisplayLink.listen). One that cannot listen may be started again.
+static void tell_listens(int listens) {
+  pthread_mutex_lock(&g_lock);
+  g_listens = listens;
+  if (listens < 0) g_started = 0;
+  pthread_cond_broadcast(&g_listen_told);
+  pthread_mutex_unlock(&g_lock);
+}
+
 static void* listen_main(void* arg) {
   (void)arg;
   setpriority(PRIO_PROCESS, 0, -8);
@@ -1306,27 +1386,66 @@ static void* listen_main(void* arg) {
   pthread_mutex_lock(&g_lock);
   hint_init_for_tid((int32_t)syscall(SYS_gettid));
   pthread_mutex_unlock(&g_lock);
-  struct sockaddr_un sa = {0};
-  sa.sun_family = AF_UNIX;
-  const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
-  memcpy(sa.sun_path + 1, IDROID_DISPLAY_LINK_NAME, n);
-  int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-  if (ls < 0 || bind(ls, (struct sockaddr*)&sa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n)) != 0 ||
-      listen(ls, 1) != 0) {
-    LOGI("display link: cannot listen: %s", strerror(errno));
-    if (ls >= 0) close(ls);
+  // Pision: the name is this app's own (display_link_name), so where it is taken, a process of this app that is about
+  // to be gone has it.
+  int why = 0;
+  const int ls = display_link_listen(getuid(), 3000, &why);
+  if (ls < 0) {
+    LOGI("display link: cannot listen: %s", strerror(why));
+    tell_listens(-why);
     return NULL;
   }
+  tell_listens(1);
   for (;;) {
     int fd = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
     if (fd < 0) {
       if (errno == EINTR) continue;
-      break;
+      // Pision: too many open files, or no memory: that passes, and without this thread no picture would ever come.
+      LOGI("display link: cannot take the host: %s", strerror(errno));
+      usleep(200000);
+      continue;
     }
     serve(fd);
   }
-  close(ls);
-  return NULL;
+}
+
+// Starts the link's listener once (g_lock held): from the panel's first surface, or a sink's.
+static void start_listener(void) {
+  if (g_started) return;
+  timeline_init();
+  g_on_commit = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit");
+  g_started = 1;
+  g_listens = 0;
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  const int why = pthread_create(&t, &attr, listen_main, NULL);
+  if (why != 0) g_started = 0, g_listens = -why;
+  pthread_attr_destroy(&attr);
+}
+
+// The main thread must never wait for a socket, a frame callback or a GPU.
+JNIEXPORT jboolean JNICALL Java_dev_pision_app_DisplayLink_handoff(JNIEnv* env, jclass cls, jint ms) {
+  (void)env, (void)cls;
+  if (pthread_mutex_trylock(&g_client_lock) != 0) return JNI_FALSE;
+  const struct DisplayPacket p = {kDisplayHandoff, (uint32_t)ms, 0, 0, 0};
+  const int sent = g_client >= 0 &&
+      send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof p;
+  pthread_mutex_unlock(&g_client_lock);
+  return sent;
+}
+
+// Pision: starts the listener where it does not run, and waits until it is known whether it listens. 0: it does; else
+// errno. Not on the main thread.
+JNIEXPORT jint JNICALL Java_dev_pision_app_DisplayLink_listenNative(JNIEnv* env, jclass cls) {
+  (void)env, (void)cls;
+  pthread_mutex_lock(&g_lock);
+  start_listener();
+  while (g_listens == 0) pthread_cond_wait(&g_listen_told, &g_lock);
+  const int listens = g_listens;
+  pthread_mutex_unlock(&g_lock);
+  return listens < 0 ? -listens : 0;
 }
 
 // The surface the layer lies on (null: none), from the panel's view.
@@ -1454,18 +1573,80 @@ JNIEXPORT void JNICALL Java_dev_pision_app_DisplayLink_setSurface(JNIEnv* env, j
   g_has_surface = (surface != NULL);
   pace(0, 0, 0);
   send_showing();
-  if (!g_started) {
-    timeline_init();
-    g_on_commit = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit");
-    g_started = 1;
-    pthread_t t;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&t, &attr, listen_main, NULL);
-    pthread_attr_destroy(&attr);
-  }
+  start_listener();
   pthread_mutex_unlock(&g_lock);
+}
+
+// Sets or clears the display sink (display_sink.h).
+__attribute__((visibility("default"))) void idroid_display_set_sink(const struct IdroidDisplaySink* sink) {
+  pthread_mutex_lock(&g_lock);
+  g_sink = sink ? *sink : (struct IdroidDisplaySink){0};
+  LOGI("display link: frames go to %s", g_sink.frame ? "a sink" : "the panel's layer");
+  send_showing();
+  start_listener();
+  pthread_mutex_unlock(&g_lock);
+}
+
+// Pision: a packet with `count` files, at most kDisplayMostImages. g_client_lock held.
+static bool send_with_files(const struct DisplayPacket* p, const int* files, uint32_t count) {
+  _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int) * kDisplayMostImages)] = {0};
+  struct iovec iov = {(void*)p, sizeof *p};
+  struct msghdr msg = {0};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  if (count) {
+    msg.msg_control = control;
+    msg.msg_controllen = CMSG_SPACE(sizeof(int) * count);
+    struct cmsghdr* c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int) * count);
+    memcpy(CMSG_DATA(c), files, sizeof(int) * count);
+  }
+  ssize_t sent;
+  do sent = sendmsg(g_client, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+  while (sent < 0 && errno == EINTR);
+  return sent == (ssize_t)sizeof *p;
+}
+
+// Pision: the sink's own images, and an offer of one (display_sink.h).
+__attribute__((visibility("default"))) bool idroid_display_images(uint32_t generation, uint32_t set, uint32_t count,
+                                                                  uint32_t width, uint32_t height, const int* files,
+                                                                  const uint8_t uuids[32]) {
+  if (count > kDisplayMostImages) return false;
+  struct DisplayPacket device = {kDisplayImageDevice, 0, 0, 0, 0}, driver = {kDisplayImageDriver, 0, 0, 0, 0};
+  const struct DisplayPacket images = {kDisplayImages, set, count, width, height};
+  memcpy(&device.a, uuids, 16);
+  memcpy(&driver.a, uuids + 16, 16);
+  pthread_mutex_lock(&g_client_lock);
+  const bool ok = generation == g_generation && g_client >= 0 && send_with_files(&device, NULL, 0) &&
+                  send_with_files(&driver, NULL, 0) && send_with_files(&images, files, count);
+  pthread_mutex_unlock(&g_client_lock);
+  return ok;
+}
+
+__attribute__((visibility("default"))) bool idroid_display_offer(uint32_t generation, uint32_t set, uint32_t index,
+                                                                 uint32_t seen) {
+  const struct DisplayPacket p = {kDisplayImageOffer, set, index, seen, 0};
+  pthread_mutex_lock(&g_client_lock);
+  const bool ok = generation == g_generation && g_client >= 0 && send_with_files(&p, NULL, 0);
+  pthread_mutex_unlock(&g_client_lock);
+  return ok;
+}
+
+// Pision: the pictures' pace (display_sink.h). Never waits for the socket.
+__attribute__((visibility("default"))) bool idroid_display_slow(uint32_t period_ms, uint32_t for_ms) {
+  const struct DisplayPacket p = {kDisplaySlow, period_ms, for_ms, 0, 0};
+  pthread_mutex_lock(&g_client_lock);
+  const bool ok = g_client >= 0 && send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof p;
+  pthread_mutex_unlock(&g_client_lock);
+  return ok;
+}
+
+// Gives a sink's frame back to the host (display_sink.h).
+__attribute__((visibility("default"))) void idroid_display_release(uint32_t generation, uint32_t seq, int fence,
+                                                                  uint32_t flags) {
+  release_frame(generation, seq, fence, (flags & kDisplayReleaseFences) != 0);
 }
 
 JNIEXPORT void JNICALL Java_dev_pision_app_DisplayLink_onPress(JNIEnv* env, jclass cls, jlong period_ns) {
@@ -1496,6 +1677,15 @@ JNIEXPORT void JNICALL Java_dev_pision_app_DisplayLink_setFrameRate(JNIEnv* env,
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
   }
+  pthread_mutex_unlock(&g_lock);
+}
+
+// Whether the frames are Display P3 rather than sRGB. For the layer the next surface gets.
+JNIEXPORT void JNICALL Java_dev_pision_app_DisplayLink_setDisplayP3(JNIEnv* env, jclass cls, jboolean p3) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  g_colours = p3 ? ADATASPACE_DISPLAY_P3 : ADATASPACE_SRGB;
   pthread_mutex_unlock(&g_lock);
 }
 

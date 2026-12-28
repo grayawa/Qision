@@ -1,0 +1,53 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Pision's first start on a headset: the check before the download (HeadsetCheck), Android's limit of child processes
+     in a PICO's words (SetupActivity), a visionOS that did not start (VisionFailure), and the wearer's settings. -->
+<resources>
+    <string name="headset_title">Pision cannot run here</string>
+    <string name="headset_body">Nothing is downloaded: visionOS would not start on this device.</string>
+    <string name="headset_item">This headset</string>
+    <string name="headset_ok">%1$s, PICO OS %2$s, %3$s of memory</string>
+    <string name="headset_openxr">OpenXR</string>
+    <string name="headset_no_openxr">Missing. Without it nothing can show visionOS around you. Pision needs a PICO Space Pro headset.</string>
+    <string name="headset_other_maker">%1$s. Pision runs on the PICO Space Pro only.</string>
+    <string name="headset_other_pico">%1$s. Pision was made on the PICO Space Pro and has not been tried on this headset. It may not start.</string>
+    <string name="headset_system">PICO OS</string>
+    <string name="headset_old_system">%1$s. Pision was made on PICO OS 6.3.3. Update the headset first, in its settings.</string>
+    <string name="headset_little_memory">%1$s. visionOS needs a headset with 16 GB.</string>
+    <string name="headset_local_hint">You can also install from the whole firmware file, if you have it already: %1$s, %2$s. Copy it to the headset first. Pision reads it where it is, and neither copies nor deletes it. The network is still needed for a small key from Apple.</string>
+    <string name="headset_local_open">I have the firmware file</string>
+    <string name="install_wrong_local">This is not the firmware of %1$s %2$s (%3$s) for %4$s, or not all of it. Choose that file, or download it here.</string>
+    <string name="install_lost_local">The file cannot be read any more, or not from where it is. Copy it to the headset\'s own storage, to Download for example, and choose it there.</string>
+
+    <string name="pico_limit_title">One setting first</string>
+    <string name="pico_limit_body">visionOS is hundreds of processes. Android ends all but 32 of an app\'s, and visionOS with them, until this limit is switched off. It has to be done once.</string>
+    <string name="pico_limit_steps">There are two steps in the headset\'s settings. If they do not work there, use a computer, as described below.</string>
+    <string name="pico_limit_devoptions">Tap the button below. Find <b>Build number</b> or <b>Software version</b> and tap it seven times. Then come back here for step 2.</string>
+    <string name="pico_limit_open_about">Open the headset\'s information</string>
+    <string name="pico_limit_adb">From a computer: turn on <b>USB debugging</b> in the headset\'s developer options, connect the headset by USB, allow the connection in the headset, and run this command with ADB. This page then goes on by itself.</string>
+    <string name="pico_limit_adb_copy">Copy the command</string>
+
+    <string name="allow_title">Something is not allowed yet</string>
+    <string name="allow_hands">Pision may not use hand tracking. Pinching does nothing in visionOS then; the controllers still work.</string>
+    <string name="allow_eyes">Pision may not use eye tracking. What counts then is where your head points, not where you look.</string>
+    <string name="allow_how">To allow it, open Pision\'s page in the headset\'s settings, choose Permissions, and come back here.</string>
+    <string name="allow_settings">Open settings</string>
+    <string name="allow_go_on">Go on</string>
+
+    <string name="failed_title">visionOS did not start</string>
+    <string name="failed_no_picture">Pision cannot receive visionOS\'s picture: something else on the headset, or a Pision that has not quite ended, still holds the connection for it. Restart the headset, then try again.</string>
+    <string name="failed_process_limit">Android ended its processes, or would do so: its limit of child processes is on. “Try again” leads to the setting.</string>
+    <string name="failed_no_room">The headset\'s storage is full: %1$s free. Free some space, then try again.</string>
+    <string name="failed_memory">The headset is short of memory. Close other apps or restart the headset, then try again.</string>
+    <string name="failed_unprepared">Pision could not get visionOS ready for this start, and has not started it. Nothing of yours is lost. Try again: it goes on where it stopped. If it happens again, restart the headset. The logs say which step failed.</string>
+    <string name="failed_gpu">The part that draws visionOS on the headset\'s GPU did not start. Restart the headset, then try again.</string>
+    <string name="failed_ended">visionOS ended while it was starting. Try again. If it happens again, restart the headset.</string>
+    <string name="failed_not_started">The program that runs visionOS could not be started. Restart the headset, then try again.</string>
+    <string name="failed_slow">Its Home View had not come after 10 minutes, so Pision ended it. Try again. If it happens again, restart the headset.</string>
+    <string name="failed_logs">If it keeps happening, the logs say more. You can share them as a ZIP file. Look through it first: it holds details of the headset, names of files and apps, web addresses and crash reports. Pision writes no positions of your eyes, hands or head into it.</string>
+    <string name="failed_again">Try again</string>
+    <string name="failed_open_logs">Logs</string>
+
+    <string name="wearer_settings_detail">The room behind visionOS, logs, licenses, delete visionOS</string>
+    <string name="wearer_logs">Logs</string>
+    <string name="wearer_about">About and licenses</string>
+</resources>

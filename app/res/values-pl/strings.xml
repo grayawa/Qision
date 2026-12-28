@@ -147,7 +147,7 @@
 
     <string name="notification_channel">Pobieranie oprogramowania układowego</string>
     <string name="notification_title">Pobieranie oprogramowania układowego iOS</string>
-    <!-- Installing an IPA file shared to Pision or opened with it (InstallActivity, Installer). -->
+    <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Zainstaluj IPA</string>
     <string name="ipa_pick_detail">Wybierz lokalny plik .ipa lub .tipa do zainstalowania w %1$s</string>
     <string name="share_install">Pision Assistant</string>
@@ -163,7 +163,7 @@
     <string name="helper_install_pad">Zainstalować Pision Assistant do otwierania udostępnionych plików IPA i TIPA na iPadzie?</string>
     <string name="helper_remove_pad">Odinstalować Pision Assistant i jego rozszerzenie udostępniania na iPadzie?</string>
     <string name="helper_unavailable">Ta kompilacja nie zawiera Pision Assistant.</string>
-    <string name="helper_install_confirm">Zainstalować Pision Assistant w iOS? Zastąpi on Pision Clip.</string>
+    <string name="helper_install_confirm">Zainstalować Pision Assistant w iOS? Zastąpi on iDroid Clip.</string>
     <string name="helper_remove_confirm">Odinstalować Pision Assistant? Spowoduje to usunięcie przesyłania schowka i rozszerzenia udostępniania iOS.</string>
     <string name="helper_install">Zainstaluj</string>
     <string name="helper_update">Zaktualizuj asystenta</string>
@@ -343,7 +343,6 @@
     <string name="about_source">Kod źródłowy</string>
     <string name="about_releases">Wszystkie wydania</string>
     <string name="about_firmware">Oprogramowanie układowe iOS jest oprogramowaniem Apple, pobieranym z serwerów Apple i używanym na licencji Apple; Pision nie zawiera żadnej jego części. Pision nie jest powiązany z Apple ani Google.</string>
-    <string name="about_trademark">Nazwa Pision i jej grafika należą do projektu: licencja kodu nie przyznaje do nich żadnych praw (TRADEMARKS.md w źródłach).</string>
     <string name="licenses_body">Pision jest wolnym oprogramowaniem: możesz je rozpowszechniać i modyfikować na warunkach licencji GNU General Public License w wersji 3 lub (według własnego wyboru) dowolnej późniejszej. Nie obejmuje go żadna gwarancja.</string>
     <string name="licenses_gpl">GNU General Public License</string>
     <string name="licenses_notices">Noty o komponentach</string>
@@ -352,7 +351,7 @@
     <string name="licenses_missing">Ta kompilacja nie zawiera %1$s.</string>
 
     <!-- New versions (UpdateCheck). -->
-    <string name="update_title">Dostępny jest Pision %1$s (obecna wersja: %2$s)</string>
+    <string name="update_title">Dostępny jest iDroid %1$s (obecna wersja: %2$s)</string>
     <string name="update_title_beta">Dostępna jest kompilacja beta %1$s (obecna wersja: %2$s)</string>
     <string name="update_no_notes">To wydanie nie zawiera opisu zmian.</string>
     <string name="update_download">Pobierz</string>

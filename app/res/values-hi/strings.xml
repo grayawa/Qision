@@ -148,7 +148,7 @@
 
     <string name="notification_channel">फ़र्मवेयर डाउनलोड</string>
     <string name="notification_title">iOS फ़र्मवेयर डाउनलोड हो रहा है</string>
-    <!-- Installing an IPA file shared to Pision or opened with it (InstallActivity, Installer). -->
+    <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">IPA इंस्टॉल करें</string>
     <string name="ipa_pick_detail">%1$s में इंस्टॉल करने के लिए एक स्थानीय .ipa या .tipa फ़ाइल चुनें</string>
     <string name="share_install">Pision Assistant</string>
@@ -164,7 +164,7 @@
     <string name="helper_install_pad">iPad पर साझा की गई IPA और TIPA फ़ाइलों को खोलने के लिए Pision Assistant इंस्टॉल करें?</string>
     <string name="helper_remove_pad">Pision Assistant और इसके iPad शेयर एक्सटेंशन को अनइंस्टॉल करें?</string>
     <string name="helper_unavailable">इस बिल्ड में Pision Assistant शामिल नहीं है।</string>
-    <string name="helper_install_confirm">iOS में Pision Assistant इंस्टॉल करें? यह Pision Clip की जगह लेता है।</string>
+    <string name="helper_install_confirm">iOS में Pision Assistant इंस्टॉल करें? यह iDroid Clip की जगह लेता है।</string>
     <string name="helper_remove_confirm">Pision Assistant अनइंस्टॉल करें? यह क्लिपबोर्ड ट्रांसफ़र और iOS शेयर एक्सटेंशन को हटा देता है।</string>
     <string name="helper_install">इंस्टॉल करें</string>
     <string name="helper_update">असिस्टेंट अपडेट करें</string>
@@ -345,7 +345,6 @@
     <string name="about_source">स्रोत कोड</string>
     <string name="about_releases">सभी रिलीज़</string>
     <string name="about_firmware">iOS फ़र्मवेयर Apple का सॉफ़्टवेयर है, जिसे Apple के सर्वर से डाउनलोड किया जाता है और Apple के लाइसेंस के तहत उपयोग किया जाता है; Pision में इसका कुछ भी शामिल नहीं है। Pision Apple या Google से संबद्ध नहीं है।</string>
-    <string name="about_trademark">Pision नाम और इसकी तस्वीर इस प्रोजेक्ट की हैं: कोड का लाइसेंस उन पर कोई अधिकार नहीं देता (स्रोत में TRADEMARKS.md)।</string>
     <string name="licenses_body">Pision मुफ़्त सॉफ़्टवेयर है: आप इसे GNU General Public License, संस्करण 3 या (आपके विकल्प पर) किसी भी बाद के संस्करण के तहत साझा और बदल सकते हैं। यह बिना किसी वारंटी के आता है।</string>
     <string name="licenses_gpl">GNU General Public License</string>
     <string name="licenses_notices">भागों की सूचनाएं</string>
@@ -354,7 +353,7 @@
     <string name="licenses_missing">इस बिल्ड में कोई %1$s नहीं है।</string>
 
     <!-- New versions (UpdateCheck). -->
-    <string name="update_title">Pision %1$s उपलब्ध है (यह %2$s है)</string>
+    <string name="update_title">iDroid %1$s उपलब्ध है (यह %2$s है)</string>
     <string name="update_title_beta">बीटा बिल्ड %1$s उपलब्ध है (यह %2$s है)</string>
     <string name="update_no_notes">इस रिलीज़ में कोई नोट नहीं है।</string>
     <string name="update_download">डाउनलोड करें</string>

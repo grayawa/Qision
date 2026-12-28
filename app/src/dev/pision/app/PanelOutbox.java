@@ -44,7 +44,7 @@ final class PanelOutbox {
 
     PanelOutput next() {
         if (input.size() != 0) return input;
-        // Nine samples including their TIME records fit in one 1024-byte batch
+        // Nine samples including their TIME records fit in one batch, and would in 1024 bytes
         // (largest is IDCM: 80-byte wire record + 20-byte IDTM header = 100 bytes,
         // expanding to the 108-byte kernel CompassMotionReport v2; minimum batch >= 108 bytes + header).
         samples = 0;

@@ -106,7 +106,7 @@ final class InstallJobs {
 
         boolean finished() {
             switch (stage) {
-                case "installed": case "restored": case "failed": case "invalid":
+                case "installed": case "removed": case "restored": case "failed": case "invalid":
                 case "unpack_failed": case "interrupted": case "unknown": return true;
                 default: return false;
             }

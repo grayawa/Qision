@@ -60,6 +60,13 @@ final class Kernel {
         return gpuRequired;
     }
 
+    /** Pision: the last boot stopped at a step of the root's preparation that visionOS cannot do without. */
+    private static volatile boolean unprepared;
+
+    static boolean unprepared() {
+        return unprepared;
+    }
+
     private Kernel() { }
 
     /** The directory of the device the app is now (Device): files/ for the phone. */
@@ -120,6 +127,7 @@ final class Kernel {
             return State.RUNNING;
         }
         gpuRequired = false;
+        unprepared = false;
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         AndroidFolder.start(c, Device.current(c));
@@ -128,6 +136,7 @@ final class Kernel {
         if (process == null && panelAnswers(c)) {
             Device current = Device.current(c);
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
+            if (current == Device.VISION) VisionMode.attached(home(c));  // Pision
             if ((current == Device.PHONE || current == Device.MAC) && video == null)
                 video = VideoDecoderLink.reattach(home(c), current == Device.MAC);
             if (current.wifiBridge()) {
@@ -158,6 +167,7 @@ final class Kernel {
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
         SafeModeNotice.forget(c);
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
+        VisionMode.prepare(c, device, home, extra);  // Pision: before Gpu.start, which needs the panel
         OrientationLockSync.forget(c);
         new InstallJobs(home).discardPreviews();
         String panelSocket = PanelLink.socketPath(c).getPath();
@@ -233,7 +243,7 @@ final class Kernel {
         // Guest file staging, fwprep helpers, and locale sync touch different paths from gpu-host
         // startup; overlap them on a worker thread and join before reading camera/Sileo state.
         Runnable guestPrep = () -> {
-            GuestFiles.install(c, root, camera, sileoSetting, islandFill);
+            unprepared = !GuestFiles.install(c, root, camera, sileoSetting, islandFill);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
         };
@@ -250,6 +260,13 @@ final class Kernel {
             } finally {
                 awaitPrep.run();
             }
+        }
+        // Pision: half-prepared, visionOS would run with patches of two versions, or without what makes it run on
+        // this hardware. A program of the developer's own (ikernel.run) starts all the same.
+        if (unprepared && program.isEmpty()) {
+            synchronized (boot) { boot.failed = true; }
+            synchronized (bootLock) { killAll(); }  // gpu-host, which started meanwhile
+            return State.FAILED;
         }
         // The worker can disable the display if the APK lacks the encoder.
         boolean displayReady = CarPlay.enabled(c);
@@ -338,6 +355,7 @@ final class Kernel {
                 repair = false;
             }
         }
+        if (device == Device.VISION) VisionMode.bootArguments(c, home, cmd);  // Pision
         int beforeExtra = cmd.size();
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
@@ -523,6 +541,7 @@ final class Kernel {
         BackgroundService.stop();
         WifiLink.stop();
         ExitReport.finish();
+        VisionMode.ended();  // Pision
         killAll();
         stats = null;
         process = null;
@@ -593,6 +612,7 @@ final class Kernel {
                 IosFiles.rootsChanged(c);
             }
         }
+        if (d == Device.VISION) VisionMode.deleted(home);  // Pision
         return moved;
     }
 
@@ -847,6 +867,7 @@ final class Kernel {
         if (end == End.UNKNOWN) {
             if (child != null) closeVideo();  // leave unexpected exits to the boot watcher
             BackgroundService.dropAudio();
+            if (onEnd == null) BackgroundService.stop();  // Pision: no activity is there to find out and end it
             WifiLink.stop();
             return child != null ? status : -1;
         }
@@ -855,6 +876,7 @@ final class Kernel {
         shutdown();
         EndListener listener = onEnd;
         if (listener != null) listener.onEnd(restart);
+        else if (restart && Device.current(app) == Device.VISION && Setup.needed(app)) BackgroundService.stop();  // Pision: not under Android's limit
         else if (restart) boot(app);
         return -1;
     }
@@ -931,6 +953,7 @@ final class Kernel {
         WifiLink.stop();
         ExitReport.finish();
         TorchLink.turnOff();
+        VisionMode.ended();  // Pision
         killAll();
         stats = null;
         process = null;

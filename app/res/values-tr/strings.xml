@@ -13,7 +13,7 @@
     <string name="back">Geri</string>
     <string name="retry">Yeniden denetle</string>
 
-    <string name="welcome_title">Pision\'e hoş geldiniz</string>
+    <string name="welcome_title">Pision\'a hoş geldiniz</string>
     <string name="welcome_body">Pision, iPhone\'un işletim sistemi olan iOS\'u bu uygulamanın içinde çalıştırır.</string>
     <string name="welcome_note">Aygıt yazılımı Apple\'ın sunucularından indirilir ve bir kez hazırlanır; bu sırada uygulamadan ayrılabilirsiniz. Bu yazılım Apple\'a aittir: indirerek Apple\'ın lisansı kapsamında kullanmayı kabul edersiniz.</string>
     <string name="welcome_start">Başla</string>
@@ -89,10 +89,10 @@
     <string name="battery_off">Pision için kapalı</string>
     <string name="battery_on">Açık: Android arka planda indirmeyi veya iOS\'u durdurabilir</string>
     <string name="battery_allow">Arka planda çalışmasına izin ver</string>
-    <string name="vendor_hint">Bazı telefonlarda (Xiaomi, Huawei, OPPO, vivo…) sistemin uygulama ayarlarında Pision\'in otomatik başlatılmasına ve arka planda çalışmasına da izin verin.</string>
+    <string name="vendor_hint">Bazı telefonlarda (Xiaomi, Huawei, OPPO, vivo…) sistemin uygulama ayarlarında Pision\'un otomatik başlatılmasına ve arka planda çalışmasına da izin verin.</string>
 
     <string name="firmware_title">iOS aygıt yazılımı</string>
-    <string name="firmware_body">%3$s için %5$s %1$s (%2$s), Apple\'ın sunucularından: indirmek için %4$s, yalnızca Pision\'in kullandığı bölümler.</string>
+    <string name="firmware_body">%3$s için %5$s %1$s (%2$s), Apple\'ın sunucularından: indirmek için %4$s, yalnızca Pision\'un kullandığı bölümler.</string>
     <string name="firmware_installed">Aygıt yazılımı yüklü.</string>
     <string name="firmware_metered">Bu ölçümlü bir bağlantı (mobil veri olabilir). İndirme %1$s.</string>
     <string name="firmware_download">İndir</string>
@@ -134,8 +134,8 @@
     <string name="staging_failed">Bazı geçici dosyalar kaldı. Yeniden temizlemeyi deneyin.</string>
 
     <string name="first_boot_title">İlk başlatma</string>
-    <string name="first_boot_body">iOS\'un ilk başlatması uygulama kayıt defterini ve Ana Ekran\'ı oluşturur. Bu <b>yaklaşık bir dakika</b> sürer. Sonraki başlatmalar daha hızlıdır.\n\n• Pision\'i açık ve ekranı açık tutun. Son uygulamalardan kaydırarak kapatmayın: bu iOS\'u durdurur.\n• Şarja takmanız daha iyidir: işlemciyi yoğun kullanır.\n• Sol kenardan Android\'in geri hareketi iOS\'un geri hareketidir. Ses tuşları iPhone\'un ses tuşlarıdır.</string>
-    <string name="first_boot_body_mac">macOS\'un ilk başlatması LoginWindow\'a önyüklenir ve masaüstü oturumunu oluşturur. Bu <b>yaklaşık bir dakika</b> sürer. Sonraki başlatmalar daha hızlıdır.\n\n• LoginWindow\'da <b>darwin</b> hesabı ve başlangıç parolası <b>darwin</b> ile oturum açın.\n• Dokunma varsayılan olarak doğrudan ekranda çalışır. Üst ortadaki küçük çentik sekmesini aşağı çekin (veya dokunun), Mac çubuğu açılır ve yerel dokunma ile <b>İzleme dörtgeni</b> modu arasında anında geçiş yapabilirsiniz (bir parmak işaretçiyi hareket ettirir, tıklamak için dokunun, sürüklemek için yarım saniye basılı tutup kaydırın, sağ tıklamak veya kaydırmak için iki parmak kullanın).\n• Android klavyesini ve Mac değiştirici tuşlarını üst çubuktan veya sağ alt köşedeki yüzen <b>⌨</b> düğmesinden açın (Ayarlar\'da gizlenebilir).\n• Pision\'i açık ve ekranı açık tutun. Şarja takmanız daha iyidir: işlemciyi yoğun kullanır.</string>
+    <string name="first_boot_body">iOS\'un ilk başlatması uygulama kayıt defterini ve Ana Ekran\'ı oluşturur. Bu <b>yaklaşık bir dakika</b> sürer. Sonraki başlatmalar daha hızlıdır.\n\n• Pision\'u açık ve ekranı açık tutun. Son uygulamalardan kaydırarak kapatmayın: bu iOS\'u durdurur.\n• Şarja takmanız daha iyidir: işlemciyi yoğun kullanır.\n• Sol kenardan Android\'in geri hareketi iOS\'un geri hareketidir. Ses tuşları iPhone\'un ses tuşlarıdır.</string>
+    <string name="first_boot_body_mac">macOS\'un ilk başlatması LoginWindow\'a önyüklenir ve masaüstü oturumunu oluşturur. Bu <b>yaklaşık bir dakika</b> sürer. Sonraki başlatmalar daha hızlıdır.\n\n• LoginWindow\'da <b>darwin</b> hesabı ve başlangıç parolası <b>darwin</b> ile oturum açın.\n• Dokunma varsayılan olarak doğrudan ekranda çalışır. Üst ortadaki küçük çentik sekmesini aşağı çekin (veya dokunun), Mac çubuğu açılır ve yerel dokunma ile <b>İzleme dörtgeni</b> modu arasında anında geçiş yapabilirsiniz (bir parmak işaretçiyi hareket ettirir, tıklamak için dokunun, sürüklemek için yarım saniye basılı tutup kaydırın, sağ tıklamak veya kaydırmak için iki parmak kullanın).\n• Android klavyesini ve Mac değiştirici tuşlarını üst çubuktan veya sağ alt köşedeki yüzen <b>⌨</b> düğmesinden açın (Ayarlar\'da gizlenebilir).\n• Pision\'u açık ve ekranı açık tutun. Şarja takmanız daha iyidir: işlemciyi yoğun kullanır.</string>
     <string name="first_boot_start">iOS\'u başlat</string>
     <string name="first_boot_no_firmware">Aygıt yazılımı henüz yüklenmedi.</string>
 
@@ -145,7 +145,7 @@
 
     <string name="notification_channel">Aygıt yazılımı indirme</string>
     <string name="notification_title">iOS aygıt yazılımı indiriliyor</string>
-    <!-- Installing an IPA file shared to Pision or opened with it (InstallActivity, Installer). -->
+    <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">IPA yükle</string>
     <string name="ipa_pick_detail">%1$s içine yüklemek için yerel bir .ipa veya .tipa dosyası seçin</string>
     <string name="share_install">Pision Yardımcısı</string>
@@ -161,7 +161,7 @@
     <string name="helper_install_pad">Paylaşılan IPA ve TIPA dosyalarını iPad\'de açmak için Pision Yardımcısı yüklensin mi?</string>
     <string name="helper_remove_pad">Pision Yardımcısı ve iPad paylaşım uzantısı kaldırılsın mı?</string>
     <string name="helper_unavailable">Bu derleme Pision Yardımcısı\'nı içermiyor.</string>
-    <string name="helper_install_confirm">Pision Yardımcısı iOS\'a yüklensin mi? Pision Clip\'in yerini alır.</string>
+    <string name="helper_install_confirm">Pision Yardımcısı iOS\'a yüklensin mi? iDroid Clip\'in yerini alır.</string>
     <string name="helper_remove_confirm">Pision Yardımcısı kaldırılsın mı? Bu, pano aktarımlarını ve iOS paylaşım uzantısını kaldırır.</string>
     <string name="helper_install">Yükle</string>
     <string name="helper_update">Yardımcıyı güncelle</string>
@@ -175,7 +175,7 @@
     <string name="ipa_not_ipa">Bir IPA veya TIPA dosyası seçin: %1$s</string>
     <string name="ipa_not_zip">%1$s bir IPA dosyası değil (ZIP arşivi değil).</string>
     <string name="ipa_no_payload">%1$s içinde uygulama yok (Payload klasörü yok).</string>
-    <string name="ipa_no_ios">Önce Pision\'de iOS\'u kurun.</string>
+    <string name="ipa_no_ios">Önce Pision\'da iOS\'u kurun.</string>
     <string name="ipa_storage_full">IPA arşivden açılırken depolama doldu. Yer açıp yeniden deneyin.</string>
     <string name="ipa_no_space">Yeterli depolama yok: %1$s gerekiyor, %2$s boş.</string>
     <string name="ipa_phone_only">Uygulamalar iPhone veya iPad\'e yüklenir: önce Ayarlar\'dan birine geçin.</string>
@@ -243,7 +243,7 @@
     <string name="settings_pin_screen_off">Android\'in sistem hareketleri üst ve alt kenarlarda etkin kalır</string>
     <string name="location_access">Android konum izni</string>
     <string name="location_allowed">İzin verildi. Konuk sistemde de her uygulamaya ayrı ayrı izin vermeniz gerekir.</string>
-    <string name="location_denied">Kapalı. Konumunuzu Harita\'da kullanmak için İzinler → Konum bölümünü açıp Pision\'i kullanırken konumunuza erişilmesine izin verin.</string>
+    <string name="location_denied">Kapalı. Konumunuzu Harita\'da kullanmak için İzinler → Konum bölümünü açıp Pision\'u kullanırken konumunuza erişilmesine izin verin.</string>
     <string name="settings_audio_effects">Sistem ses efektleri</string>
     <string name="settings_audio_effects_on">Konuk sesini normal miksere yönlendirir; böylece aygıt sistem efektleri uygulayabilir (ör. aygıtınız ve kulaklıklarınız destekliyorsa Dolby Atmos / uzamsal ses) ve bu da ses kalitesini iyileştirebilir. Titreşim eşitlemesinde bir sorun fark ederseniz kapatın.</string>
     <string name="settings_audio_effects_off">Düşük gecikmeli yol (varsayılan), zil sesi ve titreşimi eşzamanlı tutar</string>
@@ -332,7 +332,7 @@
     <string name="about_source">Kaynak kodu</string>
     <string name="about_releases">Tüm sürümler</string>
     <string name="about_firmware">iOS aygıt yazılımı Apple\'ın yazılımıdır; Apple\'ın sunucularından indirilir ve Apple\'ın lisansı kapsamında kullanılır; Pision bunun hiçbirini içermez. Pision, Apple veya Google ile bağlantılı değildir.</string>
-    <string name="about_trademark">Pision adı ve simgesi projeye aittir: kodun lisansı bunlar üzerinde hiçbir hak vermez (kaynakta TRADEMARKS.md).</string>
+    <string name="about_trademark">Pision, iDroid\'e dayanan bağımsız bir projedir. iDroid adı ve simgesi iDroid projesine aittir ve kodun lisansı bunlar üzerinde hiçbir hak vermez (kaynakta TRADEMARKS.md).</string>
     <string name="licenses_body">Pision özgür yazılımdır: GNU Genel Kamu Lisansı\'nın 3. sürümü veya (isteğinize bağlı olarak) daha yeni bir sürümü altında dağıtabilir ve değiştirebilirsiniz. Hiçbir garanti vermez.</string>
     <string name="licenses_gpl">GNU Genel Kamu Lisansı</string>
     <string name="licenses_notices">Bileşen bildirimleri</string>
@@ -341,7 +341,7 @@
     <string name="licenses_missing">Bu derlemede %1$s yok.</string>
 
     <!-- New versions (UpdateCheck). -->
-    <string name="update_title">Pision %1$s kullanılabilir (bu sürüm %2$s)</string>
+    <string name="update_title">iDroid %1$s kullanılabilir (bu sürüm %2$s)</string>
     <string name="update_title_beta">Beta derlemesi %1$s kullanılabilir (bu sürüm %2$s)</string>
     <string name="update_no_notes">Bu sürümün sürüm notu yok.</string>
     <string name="update_download">İndir</string>
@@ -393,7 +393,7 @@
     <string name="settings_sileo_detail">Procursus komut satırı araçlarını, dpkg/apt ve Sileo\'yu /var/jb altına indirip yükleyin</string>
     <string name="settings_sileo_confirm">Sileo etkinleştirilsin mi?</string>
     <string name="settings_sileo_enable">Etkinleştir</string>
-    <string name="settings_sileo_warning">Yalnızca eğitim amaçlıdır. Sileo varsayılan olarak kapalıdır. Sileo ve Procursus temel paketleri Pision\'in parçası değildir: etkinleştirmek bunları kendi projelerinden (github.com/Sileo ve apt.procurs.us) yaklaşık 23 MB olarak indirir; kendi lisansları altında sunulurlar ve bir sonraki başlatmada yüklenirler. Yeniden etkinleştirme, kaldırılan paketleri geri yüklemeden mevcut ortamı kullanır. Yalnızca güvendiğiniz paketleri yükleyin. Betikler çalıştırabilir ve konuk dosyalarını değiştirebilirler.\n\nTweak enjeksiyonu ayrı bir isteğe bağlı anahtar ve yüklü bir enjektör gerektirir. Sileo\'yu kapatmak yüklü paketleri ve simgeleri korur.</string>
+    <string name="settings_sileo_warning">Yalnızca eğitim amaçlıdır. Sileo varsayılan olarak kapalıdır. Sileo ve Procursus temel paketleri Pision\'un parçası değildir: etkinleştirmek bunları kendi projelerinden (github.com/Sileo ve apt.procurs.us) yaklaşık 23 MB olarak indirir; kendi lisansları altında sunulurlar ve bir sonraki başlatmada yüklenirler. Yeniden etkinleştirme, kaldırılan paketleri geri yüklemeden mevcut ortamı kullanır. Yalnızca güvendiğiniz paketleri yükleyin. Betikler çalıştırabilir ve konuk dosyalarını değiştirebilirler.\n\nTweak enjeksiyonu ayrı bir isteğe bağlı anahtar ve yüklü bir enjektör gerektirir. Sileo\'yu kapatmak yüklü paketleri ve simgeleri korur.</string>
     <string name="settings_sileo_downloading">Sileo ve Procursus temel paketleri indiriliyor… %%%1$d</string>
     <string name="settings_sileo_download_failed">Sileo ve Procursus temel paketleri indirilemedi. Sileo kapalı kalacak.\n\n%1$s</string>
     <string name="settings_tweaks">Tweak enjeksiyonunu etkinleştir</string>

@@ -21,7 +21,12 @@ final class AppLanguage {
     private static final String KEY = "language";
     private static final String GUEST_KEY = "guest-language";
 
-    /** BCP 47 tags offered in Settings; "" follows Android (or the app's default). */
+    /**
+     * Pision: the languages of this app's own pages: those in which every text is there. scripts/package-res.py reads
+     * this line, puts no other into the package and fails for one that lacks a text. "" follows Android.
+     */
+    static final String[] OFFERED = {"", "en-US", "zh-CN"};
+    /** BCP 47 tags offered for the guest; "" follows Android. */
     static final String[] TAGS = {"", "en-US", "de-DE", "es-ES", "fr-FR", "id-ID", "ms-MY", "tr-TR", "vi-VN", "ja-JP", "zh-CN", "th-TH", "hi-IN", "pl-PL", "uk-UA", "fil-PH", "nl-NL", "ro-RO", "cs-CZ", "bn-BD"};
     /** Each language's name in itself; the first is replaced by a translated resource. */
     private static final String[] NATIVE_NAMES = {null, "English", "Deutsch", "Español", "Français", "Bahasa Indonesia", "Bahasa Melayu", "Türkçe", "Tiếng Việt", "日本語", "简体中文", "ไทย", "हिन्दी", "Polski", "Українська", "Filipino", "Nederlands", "Română", "Čeština", "বাংলা"};
@@ -30,23 +35,23 @@ final class AppLanguage {
 
     static String saved(Context c) {
         String tag = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, "");
-        return indexOf(tag) >= 0 ? tag : "";
+        return offered(tag) >= 0 ? tag : "";
     }
 
     static int selected(Context c) {
-        return Math.max(0, indexOf(saved(c)));
+        return Math.max(0, offered(saved(c)));
     }
 
     static void save(Context c, String tag) {
-        int i = indexOf(tag);
+        int i = offered(tag);
         c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString(KEY, i >= 0 ? tag : "").apply();
     }
 
     static String[] labels(Context c) {
-        String[] labels = new String[TAGS.length];
+        String[] labels = new String[OFFERED.length];
         labels[0] = c.getString(R.string.settings_language_system);
-        for (int i = 1; i < TAGS.length; i++) labels[i] = NATIVE_NAMES[i];
+        for (int i = 1; i < OFFERED.length; i++) labels[i] = NATIVE_NAMES[indexOf(OFFERED[i])];
         return labels;
     }
 
@@ -133,6 +138,11 @@ final class AppLanguage {
         Locale have = c.getResources().getConfiguration().getLocales().get(0);
         return !have.getLanguage().equals(want.getLanguage())
                 || !have.getCountry().equals(want.getCountry());
+    }
+
+    /** -1: not offered, as a language that an earlier version offered. */
+    static int offered(String tag) {
+        return java.util.Arrays.asList(OFFERED).indexOf(tag == null ? "" : tag);
     }
 
     private static int indexOf(String tag) {

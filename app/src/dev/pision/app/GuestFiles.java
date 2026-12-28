@@ -46,7 +46,8 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
-    static void install(Context c, File root, boolean enableCamera, boolean enableSileo, boolean islandFill) {
+    /** Pision: false: visionOS cannot start with what is in its root (docs/vision/starting.md, "When a start fails"). */
+    static boolean install(Context c, File root, boolean enableCamera, boolean enableSileo, boolean islandFill) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
@@ -54,7 +55,17 @@ final class GuestFiles {
             daemonJobs(c, root, false, null);
             timeZone(root, device);
             registry(c, root);
-            return;
+            return true;
+        }
+        // Pision: visionOS gets the speaker's driver, the DNS bridge and the bundle for arkitd, built for
+        // visionOS (build-audio.sh, build-dns.sh, build-arkit.sh), and none of the other pieces below, which
+        // are built for iOS (docs/vision/sound.md).
+        boolean ready = true;
+        if (device == Device.VISION) {
+            copyCached(c, "assets/audio-xros/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
+            copyCached(c, "assets/daemons-xros/", new File(root, "usr/libexec"));
+            // Our algorithms for arkitd; none is supported where ikernel has no tracking for them.
+            ready = tracking(c, root);
         }
         if (device.tvos()) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
@@ -64,9 +75,9 @@ final class GuestFiles {
         if (!device.ios()) {  // the daemons and the driver are built for iOS
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
-            daemonJobs(c, root, false, null);
-            registry(c, root);
-            return;
+            ready &= daemonJobs(c, root, false, null);
+            ready &= registry(c, root);
+            return ready || device != Device.VISION;
         }
         if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
@@ -103,6 +114,24 @@ final class GuestFiles {
             Log.w(TAG, "cannot prepare rootless bootstrap", e);
             // Not to be tried again at every boot: Settings shows it off and downloads again.
             if (!SileoBootstrap.isInstalled(root)) SileoDownload.reject(downloads);
+        }
+        return true;
+    }
+
+    /**
+     * Pision: hands, look and head come to visionOS through this bundle alone, and it goes with this build's ikernel.
+     * False: the package has it, and it could not be put into the root.
+     */
+    private static boolean tracking(Context c, File root) {
+        String prefix = "assets/arkit/PisionARKit.bundle/";
+        File to = new File(root, "System/Library/ARKit/Bundles/PisionARKit.bundle");
+        try {
+            BundleAssets.install(new File(c.getApplicationInfo().sourceDir), prefix, to, true, GuestFiles::chmod,
+                    BundleAssets.stampFile(new File(c.getFilesDir(), "bundle-stamps"), prefix, to));
+            return true;
+        } catch (IOException e) {
+            Log.e(TAG, "cannot install " + prefix, e);
+            return false;
         }
     }
 
@@ -412,13 +441,14 @@ final class GuestFiles {
      * older one made it, from the device tree the root keeps, or, in a root installed before
      * it kept one, from the download's or by updating the existing registry in place.
      */
-    private static void registry(Context c, File root) {
+    private static boolean registry(Context c, File root) {
         File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-        if (!fwprep.exists()) return;
+        if (!fwprep.exists()) return false;
         File tree = new File(FirmwareDownload.dir(c), Device.current(c).deviceTree());
         java.util.List<String> cmd = new java.util.ArrayList<>(
                 Arrays.asList(fwprep.getPath(), "registry", "-root", root.getPath()));
         if (tree.exists()) cmd.add(tree.getPath());
+        if (Device.current(c) == Device.VISION) return visionStep("registry", cmd, new File(root.getParentFile(), "fwprep-registry.log"));
         try {
             Process p = new ProcessBuilder(cmd)
                     .redirectErrorStream(true)
@@ -426,11 +456,21 @@ final class GuestFiles {
                     .start();
             if (!BootWait.exited(p, 30)) p.destroy();
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
+            else return true;
         } catch (IOException e) {
             Log.w(TAG, "cannot make the registry again", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+        return false;
+    }
+
+    /** Pision: one of fwprep's steps before a start of visionOS, which cannot do without it: false, it failed. */
+    private static boolean visionStep(String what, java.util.List<String> command, File log) {
+        String wrong = VisionPrep.run(command, log, VisionPrep.SECONDS);
+        if (wrong != null) Log.e(TAG, "fwprep " + what + " failed, and visionOS is not started: " + wrong);
+        else for (String said : VisionPrep.warnings(log)) Log.w(TAG, said);
+        return wrong == null;
     }
 
     /**
@@ -479,18 +519,21 @@ final class GuestFiles {
             java.util.List<String> command = new java.util.ArrayList<>(
                     java.util.Arrays.asList(fwprep.getPath(), "job", "-root", root.getPath()));
             if (packages) command.add("-packages");
+            if (Device.current(c) == Device.VISION) VisionMode.jobOptions(root.getParentFile(), command);  // Pision
             if (CarPlay.enabled(c)) command.add("-carplay");
             if (islandFill != null) {
                 command.add("-island-fill");
                 command.add(islandFill);
             }
+            if (Device.current(c) == Device.VISION) return visionStep("job", command, new File(root.getParentFile(), "fwprep-job.log"));
             Process p = new ProcessBuilder(command)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
                     .start();
             if (!BootWait.exited(p, 30)) p.destroy();
             else if (p.exitValue() == 0) return true;
-            else Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
+            else Log.e(TAG, "fwprep job failed (files/fwprep-job.log): " // Pision: with what it said
+                    + String.join(" | ", Kernel.lines(new File(root.getParentFile(), "fwprep-job.log"))));
         } catch (IOException e) {
             Log.w(TAG, "cannot register guest daemons", e);
         } catch (InterruptedException e) {

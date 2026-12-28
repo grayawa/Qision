@@ -26,16 +26,30 @@ import java.util.zip.ZipOutputStream;
  * The logs, for a problem's report: one ZIP archive, shared with what the user picks (the
  * settings' "share the logs", SettingsActivity), through LogProvider. In it: this device and
  * app (SettingsActivity.device), what files/ holds, ikernel's log and those of the GPU's host
- * and the firmware's preparation, the debugging files beside them, this app's logcat and iOS's
- * crash reports. A log is its last LOG_TAIL bytes: ikernel's grows for as long as iOS runs.
+ * and the firmware's preparation, the debugging files beside them, Pision's own lines of the
+ * logcat (TAGS) and iOS's crash reports. A log is its last LOG_TAIL bytes: ikernel's grows for as long as iOS runs.
+ * Pision: and the logs of visionOS's last starts (app/xr, StartLogs), as text.
  */
 final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
     private static final int CRASH_REPORTS = 30;
-    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log"};
+    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log",
+        "android-exits.log", "root/private/var/idroid/memory.log", "root/private/var/idroid/home-net.log"};  // Pision
     private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args"};
     private static final String[] CRASH_DIRS = {
         "root/private/var/mobile/Library/Logs/CrashReporter", "root/private/var/root/Library/Logs/CrashReporter",
+    };
+
+    /**
+     * Pision: the tags of the log lines Pision writes itself, Java and native, and of Android's lines about a crash
+     * (the last three). Only these go into the ZIP: PICO's own libraries write into this process's log too, and what
+     * they say there is not ours to pass on. scripts/check-log-tags.py fails where a line of ours has another tag.
+     */
+    static final String[] TAGS = {
+        "iDroid", "iDroid.MotionSensors", "iDroidAudio", "iDroidBluetooth", "iDroidCamera", "iDroidCarPlay",
+        "iDroidColor", "iDroidEncoder", "iDroidHaptic", "iDroidLight", "iDroidPriv", "iDroidVideo", "MicLink",
+        "PisionApps", "PisionCrown", "PisionVolume", "PisionXR",
+        "AndroidRuntime", "DEBUG", "libc",
     };
 
     private LogShare() {}
@@ -54,6 +68,7 @@ final class LogShare {
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
             tail(out, PREVIOUS, new File(home, PREVIOUS), PREVIOUS_BYTES);
+            starts(out, new File(home, "starts"), STARTS_BYTES);
             logcat(out);
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
         });
@@ -228,6 +243,39 @@ final class LogShare {
         }
     }
 
+    /** Pision: of the last starts' logs together, packed. A start's two are of 2 MB each at most, and usually a tenth of that packed. */
+    private static final long STARTS_BYTES = 8L << 20;
+
+    /** The newest start first, as long as there is room for its logs; starts/ has a directory for each, named by its time. */
+    static void starts(ZipOutputStream out, File starts, long room) throws IOException {
+        File[] all = starts.listFiles(File::isDirectory);
+        if (all == null) return;
+        Arrays.sort(all);
+        for (int i = all.length - 1; i >= 0; i--) {
+            File[] logs = all[i].listFiles(File::isFile);
+            if (logs == null) continue;
+            Arrays.sort(logs);
+            for (File log : logs) {
+                String name = "starts/" + all[i].getName() + "/" + log.getName().replaceFirst("\\.gz$", "");
+                if (log.length() > room) {
+                    text(out, name + ".left-out.txt", log.length() + " bytes packed, too large\n");
+                    continue;
+                }
+                try (InputStream in = new java.util.zip.GZIPInputStream(new java.io.FileInputStream(log))) {
+                    room -= log.length();
+                    ZipEntry entry = new ZipEntry(name);
+                    entry.setLastModifiedTime(FileTime.fromMillis(log.lastModified()));
+                    out.putNextEntry(entry);
+                    byte[] buf = new byte[64 << 10];
+                    for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                } catch (IOException e) {
+                    // One that is gone, as a start has just begun, or damaged does not spoil the rest.
+                }
+                out.closeEntry();
+            }
+        }
+    }
+
     private static final String PREVIOUS = "ikernel.previous.log";
     private static final int PREVIOUS_BYTES = 64 * 1024;
 
@@ -268,11 +316,18 @@ final class LogShare {
         }
     }
 
-    /** This app's own log lines (an app reads no one else's), the last LOGCAT_TAIL bytes of them. */
+    /** The command that says the log's lines with one of TAGS, and no other. */
+    static java.util.List<String> logcatCommand() {
+        java.util.List<String> command = new java.util.ArrayList<>(Arrays.asList("logcat", "-d", "-v", "threadtime", "-s"));
+        for (String tag : TAGS) command.add(tag + ":V");
+        return command;
+    }
+
+    /** Pision's own log lines, the last LOGCAT_TAIL bytes of them. */
     private static void logcat(ZipOutputStream out) throws IOException {
         Process p;
         try {
-            p = new ProcessBuilder("logcat", "-d", "-v", "threadtime").redirectErrorStream(true).start();
+            p = new ProcessBuilder(logcatCommand()).redirectErrorStream(true).start();
         } catch (IOException | SecurityException e) {
             text(out, "logcat.txt", "logcat did not start: " + e + "\n");
             return;
@@ -314,7 +369,7 @@ final class LogShare {
         } catch (RuntimeException ignored) {
             range = "unavailable"; // Optional diagnostics must never cost the raw log.
         }
-        text(out, "logcat-coverage.txt", "Bytes omitted by iDroid: " + (total - size)
+        text(out, "logcat-coverage.txt", "Bytes omitted by Pision: " + (total - size)
                 + "\nRead completed: " + complete + "\nFirst and last threadtime (device local): " + range
                 + "\nAndroid may already have discarded earlier entries.\n");
     }

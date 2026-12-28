@@ -12,6 +12,8 @@ import java.io.File;
  * /private/var/idroid/home-ready once SpringBoard has finished starting, and its Apple
  * logo boot screen is gone. A file, not a message: it says so as well to an app process that
  * comes later, or was not looking then. Kernel.boot removes it before it boots iOS.
+ * visionOS has no such daemon: there ikernel writes it, at the first picture that shows
+ * something (kernel/vision_picture.h).
  */
 final class HomeReady {
     private static final String NAME = "home-ready";

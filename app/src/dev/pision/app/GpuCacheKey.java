@@ -21,7 +21,9 @@ final class GpuCacheKey {
      * compiled shaders. Everything else counts, so a GPU library added later is never missed.
      */
     private static final Set<String> NOT_GPU = new HashSet<>(Arrays.asList(
-            "libikernel.so", "libidroidpanel.so", "libidroidrelay.so", "libfwprep.so"));
+            "libikernel.so", "libidroidpanel.so", "libidroidrelay.so", "libfwprep.so",
+            // Pision's OpenXR host and the loader it links: in the app's process, never in gpu-host's.
+            "libpisionxr.so", "libopenxr_loader.so"));
 
     static String content(File host, File bundle, String system) throws IOException {
         // Include optional drivers, their helpers and the compiler, even if their names

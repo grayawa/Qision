@@ -31,6 +31,25 @@ final class DisplayLink {
         }
     }
 
+    private static volatile int listenError;  // errno; 0: it listens, or has not been asked
+
+    /**
+     * Pision: whether visionOS's pictures can reach this app at all: waits until the link listens, or cannot (within
+     * seconds). Then no picture would ever come, so nothing is started. Asked again it tries again. Not on the main thread.
+     */
+    static boolean listen() {
+        if (!LOADED) return false;
+        int error = listenNative();
+        listenError = error;
+        if (error != 0) android.util.Log.e("PisionXR", "the display link cannot listen (errno " + error + "): no picture could come");
+        return error == 0;
+    }
+
+    /** Pision: what listen() found last. */
+    static boolean cannotListen() {
+        return !LOADED || listenError != 0;
+    }
+
     /** The surface the layer lies on, or null when there is none. */
     static synchronized void surface(PanelView view, Surface surface) {
         surface(view, view, surface);
@@ -48,6 +67,7 @@ final class DisplayLink {
         // Parent the GPU layer to the target view alongside the canvas, not inside that crop.
         SurfaceControl parent = surface != null && target != null && Build.VERSION.SDK_INT >= 34
                 ? target.getSurfaceControl() : null;
+        setDisplayP3(Device.current(view.getContext()) == Device.VISION);  // Pision: visionOS draws for one
         setSurface(surface, parent != null && parent.isValid() ? parent : null);
     }
 
@@ -110,6 +130,8 @@ final class DisplayLink {
      * the panel lays out again by it. The main thread's, where there is one to post to.
      */
     private static void onFrameSize() {
+        long size = frameSize();
+        VisionMode.pictureSize((int) (size >>> 32), (int) size);  // Pision: logs a size visionOS does not draw
         PanelView view = owner;
         if (view != null) view.post(view::layoutByFrameSize);
     }
@@ -153,6 +175,9 @@ final class DisplayLink {
     private static native void setPacing(long periodNanos, long durationNanos, boolean drag);
 
     private static native void setSurface(Surface surface, SurfaceControl parent);
+    static native boolean handoff(int milliseconds);
+
+    private static native void setDisplayP3(boolean p3);
 
     private static native void setFrameRate(float hz);
 
@@ -165,6 +190,8 @@ final class DisplayLink {
     private static native boolean onScreenNative();
 
     private static native boolean listeningNative(String path);
+
+    private static native int listenNative();
 
     private static native void setPanel(int left, int top, int width, int height, int quarterTurns, boolean on);
 

@@ -297,7 +297,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final Object drawLock = new Object();  // one drawing at a time: the link's thread, the main one, a boot's
     private PanelLink link;
 
-    private final BootAnimation animation = new BootAnimation();
+    private final PisionBoot animation = new PisionBoot(getContext());
     private boolean bootShown;  // guarded by lock; once per iOS boot, even across panel loss
     private long downSince = SystemClock.uptimeMillis();  // guarded by lock; when iOS was last seen missing
     private long splashStart;          // guarded by lock; when the animation began, 0 while it is not shown
@@ -525,7 +525,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                             : (height > width);
                 }
             }
-            if (naturalLandscape) q = (q + 1) & 3;
+            // A window taller than wide on an upright display is a portrait panel whatever the
+            // display's own shape: a headset's spatial shell, or a split or freeform window on a
+            // tablet. The display's natural landscape describes the whole screen, not the window.
+            boolean portraitWindow = width > 0 && height > width;
+            if (naturalLandscape && !((q & 1) == 0 && portraitWindow)) q = (q + 1) & 3;
         }
         return q;
     }
@@ -1407,7 +1411,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             long now = SystemClock.uptimeMillis();
             boolean up = up(now);
             moving = (surfaceReady || externalHolder != null) && (splashStart == 0 ? !up && !bootShown
-                    : splashFade != 0 || up || now - splashStart < (long) (BootAnimation.INTRO * 1000));
+                    : splashFade != 0 || up || now - splashStart < (long) (PisionBoot.INTRO * 1000));
         }
         if (moving && !ticking) {
             ticking = true;
@@ -1417,7 +1421,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** How far into its story the animation is at `now`, in seconds: it holds still at the end. Holds lock. */
     private float splashTime(long now) {
-        return Math.min(BootAnimation.INTRO, (now - splashStart) / 1000f);
+        return Math.min(PisionBoot.INTRO, (now - splashStart) / 1000f);
     }
 
     /**
@@ -1429,7 +1433,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             splashFade = 0;
             if (!bootShown && splashStart == 0 && now - downSince >= SPLASH_AFTER_MS) splashStart = now;
         } else if (splashStart != 0) {
-            if (splashFade == 0 && homeShown(now) && now - splashStart >= (long) (BootAnimation.INTRO * 1000))
+            if (splashFade == 0 && homeShown(now) && now - splashStart >= (long) (PisionBoot.INTRO * 1000))
                 splashFade = now;
             if (splashFade != 0 && now - splashFade >= SPLASH_FADE_MS) splashStart = splashFade = 0;
         }
@@ -1470,12 +1474,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int saved = opacity < 1 ? c.saveLayerAlpha(screen, (int) (255 * opacity)) : c.save();
         c.drawColor(Color.BLACK);
         float scale = Math.min(screen.width(), screen.height());
-        float unit = scale * SPLASH_WIDTH / BootAnimation.WIDTH;
-        float cy = screen.centerY() - (BootAnimation.TOP + BootAnimation.BOTTOM) / 2 * unit;
+        float unit = scale * SPLASH_WIDTH / PisionBoot.WIDTH;
+        float cy = screen.centerY() - (PisionBoot.TOP + PisionBoot.BOTTOM) / 2 * unit;
         animation.draw(c, screen.centerX(), cy, unit, t);
-        float told = Math.max(0, Math.min(1, (t - BootAnimation.INTRO + 0.6f) / 0.6f));
+        float told = Math.max(0, Math.min(1, (t - PisionBoot.INTRO + 0.6f) / 0.6f));
         if (told > 0) {
-            float y = cy + BootAnimation.BOTTOM * unit + scale * 0.14f;
+            float y = cy + PisionBoot.BOTTOM * unit + scale * 0.14f;
             textPaint.setAlpha((int) (200 * told));
             textPaint.setTextSize(scale * 0.045f);
             c.drawText(status, screen.centerX(), y, textPaint);
