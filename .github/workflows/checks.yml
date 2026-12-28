@@ -156,7 +156,7 @@ jobs:
         with:
           name: host-tests
           path: build/host/
-          retention-days: 1
+          retention-days: 30  # as long as GitHub lets a job of the run be started again
           if-no-files-found: error
 
   ikernel-tests:
