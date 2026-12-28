@@ -39,6 +39,7 @@ KERNEL_SETUP = r"""
 #include <map>
 #include <mutex>
 #include <vector>
+#include "kernel/frame_view.h"
 #include "kernel/gpu_link.h"
 namespace gpulink=idroid::gpulink;
 constexpr int32_t kIOReturnUnsupported=-1,kIOReturnBadArgument=-3;
@@ -55,6 +56,8 @@ namespace hostlink {
 struct Picture { unsigned surface=0; };
 int g_refresh_hz=120;
 void changed(){++scans;}
+static unsigned publishes=0,published=0;
+void publish_front(unsigned surface,bool=false,bool=false){published=surface;++publishes;}
 template<class A,class B> void set_scanout(A,B){++scanouts;}
 }
 namespace iosurface {
@@ -72,7 +75,7 @@ int32_t display_call(uint32_t op,std::initializer_list<uint64_t> args,uint64_t* 
 bool event_wait(uint64_t,uint64_t,uint32_t){
  ++waits;if(recovery_probe)recovery_probe();return wait_ok;
 }
-bool present_surface(uint32_t surface,bool* copied=nullptr,uint64_t=0,uint64_t=0,uint32_t=0,uint64_t=0){
+bool present_surface(uint32_t surface,bool* copied=nullptr,uint64_t=0,uint64_t=0,uint32_t=0,uint64_t=0,const FrameView& ={}){
  if(copied)*copied=false;
  if(surface){++view_posts;return false;}
  ++hides;if(recovery_probe)recovery_probe();return hide_ok;
@@ -81,14 +84,16 @@ bool present_surface(uint32_t surface,bool* copied=nullptr,uint64_t=0,uint64_t=0
 KERNEL_END = r"""
 }
 struct SwapEvent{uint64_t name,value;};
-struct Swap { uint64_t queued_ns=0; std::vector<SwapEvent> waits{{1,2}},signals{{3,4}}; };
+struct Swap { uint64_t queued_ns=0; std::vector<SwapEvent> waits{{1,2}},signals{{3,4}}; FrameView view{}; };
 struct Front{ std::mutex lock; unsigned id=0; hostlink::Picture picture; }g_front;
 std::atomic<bool> g_front_on_host{false};
 thread_local uint32_t t_front_read=0;
+bool published_front_lock(hostlink::Picture*){return false;}
 bool prepare_picture(uint32_t,uint32_t surface,hostlink::Picture* picture){
  ++iosurface::holds[surface];picture->surface=surface;return true;
 }
 void wait_failed(uint32_t,const SwapEvent&){}
+namespace vision { void picture_shown(uint32_t,const hostlink::Picture&){} }
 #define ILOG(...) ((void)0)
 """
 KERNEL_TESTS = r"""
@@ -100,7 +105,7 @@ int main(){
   g_front.id=old;g_front.picture.surface=old;
   iosurface::holds.clear();if(old)iosurface::holds[old]=1;
   auto pinned=iosurface::holds;if(old!=7)++pinned[7];
-  waits=hides=view_posts=scans=scanouts=0;
+  waits=hides=view_posts=scans=scanouts=0;hostlink::published=old;
   wait_ok=producer_ok;hide_ok=hidden;
   answer_status=kind==0 ? -2 : 0;
   answer_value=kind==0 ? static_cast<uint64_t>(Result::Released) : kind==1 ? 0 : 999;
@@ -121,6 +126,7 @@ int main(){
   assert(g_front.id==0 && g_front.picture.surface==0 && scans==0 && scanouts==0 &&
          "an unconfirmed source must not become panel scanout");
   assert(waits==1 && hides==1 && probes==2 && view_posts==0);
+  assert(hostlink::published==0 && "nor another process's panel link be given it");
   for(auto [id,holds]:iosurface::holds){(void)id;assert(holds==0);}
   assert(swap.signals.size()==1);
   recovery_probe={};
@@ -154,11 +160,12 @@ struct PresentStage{
 };
 struct Out{
  bool visible=true;
+ bool wait_slow(){return false;}
  void hide(){visible=false;}
  bool showing(){return visible;}
  bool wait_until_showing(std::chrono::milliseconds){visible=true;return true;}
  uint64_t display_period_ns(){return 8333333;}
- void note_presented(uint32_t swap,uint64_t target){assert(swap==17 && target==123456);++shows;}
+ void note_presented(uint32_t swap,uint64_t target,const uint64_t*){assert(swap==17 && target==123456);++shows;}
 };
 int64_t display_clamp_period_ns(int64_t a,uint64_t){return a;}
 struct RgfxPresentSurfaceWait;

@@ -36,8 +36,11 @@
 #           out (Turnip and the shim only, removing any stale libvulkan_panfrost.so), for
 #           hosts without PanVK's Linux toolchain. Without them the pinned sources
 #           (work/src/mesa, work/src/panvk) are built.
+# PISION_RELEASE=1 (Pision) makes lib without a path of this machine in it, for a package for others
+# (scripts/build-apk.sh), in a target directory of its own; then host packs that library.
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
+. "$REPO/scripts/release-paths.sh"
 DIST=$GPU_OUT/dist
 T=aarch64-linux-android
 
@@ -47,25 +50,36 @@ build_lib() {
     # the pinned git source and build the unpatched library. Nothing says so; the build
     # succeeds, the library installs, and the runtime then refuses a device the patch took.
     gpu_check_m2v
+    local TARGET=$RVG/target
+    local -a CONFIG=()
+    if [ "${PISION_RELEASE:-}" = 1 ]; then
+        TARGET=$RVG/target-release
+        # As a --config, for then the flags of the working copy's own .cargo/config.toml stay.
+        CONFIG=(--config "target.$T.rustflags=[$(release_rust_flags "${CARGO_HOME:-$HOME/.cargo}=/cargo" "$GPU_SRC=/src")]")
+        CFLAGS_aarch64_linux_android=$(release_c_flags "${CARGO_HOME:-$HOME/.cargo}=/cargo" "$GPU_SRC=/src" "$NDK=/ndk")
+        export CFLAGS_aarch64_linux_android CXXFLAGS_aarch64_linux_android=$CFLAGS_aarch64_linux_android
+    fi
     (cd "$RVG" &&
+        export CARGO_TARGET_DIR="$TARGET" &&
         # 16 KiB jemalloc page size works on both 4 KiB and 16 KiB Android arm64 kernels;
         # pass NDK's LLVM binutils so jemalloc's configure does not pick up host tools.
         export JEMALLOC_SYS_WITH_LG_PAGE=14 \
             AR="$NDK_BIN/llvm-ar" \
             NM="$NDK_BIN/llvm-nm" \
             RANLIB="$NDK_BIN/llvm-ranlib" &&
-        cargo rustc --release --target $T -p reims-vgpu-c --lib --crate-type cdylib \
+        cargo rustc ${CONFIG[@]+"${CONFIG[@]}"} --release --target $T -p reims-vgpu-c --lib --crate-type cdylib \
             --no-default-features --features vulkan -- -C link-arg=-Wl,-soname,libreims_vgpu.so &&
-        cargo build --release --target $T -p reims-vgpu-c -p reims-vgpu-vulkan \
+        cargo build ${CONFIG[@]+"${CONFIG[@]}"} --release --target $T -p reims-vgpu-c -p reims-vgpu-vulkan \
             --no-default-features --features reims-vgpu-c/vulkan --bin reims-vgpu-compile)
     rm -rf "$DIST/include/kext"
     mkdir -p "$DIST/lib" "$DIST/bin" "$DIST/include/kext"
-    cp "$RVG/target/$T/release/libreims_vgpu_c.so" "$DIST/lib/libreims_vgpu.so"
-    cp "$RVG/target/$T/release/reims-vgpu-compile" "$DIST/bin/"
+    cp "$TARGET/$T/release/libreims_vgpu_c.so" "$DIST/lib/libreims_vgpu.so"
+    cp "$TARGET/$T/release/reims-vgpu-compile" "$DIST/bin/"
     cp "$RVG/crates/reims-vgpu-c/include/reims_vgpu.h" "$DIST/include/"
     cp "$RVG/crates/reims-vgpu-graphics/include"/*.h "$DIST/include/"
     cp "$RVG/guest/kext/src"/*.hpp "$DIST/include/kext/"
     lib_notices "$DIST/LICENSES.txt"
+    python3 "$REPO/scripts/notices.py" rust "$RVG" "$T" >> "$DIST/LICENSES.txt"  # Pision: all the other crates too
     "$CC_aarch64_linux_android" -std=c11 -Wall -Wextra -Werror -pedantic -I "$DIST/include" \
         "$RVG/crates/reims-vgpu-c/tests/c/harness.c" -L "$DIST/lib" -lreims_vgpu \
         -Wl,-rpath,'$ORIGIN/../lib' -o "$DIST/bin/harness"
@@ -179,7 +193,7 @@ build_bundle() {
     SDK=$(xcrun --sdk iphoneos --show-sdk-path)
     mkdir -p "$OBJ"
     local COMMON="-arch arm64e -isysroot $SDK -miphoneos-version-min=$MIN -std=c++17 -Os -Wall -Wextra -Werror \
-      -Wno-unused-parameter -I $COMPAT -I $SRC/src -I $RVG/crates/reims-vgpu-graphics/include"
+      -Wno-unused-parameter -I $COMPAT -I $SRC/src -I $RVG/crates/reims-vgpu-graphics/include -I $REPO/gpu/bundle"
     local OBJC="-fobjc-arc -Wno-unguarded-availability-new -Wno-deprecated-declarations \
       -Wno-objc-protocol-method-implementation -include $COMPAT/RgfxIOSPrefix.h \
       -Wno-protocol -Wno-incomplete-implementation -Wno-objc-protocol-property-synthesis"
@@ -260,6 +274,22 @@ build_bundle() {
     : > "$W/wire-version-$WIRE"
     codesign --force --sign - "$W"
     echo "built $W"
+    # visionOS's (Pision): the same objects linked once more and marked as visionOS's, as the
+    # watch's are. Unlike the watch's, every symbol the bundle imports is in the xros SDK's
+    # frameworks, so it needs no compat file (the watch's: gpu/bundle/compat/watch).
+    local X=$GPU_OUT/bundle-xros/reims-graphics.bundle
+    rm -rf "$X"; mkdir -p "$X"
+    xcrun clang++ -arch arm64e -isysroot "$SDK" -miphoneos-version-min="$MIN" -fobjc-arc \
+        -Wl,-objc_stubs_small -bundle -undefined dynamic_lookup \
+        -framework Metal -framework Foundation -framework IOKit -framework IOSurface \
+        -F "$COMPAT" -framework IOGPU "$OBJ"/*.o "$OUT/clock-icon-ticks.o" -o "$X/reims-graphics.ios"
+    xcrun vtool -set-build-version visionos "${XROS_MIN:-27.0}" "${XROS_MIN:-27.0}" -replace \
+        -output "$X/reims-graphics" "$X/reims-graphics.ios"
+    rm "$X/reims-graphics.ios"
+    sed -e 's/MacOSX/XROS/' "$SRC/Info.plist" > "$X/Info.plist"
+    : > "$X/wire-version-$WIRE"
+    codesign --force --sign - "$X"
+    echo "built $X"
     # macOS's: reims-vgpu's own guest bundle build (arm64e + arm64 universal, Contents/MacOS layout).
     local M=$GPU_OUT/bundle-mac
     rm -rf "$M"; mkdir -p "$M"
@@ -288,7 +318,7 @@ build_host() {
     cp "$DIST/LICENSES.txt" "$H/LICENSES.txt"
     "$CXX_aarch64_linux_android" -std=c++17 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
         -I "$wire_inc" -I "$DIST/include" -I "$kext_inc" \
-        -I "$REPO/kernel" "$REPO/gpu/host/gpu-host.cpp" -o "$H/bin/gpu-host" \
+        -I "$REPO/kernel" "$REPO/gpu/host/gpu-host.cpp" "$REPO/kernel/counter.cpp" -o "$H/bin/gpu-host" \
         -L "$DIST/lib" -lreims_vgpu -lmediandk -lnativewindow -landroid -static-libstdc++ \
         -Wl,-rpath,'$ORIGIN/../lib:$ORIGIN'
     echo "built $H/bin/gpu-host"
@@ -324,8 +354,8 @@ shim_notices() {
     echo "== linkernsbypass (libadrenotools)"; cat "$GPU_SRC/libadrenotools/lib/linkernsbypass/LICENSE"; echo
 }
 
-# libidroid_vulkan.so (vulkan_shim.c, with vulkan_adapt.c) and libadrenotools' hooks, in
-# build/gpu/driver: what gpu-host --driver and --adapt load.
+# libidroid_vulkan.so (vulkan_shim.c, with vulkan_adapt.c, vulkan_direct.c, vulkan_memory.c and vulkan_making.c) and libadrenotools' hooks, in
+# build/gpu/driver: what gpu-host --driver, --adapt and --direct load.
 build_shim() {
     local D=$GPU_OUT/driver A=$GPU_OUT/adrenotools
     mkdir -p "$D"
@@ -336,13 +366,19 @@ build_shim() {
     for hook in main_hook hook_impl file_redirect_hook gsl_alloc_hook; do
         "$NDK_BIN/llvm-strip" -o "$D/lib$hook.so" "$A/src/hook/lib$hook.so"
     done
-    # The shim, its one symbol exported (the C++ runtime it links stays its own), named
+    # The shim, only its own symbols exported (the C++ runtime it links stays its own), named
     # libvulkan.so.1: gpu-host.cpp (use_driver) says why.
     "$CC_aarch64_linux_android" -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
         -I "$GPU_SRC/libadrenotools/include" -c "$REPO/gpu/host/vulkan_shim.c" -o "$A/vulkan_shim.o"
     "$CC_aarch64_linux_android" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -fPIC \
         -c "$REPO/gpu/host/vulkan_adapt.c" -o "$A/vulkan_adapt.o"
-    "$CXX_aarch64_linux_android" -shared -o "$A/libidroid_vulkan.so" "$A/vulkan_shim.o" "$A/vulkan_adapt.o" \
+    "$CC_aarch64_linux_android" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -fPIC \
+        -c "$REPO/gpu/host/vulkan_direct.c" -o "$A/vulkan_direct.o"
+    "$CC_aarch64_linux_android" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -fPIC \
+        -c "$REPO/gpu/host/vulkan_memory.c" -o "$A/vulkan_memory.o"
+    "$CC_aarch64_linux_android" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -fPIC \
+        -c "$REPO/gpu/host/vulkan_making.c" -o "$A/vulkan_making.o"
+    "$CXX_aarch64_linux_android" -shared -o "$A/libidroid_vulkan.so" "$A/vulkan_shim.o" "$A/vulkan_adapt.o" "$A/vulkan_direct.o" "$A/vulkan_memory.o" "$A/vulkan_making.o" \
         -Wl,-soname,libvulkan.so.1 -Wl,--version-script,"$REPO/gpu/host/vulkan_shim.map" \
         -Wl,--exclude-libs,ALL "$A/libadrenotools.a" "$A/lib/linkernsbypass/liblinkernsbypass.a" \
         -landroid -ldl -llog -static-libstdc++

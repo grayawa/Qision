@@ -34,7 +34,7 @@ same thing as adb's shell user, for development.
 | --- | --- |
 | `gpu/patches/` | this tree's changes to the upstream sources, each against one commit, a series of patches for each, one change a patch: `reims-vgpu/` (the library's Android port, its Android window, the bundle's iOS changes), `metal2vulkan/` (driver workarounds, the floor's optional features, the XR10 blends), and `mesa/` (Android gralloc modifier import for Turnip). `reims-vgpu/prepare.sh` runs `android-as-linux.py`, the mechanical first step of the port, on the pinned commit before the series: the patches hold only what was written by hand ([The patches](#the-patches)) |
 | `gpu/sources.lock` | the upstream sources and the commit of each this tree is made against |
-| `gpu/host/` | `gpu-host`, `vulkan_shim.c` for `--driver` (Mesa's Turnip or PanVK through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md), [docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)) and `vulkan_adapt.c` for `--adapt` (Vulkan 1.1 and 1.2) |
+| `gpu/host/` | `gpu-host`, `vulkan_shim.c` for `--driver` (Mesa's Turnip or PanVK through libadrenotools, [docs/gpu/adreno-740-turnip.md](https://github.com/tiann/iDroid/blob/f24c02b3/docs/gpu/adreno-740-turnip.md), [docs/gpu/mali-panvk.md](https://github.com/tiann/iDroid/blob/f24c02b3/docs/gpu/mali-panvk.md)), `vulkan_adapt.c` for `--adapt` (Vulkan 1.1 and 1.2) and, for Pision, `vulkan_direct.c` for `--direct` (pictures drawn into the OpenXR host's own images, [docs/vision/frames.md](../docs/vision/frames.md), "Drawn into PICO's images") |
 | `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework; `watch/`: two constants of Metal that watchOS's does not export, for the watch's bundle (the same objects linked once more and marked as watchOS's, `build/gpu/bundle-watch`, which `build-apk.sh` packs as `assets/gpu-watch`) |
 | `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
 | `gpu/tests/` | tests run on the device |
@@ -115,9 +115,9 @@ Adreno 6xx and 7xx and PanVK for ARM Mali's kbase, with libadrenotools' hooks an
 package, system or driver mode changes, Auto tries the device's own driver first; a usable system driver
 keeps drawing, and a bundled driver is the fallback. A chosen bundled driver is tried first.
 Turnip is preferred on the SoCs that need it (the Adreno 740's case,
-[docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)), and in Auto PanVK is
+[docs/gpu/adreno-740-turnip.md](https://github.com/tiann/iDroid/blob/f24c02b3/docs/gpu/adreno-740-turnip.md)), and in Auto PanVK is
 considered only on Mali's kbase
-([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)). The host is started with `--driver`
+([docs/gpu/mali-panvk.md](https://github.com/tiann/iDroid/blob/f24c02b3/docs/gpu/mali-panvk.md)). The host is started with `--driver`
 on the package's library directory. `files/gpu-driver` keeps which driver the last host took
 a device with (and an optional third line, `adapt` or `small`, when the winning attempt used
 a reduced mode after a capability refusal), tried first at the next boot while the package,
@@ -131,7 +131,7 @@ newer. `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere, with
 `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
 built into it); `PANVK=FILE` takes a `libvulkan_panfrost.so` with `PANVK_NOTICES=FILE`;
 `PANVK=none` leaves PanVK out (Turnip and the shim only), for hosts without PanVK's Linux
-toolchain ([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)).
+toolchain ([docs/gpu/mali-panvk.md](https://github.com/tiann/iDroid/blob/f24c02b3/docs/gpu/mali-panvk.md)).
 
 If the host fails to start, the guide checks the GPU again without a display.
 A successful check lets the user retry the boot. If every driver attempt reports
@@ -432,7 +432,7 @@ intervals that can overlap the start and end of the run.
 
 Without root, `gpu-host`'s log counts the frames the window sent to the app's layer each second
 (`the display: N frames to the app`), and `adb shell input swipe` drags
-([docs/gpu/powervr.md](../docs/gpu/powervr.md) says how, on the Pixel 11 Pro).
+([docs/gpu/powervr.md](https://github.com/tiann/iDroid/blob/f24c02b3/docs/gpu/powervr.md) says how, on the Pixel 11 Pro).
 
 `gpu-host -v` (the default) logs once a second per client its calls and the GPU's time,
 and each second's frames from the compositor's swap to the window's picture (the frame hint);
@@ -446,6 +446,21 @@ long: compare the two on a phone whose governor holds its CPUs slow. iOS's own f
 under the hint too, in a second session (`the frame hint: a session of iOS's N threads`): ikernel
 names the thread that gives the compositor's swaps and the main thread of each process spawned as
 an app (`kFrameThread`).
+
+A command buffer's `GPUEndTime` is the moment the GPU ended it and not the moment the guest took its
+record: the host hands its clock, the CPU's counter and the counter's rate over with each wake of the
+guest's completion thread (`gpu/host/completion_clock.hpp`), and the bundle places the end by them,
+never before the truth (`gpu/bundle/gpu_end_clock.h`, `tests/host/test_gpu_end_clock.py`). With `-v` a
+`gpu ends` line every five seconds says how many ends were placed and how long after them their
+records were taken.
+
+`--env RVG_DUMP_TEXTURES=DIR` lets the host copy out what named shaders read and write, to see which
+step of a frame goes wrong. Write parts of function names, one a line, to a file and rename it to
+`DIR/go`: the first two encoders that run such a function are copied right after they end, with the
+textures and the first 1 KiB of the buffers bound, and a render pass's attachments and resolve
+textures. `DIR/rN.txt` has a line for each raw file (`rt_platform/dump.rs` says how it lies). A round
+copies at most 384 MiB; multisample, memoryless and depth textures are only named. `--env
+M2V_TRACE_PASSES=8` beside it lists the passes of every eighth command buffer with their functions.
 
 An app's main thread can spend most of a refresh preparing a frame that the
 host then copies quickly. The guest session reports the larger of the host's
@@ -477,8 +492,25 @@ shows `?` for that interval. Each colour lists its slot, texture index, format, 
 Metal load and store, then initial Vulkan load and store numbers. For example
 `DontCare+DontCare>1+0~6@0` means clear and initially store, final discard mask 0x6
 (slots 1 and 2), no interruptions. The mask and interruption count apply to the whole
-render encoder. Each interval includes preceding GPU stalls. A sample fits 256 intervals
+render encoder. `x2` and `s4` after the size are its layers and samples, `^N` after a colour
+the texture it resolves into, `/d#` and `/s#` its depth and stencil. After the time,
+`{name*3:1200;other*1:0+}` lists the fragment functions it drew with, each with its draws and
+their vertices (an indexed draw's indices) times the instances, `+` where only the GPU knows
+some of them. A tile function's dispatch is a `T` interval, with the bytes it copies, inside its
+render encoder's. Each interval includes preceding GPU stalls. A sample fits 256 intervals
 and reports truncation. Leave the variable unset for frame-rate comparisons.
+
+With `--env M2V_TRACE_RUNS=1` beside it, `~N` after a function's vertices counts its fragment
+shader's runs, `{name*3:1200~8123}`: divided by the pixels it covers, 1 is once per pixel, 4 once per
+sample in a pass of 4, less than 1 is hidden behind something drawn before. A query around each draw
+counts them (the first 1024 draws of a sample), which costs the pass time of its own: read the times
+in a run without it.
+
+`gpu-host --env M2V_TRACE_MAKES=1` writes a line for each pipeline the driver makes: its time, its thread, and what
+the driver was handed, by checksum, which is the same in every run.
+
+For visionOS the app adds `--no-uniforms`: `--trace` then leaves out the compute kernels' uniforms, which hold the
+head's pose and the gaze.
 
 For a device loss, use `--trace-pipelines` to log the guest pipeline IDs and their
 shader names at creation. Match a pipeline state ID in the driver's outstanding work
@@ -661,8 +693,17 @@ original stores before the next load. On PowerVR driver build 6967606 (26.1), a
 secondary command buffer that inherits a dynamic rendering ends in a crash inside
 a later `vkQueueSubmit` (#3347), so its dynamic renderings record on the primary
 with their original stores (`DriverBug::SecondaryInDynamicRendering`). The initial zero clear, subpass ordering
-and load-to-read dependency stay in place. Late colour, depth, or stencil store action changes, queries, additional planes, source attachment stand-ins or YCbCr targets,
-`StoreAndMultisampleResolve` and layered rendering keep their stores (`MultisampleResolve` passes with stand-in or copy-out resolves still discard the `Memoryless` multisample source while keeping the resolved image's store). Pass traces mark omitted stores as `~<colour_hex>` with an optional `:d` / `:s` / `:ds` suffix for discarded depth/stencil.
+and load-to-read dependency stay in place. A stored two-plane colour keeps
+both stores. Its separate alpha input follows the Metal colour slots, so a
+direct draw reading that colour need not write descriptors for unrelated
+scratch inputs. Writing one can commit the whole image on Adreno. Other
+single-plane scratch colours can still be discarded. A layered pass can
+discard each layer and a visibility query can count samples without a store.
+Late store action changes, source attachment stand-ins, YCbCr targets and
+`StoreAndMultisampleResolve` keep their stores. A stand-in or copy-out
+resolve keeps the resolved image's store and can still discard its
+`Memoryless` multisample source. Pass traces mark omitted stores as
+`~<colour_hex>` with an optional `:d` / `:s` / `:ds` suffix for discarded depth/stencil.
 
 When the decoder can bound every draw by the union of its scissors, both
 dynamic rendering and render pass objects can clip a scratch colour clear to
@@ -869,33 +910,43 @@ has them).
 `gpu/patches/NAME/` is this tree's changes to one upstream source as a series: unnumbered
 `<slug>.patch` files (each one change with its reason, written by `git format-patch` without a
 numeric prefix; duplicate slugs in the same series are disambiguated as `<slug>-2.patch`,
-`<slug>-3.patch`, …) listed in apply order in `gpu/patches/NAME/series` (one filename per line,
-blank lines and `#` comments ignored, applied by `git am`). In `work/src/NAME` the series is the
+`<slug>-3.patch`, …) listed in apply order in `gpu/patches/NAME/series`, then `series.pision` where
+present (one filename per line, blank lines and `#` comments ignored, applied by `git am`).
+In `work/src/NAME` the series is the
 branch `idroid`: the pinned commit, then what `prepare.sh` does to it where there is one, then a
 commit for each patch. `refs/idroid/base` names the commit the series starts after.
+
+For `reims-vgpu` and `metal2vulkan`, keep `series` and its patches as iDroid released them.
+Make Pision changes in commits after those. With `series.pision` present, `save` checks that the
+exported patch names still start with the names in `series` in order. It writes the remaining
+names to `series.pision`. Keep that file even if it becomes empty. Mesa uses only `series`.
+
+The first patch in `metal2vulkan/series.pision` undoes iDroid's single-level XR10 sampling
+change after the rest of its patches have applied. The visionOS patches that follow implement
+XR10 with mipmaps and rely on the earlier sampling code and cache versions.
 
 ```sh
 scripts/gpu-sources.sh          # says whether each working copy matches its patches; applies them
                                 # anew where they or the pin changed and the copy holds no work
-scripts/gpu-sources.sh save     # the working copy's commits -> gpu/patches/NAME/*.patch + series
+scripts/gpu-sources.sh save     # the working copy's commits -> gpu/patches/NAME/*.patch and the list
 ```
 
 - **A new change** is a new commit on `idroid`, its message saying what and why, with a
   `Signed-off-by:` and an `Upstream-Status:` line (below). Then `save`.
 - **A change to an existing patch** goes into that patch's commit:
   `git commit --fixup=<its commit>`, then `git rebase -i --autosquash refs/idroid/base`. Then
-  `save`; only the patches that changed (and `series` if the order or filenames changed) are
+  `save`; only the patches that changed (and their list if the order or filenames changed) are
   written again. Inserting, reordering, or dropping a patch no longer renumbers other patch files.
 - **A newer upstream commit:** change the source's line in `gpu/sources.lock` and run
   `scripts/gpu-sources.sh`. It fetches
   the commit, prepares it and applies the series three-way. Where a patch no longer applies,
   `git am` stops at that patch with the conflict in the files: resolve it, `git am --continue`,
   and `save` once the series is through. A patch upstream has taken whole is left out, and the
-  script says so: `save` then drops it from `gpu/patches` and `series` (and removes `series` if
-  no patches remain).
+  script says so. At an [iDroid update](../docs/upstream.md), take the new `series` and its
+  patches together. A subsequent `save` drops obsolete Pision entries from `series.pision`.
 - **A patch sent upstream:** each patch's message ends with `Upstream-Status:` `Pending` (not
   sent), `Submitted <url>`, or `Inappropriate [why]` (iDroid's alone, as the first of
-  `reims-vgpu`'s). Once upstream has it, delete the patch and its `series` entry (or drop its
+  `reims-vgpu`'s). Once upstream has it, delete the patch and its list entry (or drop its
   commit and run `save`) and move the pin past it.
 
 The patches of a source apply in order, and a later one may build on an earlier one's lines:

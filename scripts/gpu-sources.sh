@@ -13,7 +13,7 @@
 #
 # This tree's changes to a source are a series of patches in gpu/patches/NAME/: unnumbered
 # <slug>.patch files (one change each, written by git format-patch and applied by git am),
-# listed in apply order in gpu/patches/NAME/series. Its working copy is on the branch
+# listed in gpu/patches/NAME/series, followed by series.pision where present. Its working copy is on the branch
 # idroid: the pinned commit, then what gpu/patches/NAME/prepare.sh does to it where there is
 # one (a mechanical step, kept as the program and not as its result), then a commit for each
 # patch. refs/idroid/base names the commit the series starts after.
@@ -88,7 +88,7 @@ validate_series() {
     local dir=$1 label=$2 out=$3 bad=0 entry dup orphan
     : > "$out"
     if [ ! -e "$dir/series" ] && [ ! -L "$dir/series" ]; then
-        if has_patches "$dir"; then
+        if has_patches "$dir" || [ -e "$dir/series.pision" ] || [ -L "$dir/series.pision" ]; then
             [ -z "$label" ] || echo "$label: gpu/patches/$label has .patch files without a series file (add series, or run scripts/gpu-sources.sh save from an existing working copy)" >&2
             return 1
         fi
@@ -99,6 +99,13 @@ validate_series() {
         return 1
     fi
     parse_series "$dir/series" > "$out" || return 1
+    if [ -e "$dir/series.pision" ] || [ -L "$dir/series.pision" ]; then
+        if [ -L "$dir/series.pision" ] || [ ! -f "$dir/series.pision" ]; then
+            [ -z "$label" ] || echo "$label: gpu/patches/$label/series.pision must be a regular file" >&2
+            return 1
+        fi
+        parse_series "$dir/series.pision" >> "$out" || return 1
+    fi
     if [ ! -s "$out" ] && ! has_patches "$dir"; then
         [ -z "$label" ] || echo "$label: gpu/patches/$label/series is an empty series manifest (remove series or run scripts/gpu-sources.sh save)" >&2
         return 1
@@ -199,6 +206,18 @@ series() {
     done
     rm -rf "$raw" "$used"
 }
+# A working copy has one line of commits. Before replacing any files, check that it still
+# begins with iDroid's patches in order, then leave just our tail for save to write.
+pision_tail() {
+    local p=$1 out=$2 n
+    [ -f "$out/series" ] && [ -f "$p/series" ] && [ ! -L "$p/series" ] &&
+        [ -f "$p/series.pision" ] && [ ! -L "$p/series.pision" ] || return 1
+    parse_series "$p/series" > "$out/prefix" || return 1
+    n=$(wc -l < "$out/prefix")
+    head -n "$((n))" "$out/series" | cmp -s - "$out/prefix" || return 1
+    tail -n "+$((n + 1))" "$out/series" > "$out/tail" || return 1
+    mv "$out/tail" "$out/series"
+}
 # note NAME: what the commit of NAME's prepare step is called, which names the step's files as
 # they are: a working copy prepared by other ones does not match.
 note() {
@@ -213,7 +232,7 @@ note() {
 prepare_files() {
     local f LC_ALL=C
     for f in "$1"/*; do
-        if [ -f "$f" ] && [ "${f%.patch}" = "$f" ] && [ "${f##*/}" != series ]; then
+        if [ -f "$f" ] && [ "${f%.patch}" = "$f" ] && [ "${f##*/}" != series ] && [ "${f##*/}" != series.pision ]; then
             cat "$f" || return 1
         fi
     done
@@ -327,6 +346,15 @@ while read -r name url rev; do
             status=1
         else
             series "$dir" "$tmp/$name"
+            manifest=series
+            if [ -e "$p/series.pision" ] || [ -L "$p/series.pision" ]; then
+                if ! pision_tail "$p" "$tmp/$name"; then
+                    echo "$name: expected the patches in series first, then series.pision: nothing saved" >&2
+                    status=1
+                    continue
+                fi
+                manifest=series.pision
+            fi
             # A patch that reads as it did stays as it was written, whichever git writes it now.
             for f in "$p"/*.patch "$p"/.*.patch "$p"/.patch; do
                 [ -e "$f" ] || [ -L "$f" ] || continue
@@ -339,13 +367,13 @@ while read -r name url rev; do
             # Keep an existing LF series file (preserving comments/blank lines) when it already
             # lists the exact same ordered patches.
             keep_series=
-            if [ -f "$p/series" ] && [ ! -L "$p/series" ] && [ -f "$tmp/$name/series" ] &&
-                ! awk '/\r/ { found = 1; exit } END { exit !found }' "$p/series" &&
-                cmp -s <(parse_series "$p/series") "$tmp/$name/series"; then
+            if [ -f "$p/$manifest" ] && [ ! -L "$p/$manifest" ] && [ -f "$tmp/$name/series" ] &&
+                ! awk '/\r/ { found = 1; exit } END { exit !found }' "$p/$manifest" &&
+                cmp -s <(parse_series "$p/$manifest") "$tmp/$name/series"; then
                 keep_series=1
             fi
             if [ -z "$keep_series" ]; then
-                rm -f "$p/series"
+                rm -f "$p/$manifest"
             fi
             count=0
             if [ -f "$tmp/$name/series" ]; then
@@ -355,7 +383,7 @@ while read -r name url rev; do
                     count=$((count + 1))
                 done
                 if [ -z "$keep_series" ]; then
-                    cp "$tmp/$name/series" "$p/series"
+                    cp "$tmp/$name/series" "$p/$manifest"
                 fi
             fi
             git -C "$dir" update-ref refs/idroid/applied HEAD

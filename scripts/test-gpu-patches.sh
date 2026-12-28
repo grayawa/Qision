@@ -59,7 +59,7 @@ series_blobs() {
     local rev=$1 name=$2 out=$3
     : > "$out"
     if ! git -C "$REPO" cat-file -e "$rev:gpu/patches/$name/series" 2>/dev/null; then
-        if git -C "$REPO" ls-tree "$rev" -- "gpu/patches/$name/" | grep -q '\.patch$'; then
+        if git -C "$REPO" ls-tree "$rev" -- "gpu/patches/$name/" | grep -Eq '(\.patch|/series\.pision)$'; then
             return 1
         fi
         return 0
@@ -69,6 +69,11 @@ series_blobs() {
     tmp_ser=$(mktemp)
     git -C "$REPO" ls-tree "$rev" -- "gpu/patches/$name/" > "$tmp_tree"
     git -C "$REPO" show "$rev:gpu/patches/$name/series" > "$tmp_ser"
+    if git -C "$REPO" cat-file -e "$rev:gpu/patches/$name/series.pision" 2>/dev/null; then
+        # The last line of series need not have a newline.
+        echo >> "$tmp_ser"
+        git -C "$REPO" show "$rev:gpu/patches/$name/series.pision" >> "$tmp_ser" || return 1
+    fi
     if ! awk -v prefix="gpu/patches/$name/" '
         mode == 0 {
             path = $4
@@ -121,7 +126,8 @@ first_changed_patch() {
         echo 1
         return 0
     fi
-    if ! git -C "$REPO" diff --quiet "$base" HEAD -- "gpu/patches/$name" ":!gpu/patches/$name/*.patch" ":!gpu/patches/$name/series"; then
+    if ! git -C "$REPO" diff --quiet "$base" HEAD -- "gpu/patches/$name" ":!gpu/patches/$name/*.patch" \
+        ":!gpu/patches/$name/series" ":!gpu/patches/$name/series.pision"; then
         echo 1
         return 0
     fi

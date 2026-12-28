@@ -29,13 +29,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <map>
 #include <mutex>
-#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -44,14 +44,34 @@
 #include "display_gate.hpp"
 #include "display_link.h"
 #include "display_pace.hpp"
+#include "display_pictures.hpp"
+#include "display_slow.hpp"
 #include "display_socket.hpp"
+#include "frame_view.h"
 #include "gpu_link.h"
 #include "swap_images.hpp"
+#include "vulkan_direct.h"
+#include "vulkan_making.h"
 
 class DisplayOut {
  public:
   // `say` writes a line of the host's log.
   explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
+
+  // Pision: the window's pictures go into the app's own images where it offers one (vulkan_direct.h).
+  // Before start.
+  void draw_into_app(IdroidVulkanDirect direct) {
+    direct_host_ = {say_, this, [](void* self, uint32_t set, uint32_t index, int fence) {
+                      static_cast<DisplayOut*>(self)->drawn_into_app(set, index, fence);
+                    }};
+    direct_ = direct(&direct_host_);
+    direct_handoff_ = reinterpret_cast<IdroidDirectHandoff>(dlsym(RTLD_DEFAULT, IDROID_DIRECT_HANDOFF));
+  }
+
+  // Pision: how many of the window's pictures may be out at once, before start. Android makes two more than that, each
+  // a whole picture, and for visionOS's two eyes one is 26 MiB (docs/vision/memory.md).
+  static constexpr int kFewestImages = 3, kMostImages = 16;
+  void set_images(int images) { images_ = images; }
 
   bool start(uint32_t width, uint32_t height, const std::string& relay) {
     width_ = width, height_ = height, relay_ = relay;
@@ -61,6 +81,8 @@ class DisplayOut {
     if (!reader_) return false;
     const pid_t parent = display_socket::direct_parent(getenv("IDROID_DISPLAY_DIRECT"), relay.c_str());
     std::thread([this, parent] { link_loop(parent); }).detach();
+    if (const auto made = reinterpret_cast<IdroidPipelinesMade>(dlsym(RTLD_DEFAULT, IDROID_PIPELINES_MADE)))
+      std::thread([this, made] { making_loop(made); }).detach();
     return true;
   }
 
@@ -77,6 +99,10 @@ class DisplayOut {
   bool wait_until_showing(std::chrono::milliseconds timeout) {
     return gate_.wait_until_showing(timeout);
   }
+
+  // Pision: a present begins. Waits while the app paces the pictures slowly ('IXSW',
+  // display_slow.hpp). Whether it waited.
+  bool wait_slow() { return slow_.wait(); }
 
   // Registers the release-signal and admission callbacks used by DisplayPace when throttling swaps.
   void set_release_callback(DisplayPace::ReleaseFn fn, void* ctx, DisplayPace::AdmitFn admit = nullptr) {
@@ -101,7 +127,8 @@ class DisplayOut {
   // present makes is the swap's, and take_shown tells of the swap once that frame is on the glass.
   // `not_before_ns`, where nonzero, is the time the screen is not to show that frame before
   // (CLOCK_MONOTONIC), which goes to the app with it.
-  void note_presented(uint32_t swap, uint64_t not_before_ns = 0) {
+  // Pision: `view`, where given, is a FrameView (kernel/frame_view.h) that goes ahead of it too.
+  void note_presented(uint32_t swap, uint64_t not_before_ns = 0, const uint64_t* view = nullptr) {
     std::lock_guard<std::mutex> hold(lock_);
     ++presented_;
     if (hidden_) {
@@ -109,6 +136,11 @@ class DisplayOut {
       sync_gate_locked();
     }
     if (swap) presents_.posted(swap, mono_ns(), not_before_ns);
+    if (swap && view) {
+      View& kept = views_[swap % kViews];
+      kept.swap = swap;
+      memcpy(&kept.view, view, sizeof kept.view);
+    }
   }
 
   // The present of `swap` makes no frame (the device refused it).
@@ -159,7 +191,7 @@ class DisplayOut {
  private:
   // 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images
   // in flight at once (app/jni/display.c caches up to kBuffers = 16).
-  static constexpr int32_t kImages = 8;
+  int32_t images_ = 8;
   // One ID scheme per link. Android 11 has no AHardwareBuffer_getId.
   using GetId = int (*)(const AHardwareBuffer*, uint64_t*);
   const GetId get_id_ = reinterpret_cast<GetId>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId"));
@@ -173,7 +205,7 @@ class DisplayOut {
         : (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
     AImageReader* reader = nullptr;
     media_status_t result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
-                                                      AIMAGE_FORMAT_RGBA_8888, usage, kImages, &reader);
+                                                      AIMAGE_FORMAT_RGBA_8888, usage, images_, &reader);
     if (result != AMEDIA_OK || !reader) {
       say_("the display: no image reader (%d)", result);
       return nullptr;
@@ -187,7 +219,7 @@ class DisplayOut {
         }};
     if (AImageReader_getWindow(reader, window) != AMEDIA_OK || !*window ||
         AImageReader_setImageListener(reader, &listener) != AMEDIA_OK ||
-        (!get_id_ && AImageReader_setBufferRemovedListener(reader, &removed) != AMEDIA_OK)) {
+        AImageReader_setBufferRemovedListener(reader, &removed) != AMEDIA_OK) {
       say_("the display: cannot set up the image reader");
       AImageReader_delete(reader);
       return nullptr;
@@ -224,7 +256,7 @@ class DisplayOut {
       image_released_.wait(hold, [&] { return panvk_polling_ == 0; });
       drop = take_fallback_buffers_locked(discard);
     }
-    if (!get_id_) AImageReader_setBufferRemovedListener(discard, nullptr);
+    AImageReader_setBufferRemovedListener(discard, nullptr);
     release_buffers(drop);
     AImageReader_delete(discard);
     return replaced;
@@ -248,7 +280,8 @@ class DisplayOut {
 
   void reset_counts_locked(double since) {
     since_ = since;
-    frames_ = presented_ = released_ = dropped_ = waited_ = 0;
+    frames_ = into_app_ = presented_ = released_ = dropped_ = waited_ = 0;
+    most_held_ = held_.size();
   }
 
   static void release_buffers(const std::vector<AHardwareBuffer*>& buffers) {
@@ -259,7 +292,6 @@ class DisplayOut {
     std::vector<AHardwareBuffer*> drop;
     for (auto it = fallback_ids_.begin(); it != fallback_ids_.end();) {
       if (!source || it->first.first == source) {
-        sent_.erase(it->second);
         drop.push_back(it->first.second);
         it = fallback_ids_.erase(it);
       } else {
@@ -269,13 +301,31 @@ class DisplayOut {
     return drop;
   }
 
+  // Use the IDBF lock and packet stream. Never block the release thread.
+  auto retire_sender_locked(int flags = MSG_DONTWAIT) {
+    return [this, flags](const DisplayPacket& p) {
+      ssize_t n;
+      do n = send(link_, &p, sizeof p, MSG_NOSIGNAL | flags);
+      while (n < 0 && errno == EINTR);
+      return n == sizeof p;
+    };
+  }
+
   void buffer_removed(AImageReader* source, AHardwareBuffer* buffer) {
     AHardwareBuffer* release = nullptr;
     {
       std::lock_guard<std::mutex> hold(lock_);
+      // The producer can replace further images *after* a handoff, as the
+      // first frames return. Retire these too, including on Android 12+.
+      auto retire = retire_sender_locked();
+      if (get_id_) {
+        uint64_t id;
+        if (source == reader_ && get_id_(buffer, &id) == 0) pictures_.retire(id, retire);
+        return;
+      }
       auto it = fallback_ids_.find({source, buffer});
       if (it != fallback_ids_.end()) {
-        sent_.erase(it->second);
+        pictures_.retire(it->second, retire);
         release = it->first.second;
         fallback_ids_.erase(it);
       }
@@ -300,11 +350,19 @@ class DisplayOut {
 
   // The reader's thread: a frame the library presented.
   void image_available(AImageReader* source) {
+    // Pision: it is on its way no more once this is over, sent or not. The lock below is let go of after that.
+    struct Arrived {
+      const IdroidDirect* direct;
+      ~Arrived() {
+        if (direct) direct->arrived();
+      }
+    };
     std::unique_lock<std::mutex> hold(lock_);
-    if (source == reader_ && held_.size() == kImages) {
+    const Arrived over = {direct_};
+    if (source == reader_ && held_.size() == static_cast<size_t>(images_)) {
       // SurfaceFlinger may still be scanning out the oldest image.
       ++waited_;
-      image_released_.wait(hold, [&] { return held_.size() < kImages || retired_ || source != reader_; });
+      image_released_.wait(hold, [&] { return held_.size() < static_cast<size_t>(images_) || retired_ || source != reader_; });
     }
     // The new producer may draw before the replacement call returns. Drain its
     // frames while there is no link. Never acquire from the retired reader.
@@ -381,14 +439,14 @@ class DisplayOut {
       return;
     }
     bool ok = true;
-    if (!sent_.count(id)) {
+    if (!pictures_.known(id)) {
       AHardwareBuffer_Desc d = {};
       AHardwareBuffer_describe(buffer, &d);
       DisplayPacket p = {kDisplayBuffer, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), d.width,
                          d.height};
-      ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p) &&
+      ok = pictures_.make_room(retire_sender_locked(0)) &&
+           send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p) &&
            AHardwareBuffer_sendHandleToUnixSocket(buffer, link_) == 0;
-      if (ok) sent_.insert(id);
     }
     const uint32_t seq = ++seq_;
     // An app that says when a frame is on the glass is asked of every swap's frame, so that the
@@ -396,34 +454,16 @@ class DisplayOut {
     // is the swap's only where the image is its present's for certain.
     const bool awaited = swap && tells_glass_times_;
     uint64_t sent_ns = 0;
-    // The frame's time goes ahead of it, to an app that keeps frames to their times.
-    if (ok && not_before_ns && paces_frames_) {
-      DisplayPacket p = {kDisplayFrameTime, seq, static_cast<uint32_t>(not_before_ns),
-                         static_cast<uint32_t>(not_before_ns >> 32), 0};
-      ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
-    }
+    ok = ok && send_ahead_locked(seq, swap, not_before_ns, sure);
     if (ok) {
       DisplayPacket p = {kDisplayFrame, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), seq,
                          (fence >= 0 ? kDisplayAcquireFence : 0u) |
                              (release_fences_ ? kDisplayReleaseFences : 0u) | (awaited ? kDisplayGlassTime : 0u) |
                              (awaited && sure && (feedback_ & idroid::gpulink::kTimeline) ? kDisplayTimeline : 0u) |
-                             (awaited && sure && (feedback_ & idroid::gpulink::kTransit) ? kDisplayMeasure : 0u)};
-      iovec iov = {&p, sizeof p};
-      msghdr msg = {};
-      msg.msg_iov = &iov;
-      msg.msg_iovlen = 1;
-      alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
-      if (fence >= 0) {
-        msg.msg_control = control;
-        msg.msg_controllen = sizeof control;
-        cmsghdr* cm = CMSG_FIRSTHDR(&msg);
-        cm->cmsg_level = SOL_SOCKET;
-        cm->cmsg_type = SCM_RIGHTS;
-        cm->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(cm), &fence, sizeof(int));
-      }
+                             (awaited && sure && (feedback_ & idroid::gpulink::kTransit) ? kDisplayMeasure : 0u) |
+                             (direct_ ? kDisplayTakesImages : 0u)};
       if (awaited && sure && (feedback_ & idroid::gpulink::kTransit)) sent_ns = mono_ns();
-      ok = sendmsg(link_, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
+      ok = send_frame_locked(p, fence);
     }
     if (!ok) {
       // An IDBF header may have arrived without its handle. Restart the packet stream.
@@ -432,8 +472,11 @@ class DisplayOut {
       ++dropped_;
       return;
     }
+    if (direct_) direct_->sent(seq, 0);
     if (fence >= 0) close(fence);
-    held_[seq] = image;
+    pictures_.shown(id);
+    held_[seq] = {image, id};
+    most_held_ = std::max(most_held_, held_.size());
     // The swap is told of once the app says its frame is on the glass, in the frames' order:
     // with the screen's time where the image is its present's for certain, and with none where
     // it is not. Where the app does not say, at once and with no time.
@@ -442,15 +485,7 @@ class DisplayOut {
     } else if (swap) {
       shown_locked({swap, 0, 0});
     }
-    ++frames_;
-    const double t = now();
-    if (!since_) since_ = t;
-    if (t - since_ >= 1.0) {
-      say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u waits "
-          "for release, %zu held)",
-          frames_, t - since_, presented_, released_, dropped_, waited_, held_.size());
-      reset_counts_locked(t);
-    }
+    count_frame_locked(false);
   }
 
   void sync_gate_locked() {
@@ -503,11 +538,15 @@ class DisplayOut {
     return true;
   }
 
+#include "vision_display_out.inc"  // Pision: our methods of this class (what goes with a frame, drawn_into_app, making_loop)
+
   // One transport per connection. A disconnect retires held images on either path.
   void link_loop(pid_t parent) {
     pthread_setname_np(pthread_self(), "display-link");
+    char name[kDisplayLinkName];
+    display_link_name(name, getuid());  // the app that started this host is of the same user
     for (;;) {
-      auto link = display_socket::connect_parent(parent, IDROID_DISPLAY_LINK_NAME);
+      auto link = display_socket::connect_parent(parent, name);
       if (link.retry) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         continue;
@@ -523,12 +562,13 @@ class DisplayOut {
       {
         std::lock_guard<std::mutex> hold(lock_);
         link_ = socket_fd;
+        if (direct_) direct_->relinked();
         sync_gate_locked();
       }
       for (;;) {
         DisplayPacket p;
         iovec iov = {&p, sizeof p};
-        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int) * kDisplayMostImages)] = {};
         msghdr msg = {};
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
@@ -538,32 +578,70 @@ class DisplayOut {
         do n = recvmsg(socket_fd, &msg, MSG_CMSG_CLOEXEC);
         while (n < 0 && errno == EINTR);
         int fence = -1;
+        int images[kDisplayMostImages];  // Pision: the files of the app's images, the first of them `fence`
         size_t descriptors = 0;
         for (cmsghdr* c = n > 0 ? CMSG_FIRSTHDR(&msg) : nullptr; c; c = CMSG_NXTHDR(&msg, c)) {
           if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
           const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-          descriptors += count;
           for (size_t i = 0; i < count; ++i) {
             int fd;
             memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof fd);
-            if (fence < 0) fence = fd;
+            if (descriptors < kDisplayMostImages) images[descriptors] = fd;
             else close(fd);
+            ++descriptors;
           }
         }
         const bool received = n == static_cast<ssize_t>(sizeof p) && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC));
         const bool released = received && p.magic == kDisplayReleased;
         const bool with_fence = released && p.b == kDisplayReleaseFence;
-        if (!received || (released && p.b && !with_fence) || descriptors != static_cast<size_t>(with_fence)) {
-          if (fence >= 0) close(fence);
+        const size_t expected = received && p.magic == kDisplayImages ? p.b : static_cast<size_t>(with_fence);
+        if (!received || (released && p.b && !with_fence) || descriptors != expected || expected > kDisplayMostImages) {
+          for (size_t i = 0; i < descriptors && i < kDisplayMostImages; ++i) close(images[i]);
           if (n > 0) say_("the display: incomplete release packet");
           break;
         }
+        if (p.magic == kDisplaySlow) {  // Pision
+          const bool changed = slow_.told(p.a, p.b);
+          if (changed && p.a && p.b) say_("the display: the app paces the pictures, one in %u ms", p.a);
+          else if (changed) say_("the display: the app has the pictures at their full pace again");
+          continue;
+        }
+        if (p.magic == kDisplayHandoff) {
+          // The guest display can be waiting for a returned image. Never wait
+          // under its lock, and bound the time this reader spends on a drain.
+          // Wait for a direct image before pausing its producer. If it is
+          // still taken, leave the producer able to finish and withhold success.
+          const uint32_t hold_ms = std::min(p.a, 1200u);
+          const bool ready = !direct_ || (direct_handoff_ && direct_handoff_(hold_ms, 35));
+          const bool drained = ready && rvg_display_handoff(hold_ms, p.b ? 45 : 0);
+          say_("display handoff: hold %u ms, request %u, direct ready %d, drained %d", hold_ms, p.b, ready, drained);
+          if (p.b) {
+            const DisplayPacket ack = {kDisplayHandoff, p.b, drained, 0, 0};
+            // Serialize with the handle that must immediately follow IDBF.
+            std::lock_guard<std::mutex> hold(lock_);
+            if (hold_ms && drained) pictures_.handoff(retire_sender_locked());
+            send(socket_fd, &ack, sizeof ack, MSG_NOSIGNAL | MSG_DONTWAIT);
+          }
+          continue;
+        }
+        if (p.magic == kDisplayImages) {
+          if (direct_) direct_->set(p.a, p.b, p.c, p.d, images, driver_);
+          for (size_t i = 0; i < descriptors; ++i) close(images[i]);
+          continue;
+        }
+        if (with_fence) fence = images[0];
         std::lock_guard<std::mutex> hold(lock_);
-        if (released) {
+        if (p.magic == kDisplayImageDevice || p.magic == kDisplayImageDriver) {
+          memcpy(driver_ + (p.magic == kDisplayImageDriver ? 16 : 0), &p.a, 16);
+        } else if (p.magic == kDisplayImageOffer) {
+          if (direct_) direct_->offer(p.a, p.b, p.c);
+        } else if (released) {
           auto it = held_.find(p.a);
           if (it != held_.end()) {
-            AImage_deleteAsync(it->second, fence);
+            // Keep the consumer's fence with the reader even across retirement.
+            AImage_deleteAsync(it->second.image, fence);
             fence = -1;
+            pictures_.released(it->second.id, retire_sender_locked());
             held_.erase(it);
             image_released_.notify_one();
             ++released_;
@@ -590,12 +668,15 @@ class DisplayOut {
         } else if (p.magic == kDisplayShowing) {
           // Older APKs can acknowledge a buffer while SurfaceFlinger still uses it.
           const bool compatible = p.c == kDisplayVersion;
+          pictures_.showing(p);
           const bool showing = compatible && p.a != 0;
           if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");
           // Losing the layer does not release submitted images. The app can still acknowledge them.
           release_fences_ = compatible && p.b != 0;
           tells_glass_times_ = compatible && (p.d & kDisplayTellsGlassTimes) != 0;
           paces_frames_ = compatible && (p.d & kDisplayPacesFrames) != 0;
+          takes_views_ = compatible && (p.d & kDisplayTakesViews) != 0;
+          takes_making_ = compatible && (p.d & kDisplayTakesMaking) != 0;
           // 重新取得显示层后从首帧开始计时，同一层的重复通知保留当前统计。
           if (showing && !showing_) reset_counts_locked(0);
           showing_ = showing;
@@ -620,6 +701,7 @@ class DisplayOut {
         std::lock_guard<std::mutex> hold(lock_);
         if (showing_) say_("the display: the app is gone");
         link_ = -1;
+        if (direct_) direct_->relinked();
         showing_ = false;
         hidden_by_app_ = false;
         release_fences_ = false;
@@ -628,8 +710,9 @@ class DisplayOut {
         budget_ = ready_age_ = 0;
         tells_glass_times_ = false;
         paces_frames_ = false;
+        takes_making_ = false;
         frame_swaps_.clear();  // of this app's frames, which no one tells of now
-        sent_.clear();
+        pictures_.disconnect();
         drop = take_fallback_buffers_locked(nullptr);
         // Keep unresolved images acquired while this producer still owns the queue.
         retired = retired_ = !held_.empty();
@@ -637,6 +720,8 @@ class DisplayOut {
         image_released_.notify_one();
       }
       release_buffers(drop);
+      // Pision: its pace went with it.
+      if (slow_.gone()) say_("the display: the pictures' full pace again, the app is gone");
       close(socket_fd);
       if (pid > 0 && !wait_relay(pid)) return;
       if (retired && !replace_reader()) {
@@ -654,6 +739,7 @@ class DisplayOut {
   ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only
   DisplayGate gate_;
   DisplayPace pace_;
+  DisplaySlowPace slow_;  // Pision
   std::atomic<int64_t> display_period_ns_{0};  // live physical panel period from kDisplayRefresh (0: unset)
 
   std::mutex lock_;  // all below
@@ -670,12 +756,32 @@ class DisplayOut {
   uint64_t budget_ = 0;
   bool tells_glass_times_ = false;  // the app says when a frame is on the glass ('IDPT')
   bool paces_frames_ = false;       // the app keeps a frame to the time sent ahead of it ('IDTM')
+  // Pision: from where the last presents' pictures were drawn, and whether the app wants to know.
+  static constexpr uint32_t kViews = 16;
+  struct View {
+    uint32_t swap = 0;
+    FrameView view{};
+  } views_[kViews];
+  bool takes_making_ = false;  // Pision: and it is to hear of the pipelines being made
+  bool takes_views_ = false;
+  unsigned uncertain_ = 0;
+  // Pision: the app's own images, where gpu-host was asked to draw into them (vulkan_direct.h).
+  const IdroidDirect* direct_ = nullptr;
+  IdroidDirectHandoff direct_handoff_ = nullptr;
+  IdroidDirectHost direct_host_{};
+  uint8_t driver_[32] = {};  // the app's, as it said (the link's thread)
+  uint32_t into_app_ = 0;    // of frames_
   bool retired_ = false;
   bool hidden_ = false;  // the app's layer is hidden (hide), until the next present
-  std::set<uint64_t> sent_;          // the buffers this link's app knows
+  DisplayPictures pictures_;
   std::map<std::pair<AImageReader*, AHardwareBuffer*>, uint64_t> fallback_ids_;
   uint64_t next_fallback_id_ = 1;
-  std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence
+  struct Held {
+    AImage* image;
+    uint64_t id;
+  };
+  std::map<uint32_t, Held> held_;  // the frames the app has, by sequence
+  size_t most_held_ = 0;              // at once, since the last line of the log
   uint32_t seq_ = 0;
   // The presents whose frames have yet to come, the frames the app has yet to tell of, and the
   // swaps shown that no one has been told of.

@@ -23,6 +23,10 @@
 // hides the attachment feedback loop extensions. gpu-host also loads this shim without a
 // custom driver when either override is explicitly requested, so the system driver can be
 // filtered too.
+//
+// Pision: gpu-host --direct loads it as well, for the window's pictures to go into the app's own
+// images (vulkan_direct.c). In every use it counts the graphics memory (vulkan_memory.c) and the time the driver
+// makes pipelines (vulkan_making.c).
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -35,6 +39,10 @@
 #include <adrenotools/driver.h>
 
 #include "vulkan_adapt.h"
+#include "vulkan_direct.h"
+#include "vulkan_direct_shim.h"
+#include "vulkan_making.h"
+#include "vulkan_memory.h"
 #include "vulkan_shim.h"
 
 static PFN_vkGetInstanceProcAddr target;
@@ -187,5 +195,6 @@ vkGetInstanceProcAddr(VkInstance instance, const char* name) {
             (PFN_vkGetPhysicalDeviceProperties2)target(instance, "vkGetPhysicalDeviceProperties2");
         return (PFN_vkVoidFunction)verify_panvk_create_device;
     }
-    return fn;
+    fn = vulkan_memory_function(target, instance, name, vulkan_direct_function(target, instance, name, fn));
+    return vulkan_making_function(instance, name, fn);
 }

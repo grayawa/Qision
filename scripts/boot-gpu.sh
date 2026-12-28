@@ -15,6 +15,9 @@
 #   HOST_ENV    variables for gpu-host (REIMS_VGPU_LOG=…)     IKERNEL_ENV  for ikernel
 #   REFRESH     the panel's refresh rate (the screen's fastest)
 #   DISPLAY_LINK=0  frames over the panel link alone
+#   BUNDLE      the Metal bundle to install (a reims-graphics.bundle directory); by default the
+#               root's device's: build/gpu/bundle-watch for a watch, bundle-xros for visionOS,
+#               build/gpu/bundle otherwise, from the identity fwprep wrote beside the registry
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
 : "${ANDROID_SERIAL:?the device to boot on}"
@@ -36,7 +39,11 @@ adb push -q "$REPO/scripts/kill-guests.sh" $D/kill-guests.sh
 # to 2 s more: a thread in a driver's call can hold it), keeping host.pid where it is still there.
 # Only a process of host.pid that is still a gpu-host (its command line): one that ended may have
 # left its PID to another.
-adb shell "sh $M/kill-fast.sh; host() { grep -q gpu-host /proc/\$1/cmdline 2>/dev/null; }; \
+# kill-fast.sh in a shell of its own: on the PICO's toybox (PICO OS 6), running it ahead of the
+# host's wait below in the same `adb shell` had that shell end on SIGKILL (exit 137), and the
+# script with it, though nothing pgrep -f lists matched.
+adb shell "sh $M/kill-fast.sh" || true
+adb shell "host() { grep -q gpu-host /proc/\$1/cmdline 2>/dev/null; }; \
   if [ -f $M/host.pid ]; then p=\$(cat $M/host.pid); \
   if host \$p; then kill \$p 2>/dev/null; \
   i=0; while host \$p && [ \$i -lt 30 ]; do sleep 0.1; i=\$((i+1)); done; \
@@ -81,15 +88,32 @@ fi
 # The panel's pictures as the GPU's own buffers (kernel/display_link.h), where the app is
 # installed: its package carries the relay this user runs as the app's, found at each start of
 # it (an install moves the package). DISPLAY_LINK=0 for the panel link's frames alone.
+# The root's device (System/Library/Caches/idroid/identity; a root without it is the phone's):
+# which bundle it loads, and the panel the host is to draw, as the app gives it (Gpu.java).
+IDENTITY=$(adb shell cat $D/root/System/Library/Caches/idroid/identity 2>/dev/null | tr -d '\r')
+MACHINE=$(echo "$IDENTITY" | sed -n 's/^machine=//p')
+PANEL_W=$(echo "$IDENTITY" | sed -n 's/^panel_width=//p')
+PANEL_H=$(echo "$IDENTITY" | sed -n 's/^panel_height=//p')
+case $MACHINE in
+    Watch*) DEFAULT_BUNDLE=$GPU_OUT/bundle-watch/reims-graphics.bundle ;;
+    RealityDevice*) DEFAULT_BUNDLE=$GPU_OUT/bundle-xros/reims-graphics.bundle ;;
+    *) DEFAULT_BUNDLE=$GPU_OUT/bundle/reims-graphics.bundle ;;
+esac
+BUNDLE=${BUNDLE:-$DEFAULT_BUNDLE}
 DLINK=
-if [ -n "$GPU" ] && [ "${DISPLAY_LINK:-1}" != 0 ] && adb shell pm path dev.pision.app 2>/dev/null | grep -q '^package:'; then
-    cat > "$TMP/relay.sh" <<'RELAY'
-P=$(pm path dev.pision.app | sed -n 's/^package://p' | head -1)
-[ -n "$P" ] || exit 4
-exec run-as dev.pision.app "${P%/base.apk}/lib/arm64/libidroidrelay.so" "$1"
+APP_ID=${IDROID_APP_ID:-dev.pision.panel}
+if [ -n "$GPU" ] && [ "${DISPLAY_LINK:-1}" != 0 ] && adb shell pm path "$APP_ID" 2>/dev/null | grep -q '^package:'; then
+    cat > "$TMP/relay.sh" <<RELAY
+P=\$(pm path $APP_ID | sed -n 's/^package://p' | head -1)
+[ -n "\$P" ] || exit 4
+exec run-as $APP_ID "\${P%/base.apk}/lib/arm64/libidroidrelay.so" "\$1"
 RELAY
     adb push -q "$TMP/relay.sh" $M/relay.sh
     DLINK="--display 'sh $M/relay.sh'"
+    # A watch's pictures stay the phone's size: the app sizes its case from the watch's own.
+    case $MACHINE in Watch*) ;; *)
+        [ -n "$PANEL_W" ] && [ -n "$PANEL_H" ] && DLINK="$DLINK --mode ${PANEL_W}x${PANEL_H}" ;;
+    esac
 fi
 adb push -q "$REPO/build/android/ikernel" $D/ikernel
 IDROID_TARGET=shell
@@ -104,13 +128,15 @@ if [ -z "$IDROID_ISLAND_SCRATCH" ]; then
     "$REPO/scripts/build-fwprep.sh" android >/dev/null
     dput "$REPO/build/android/fwprep" "$DEV/fwprep"
     adb shell "$DEV/fwprep job -root $D/root $pkg_arg -island-fill $island_arg" >/dev/null
+    # And the registry, where another fwprep made it: the app does so at each boot (GuestFiles.java).
+    adb shell "$DEV/fwprep registry -root $D/root" >/dev/null || echo "boot-gpu.sh: the registry is as it was" >&2
 fi
 if [ -n "$GPU" ]; then
     adb shell "mkdir -p $B/_CodeSignature"
     adb push -q "$GPU_OUT/host/bin/gpu-host" "$GPU_OUT/host/bin/reims-vgpu-compile" $M/bin/
     adb push -q "$GPU_OUT/host/lib/libreims_vgpu.so" $M/lib/
     for f in reims-graphics Info.plist wire-version-3 _CodeSignature/CodeResources; do
-        adb push -q "$GPU_OUT/bundle/reims-graphics.bundle/$f" "$B/$f"
+        adb push -q "$BUNDLE/$f" "$B/$f"
     done
     adb shell "cd $M && rm -f host.log && (${HOST_ENV:-} HOME=$M TMPDIR=$M/tmp setsid bin/gpu-host ${HOST_FLAGS--v} $DLINK $SOCKET > host.log 2>&1 < /dev/null & echo \$! > host.pid); \
       i=0; until grep -q 'listening on' host.log 2>/dev/null || [ \$i -ge 100 ]; do sleep 0.1; i=\$((i+1)); done; \

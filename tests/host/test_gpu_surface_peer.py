@@ -28,13 +28,15 @@ PREAMBLE = r"""
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 #include "gpu/host/surface_writes.hpp"
 using idroid::SurfaceWrites;
 #define VERBOSE(...) ((void)0)
+template <typename... T> void say(const char*, T&&...) {}
 constexpr unsigned RGFX_CONTEXT_OBJ_ID_SHIFT = 8;
-struct Client { unsigned context = 1; uint64_t id = 7; std::atomic<bool> closed{false}; };
+struct Client { unsigned context = 1; uint64_t id = 7; std::string name = "reader"; std::atomic<bool> closed{false}; };
 struct TrackedMutex {
   std::mutex mutex;
   bool held = false;
@@ -47,6 +49,8 @@ struct Host {
   std::map<unsigned,Surface> surfaces_;
   bool completed = false, disconnected = false, timeout = false;
   unsigned waits = 0;
+  uint32_t surface_reads_said_ = 0;
+  int surface_read_wait_ms_ = 500;
   bool still_runs(uint64_t, uint64_t) { return !completed; }
   struct Waiters {
     Host* host;
@@ -76,15 +80,20 @@ int main() {
       ++checks;
       return vanished && h.disconnected;
     };
-    if (h.wait_for_surface_writers(c,1,gone)) ++posts;
+    if (h.wait_for_surface_writers(c,1,0,true,gone)) ++posts;
     assert(!c.closed && h.waits == 1);
     assert(posts == (vanished ? 0u : 1u) && "a departed reader must never post a view");
   }
   Host h;
   Client c;
   unsigned checks = 0;
-  assert(h.wait_for_surface_writers(c,1,[&] { ++checks; return true; }));
+  assert(h.wait_for_surface_writers(c,1,0,true,[&] { ++checks; return true; }));
   assert(checks == 0 && h.waits == 0); // unchanged no-writer fast path
+
+  // Who asked not to wait goes on at once beside the pending write, and is still asked for its peer.
+  h.surfaces_[1].writes = {{2u << RGFX_CONTEXT_OBJ_ID_SHIFT,9}};
+  assert(h.wait_for_surface_writers(c,1,0,false,[&] { ++checks; return false; }));
+  assert(checks == 1 && h.waits == 0);
 }
 """
 

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# libidroid_vulkan.so's one exported symbol (vulkan_shim.c): what a Vulkan loader is opened for.
+# libidroid_vulkan.so's exported symbols: what a Vulkan loader is opened for (vulkan_shim.c), and what
+# gpu-host --direct asks for (vulkan_direct.h).
 {
-  global: vkGetInstanceProcAddr;
+  global: idroid_direct_return_layout;
+  global: vkGetInstanceProcAddr; idroid_vulkan_direct; idroid_direct_handoff;
+          idroid_graphics_balance; idroid_pipelines_made_ns; idroid_pipeline_aborted;
   local: *;
 };
