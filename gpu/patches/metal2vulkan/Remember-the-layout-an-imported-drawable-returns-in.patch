@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:46:16 +0800
+Subject: [PATCH] Remember the layout an imported drawable returns in
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Reusing an image could lose pixels because the previous present
+left it in the display compositor’s colour layout. Ask the host
+once at wrapping and use that layout on both acquire paths.
+Ordinary window images still come back in the present layout.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 42 ++++++++++++++++------
+ 1 file changed, 32 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index c4dae3d4bcacc8d958d9a7f3a1023b7628796431..b295ba9c03347f7d10fe8f9bd882b07413cf8299 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1074,13 +1074,35 @@ pub(crate) struct Image {
+ /// A drawable's image's turn, between the consumer's acquires and presents.
+ struct Drawable {
+     turn: Mutex<TurnState>,
+-    /// The move home the last acquire owes starts in the present layout, which keeps the texels:
++    /// The window system's layout on return from present.
++    returned: vk::ImageLayout,
++    /// The move home the last acquire owes starts in that layout, which keeps the texels:
+     /// the acquire followed a committed present. Else it starts undefined, as a swapchain's new
+     /// image is. Decided at the acquire, as the submit thread records the move after the commit
+     /// of the command buffer that presents the image again.
+     from_present: AtomicBool,
+ }
+ 
++/// The Android host can append imported display images to a swapchain. Its final
++/// transition leaves those in the compositor's colour layout. Ask once at wrapping,
++/// under the consumer's window lock, before any submit thread sees the texture.
++fn return_layout(device: vk::Device, image: vk::Image) -> vk::ImageLayout {
++    #[cfg(target_os = "android")]
++    {
++        type Query = extern "C" fn(vk::Device, vk::Image) -> vk::ImageLayout;
++        // SAFETY: the optional loader exports this ABI for the process lifetime.
++        unsafe {
++            let query = libc::dlsym(libc::RTLD_DEFAULT, c"idroid_direct_return_layout".as_ptr());
++            if !query.is_null() {
++                return std::mem::transmute::<*mut libc::c_void, Query>(query)(device, image);
++            }
++        }
++    }
++    #[cfg(not(target_os = "android"))]
++    let _ = (device, image);
++    vk::ImageLayout::PRESENT_SRC_KHR
++}
++
+ /// Turn and monotonic generation so an uncommitted rollback only undoes its own acquisition turn.
+ #[derive(Clone, Copy)]
+ struct TurnState {
+@@ -1561,15 +1583,14 @@ impl Image {
+         if !self.core.transients.move_home(self.image) {
+             return None;
+         }
+-        // A drawable's image moves home at each acquire: from the present layout after a present.
++        // A drawable moves home from the layout the window system returned it in.
+         // The consumer waited for the acquire's fence, so the presentation engine's reads are
+         // done and nothing earlier needs waiting for.
+-        let from_present = (self.drawable.as_ref())
+-            .is_some_and(|drawable| drawable.from_present.load(Ordering::Relaxed));
+-        let first = match from_present {
+-            true => vk::ImageLayout::PRESENT_SRC_KHR,
+-            false => self.first,
+-        };
++        let first = self
++            .drawable
++            .as_ref()
++            .filter(|d| d.from_present.load(Ordering::Relaxed))
++            .map_or(self.first, |d| d.returned);
+         let every = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
+         let barrier = vk::ImageMemoryBarrier2::default()
+             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+@@ -2692,6 +2713,7 @@ impl Device {
+                     turn: Turn::New,
+                     generation: 0,
+                 }),
++                returned: return_layout(core.device.handle(), image),
+                 from_present: AtomicBool::new(false),
+             }),
+             plane: None,
+@@ -9007,14 +9029,14 @@ impl Texture {
+         }
+     }
+ 
+-    /// The move of a drawable's whole image from `UNDEFINED` (first acquire) or `PRESENT_SRC_KHR`
++    /// The move of a drawable's whole image from `UNDEFINED` (first acquire) or its return layout
+     /// (after a committed present) to its home layout, chained to the segment's
+     /// [`CommandBuffer::acquire_drawable`](crate::CommandBuffer::acquire_drawable) binary
+     /// semaphore wait at `COLOR_ATTACHMENT_OUTPUT | TRANSFER`.
+     pub(crate) fn acquire_barrier(&self, from_present: bool) -> vk::ImageMemoryBarrier2<'static> {
+         let image = self.inner.imaged();
+         let old = match from_present {
+-            true => vk::ImageLayout::PRESENT_SRC_KHR,
++            true => image.drawable.as_ref().expect("acquired drawable").returned,
+             false => vk::ImageLayout::UNDEFINED,
+         };
+         vk::ImageMemoryBarrier2::default()

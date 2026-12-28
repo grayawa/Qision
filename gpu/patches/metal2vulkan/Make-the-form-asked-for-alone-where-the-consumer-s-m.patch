@@ -1,0 +1,530 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:58:05 +0800
+Subject: [PATCH] Make the form asked for alone where the consumer's maker
+ takes the other
+
+On a device without the attachment feedback loop a render content has two
+render pass object forms, and a make of one makes the other beside it on a
+helper thread and ends with the longer of the two. That halves the time to
+both where CPUs are free. Where they are not it costs twice:
+
+- The caller waits for a form it did not ask for. On a headset, a draw for
+  one view made its own form in 0.2 s and then waited 4.0 s for the helper's,
+  which its pass does not take, on the thread that carries its queue out.
+- The driver compiles twice as many pipelines side by side as the consumer
+  has makes running: 20 on 6 CPUs there, 10 to 18 s each for pipelines that
+  take half a second alone.
+
+Queued requests hold a weak reference to the state. A dropped request
+releases its ticket so a later draw can request the same pipeline again.
+
+A consumer that named a maker of late pipelines
+(Device::make_late_pipelines_with) has threads for makes nothing waits for.
+With one named, a make is of the form asked for alone, and the other's,
+where it is neither made nor refused for good, is handed to the maker with
+what it is for (LateMake::Form; a draw left out hands LateMake::Draw), so
+the consumer can run what a picture lacks first. A draw that needs the
+other form before the maker ran it makes it itself, or, for several views,
+is left out and hands its make as before. finish_pipeline then makes the own
+inputs form's main pipelines alone. Without a maker nothing changes.
+
+Tested on lavapipe behind the shim that hides the feedback loop: a finish
+makes one pipeline and hands one make, which makes the other and hands
+nothing on; a draw before any finish makes its form alone, and the other,
+its make handed over and dropped, is made by the draw that needs it. The
+make of both forms at once passes as before without a maker, there and with
+the loop.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 35 ++++++--
+ crates/metal2vulkan-runtime/src/lib.rs        |  2 +-
+ crates/metal2vulkan-runtime/src/render.rs     | 88 +++++++++++++------
+ .../src/tests/amplification.rs                | 20 +++--
+ .../src/tests/formed_makes.rs                 | 83 ++++++++++++++++-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
+ .../src/tests/later_cells.rs                  |  4 +-
+ .../src/tests/line_first_draw.rs              |  2 +-
+ .../src/tests/pipeline_libraries.rs           |  4 +-
+ 9 files changed, 193 insertions(+), 46 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index f9bb2402edcdc9eb44eaf96e136e8eb19f4fd664..a3ebe81417e5f4332194ccfe9b2ab5b4364f8fd6 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -248,8 +248,20 @@ fn role(core: &Arc<Core>) -> Role {
+ 
+ type FormatFeatures = (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2);
+ 
+-/// What runs the make of a pipeline a draw was left out for ([`Device::make_late_pipelines_with`]).
+-pub(crate) type Late = Box<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
++/// What a make handed to the consumer's maker ([`Device::make_late_pipelines_with`]) is for, so the
++/// consumer can run those a picture lacks something for before the others.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum LateMake {
++    /// A draw was left out for it: each frame lacks that draw until the make ends.
++    Draw,
++    /// The other render pass object form of a pipeline that is made or being made, on a device
++    /// without the attachment feedback loop: nothing has drawn with it. A draw that needs it
++    /// before the make has run makes it itself, or is left out and hands a [`LateMake::Draw`].
++    Form,
++}
++
++/// What runs the makes handed over ([`Device::make_late_pipelines_with`]).
++pub(crate) type Late = Box<dyn Fn(LateMake, Box<dyn FnOnce() + Send>) + Send + Sync>;
+ 
+ /// The device itself: what the runtime's threads, every block and every object a command buffer
+ /// keeps hold.
+@@ -1841,7 +1853,8 @@ impl Device {
+     }
+ 
+     /// No Metal counterpart: from now on a draw of an encoder whose vertex amplification count is
+-    /// above one does not wait for the driver's compiler. Where the `VkPipeline` it needs is not
++    /// above one and whose shaders do not write memory can skip waiting for the compiler.
++    /// Where the `VkPipeline` it needs is not
+     /// made, the draw records nothing
+     /// ([`Metrics::left_out_draws`](crate::Metrics::left_out_draws)), and the make it would have
+     /// waited for is handed to `run`, once for a pipeline until that make ends, on the thread that
+@@ -1856,11 +1869,21 @@ impl Device {
+     /// frames an object is missing, while a wait holds every later command buffer of its queue and
+     /// the whole picture stands still. Every other draw waits as before: what it draws may be kept.
+     ///
+-    /// The first call's `run` stays; a later call does nothing. A job dropped unrun leaves its
+-    /// pipeline unmade for good while the state lives, its draws left out.
++    /// From then on, too, no make waits for a form its caller did not ask for. On a device
++    /// without the attachment feedback loop a pipeline has two render pass object forms, and a
++    /// make of one otherwise makes the other beside it on a helper thread and ends with the
++    /// longer of the two: a draw, or a `finish_pipeline`, then waits for a form its pass does not
++    /// take, and the driver compiles twice as many pipelines at once as the consumer has makes
++    /// running. With a maker named, the make makes the form asked for alone and hands the other's
++    /// to `run` as [`LateMake::Form`], where it is not made: how many compiles run side by side is
++    /// then the consumer's to say.
++    ///
++    /// The first call's `run` stays; a later call does nothing. A [`LateMake::Draw`] job dropped
++    /// unrun may be handed over again by the next draw. A
++    /// [`LateMake::Form`] job dropped unrun is made by the first draw that needs it.
+     pub fn make_late_pipelines_with(
+         &self,
+-        run: impl Fn(Box<dyn FnOnce() + Send>) + Send + Sync + 'static,
++        run: impl Fn(LateMake, Box<dyn FnOnce() + Send>) + Send + Sync + 'static,
+     ) {
+         let _ = self.shared.core.late.set(Box::new(run));
+     }
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index b4161f6bb2e2d534951c2d4242f0168e38d67272..44dfcc5951bee9f74e2621e0a8a1df180c0e6cbb 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -102,7 +102,7 @@ pub use counters::{
+ #[cfg(windows)]
+ pub use d3d11::D3d11Plane;
+ pub use depth_stencil::DepthStencilState;
+-pub use device::{Device, DeviceOptions, RawDevice};
++pub use device::{Device, DeviceOptions, LateMake, RawDevice};
+ pub use encoder::{ComputeCommandEncoder, Dispatch, DispatchType, Resource, ResourceUsage};
+ pub use error::{
+     AttachmentReadCause, BufferTextureClass, ChromaPairsGap, ChromaPairsRule, DrawInputCause,
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 5eb8a46fdfc0ee1d206d79fef332b8ca3c0f3933..c9f8d60f7b0583878f8b9840acf61f9e27ce9cc0 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -136,8 +136,8 @@ use metal2vulkan::pipeline::{
+ use metal2vulkan::Budget;
+ use std::collections::HashSet;
+ use std::ffi::CString;
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
+ 
+ /// `MTLRenderPipelineState`.
+ ///
+@@ -1219,9 +1219,9 @@ pub(crate) struct Main {
+     making: Mutex<bool>,
+     /// Signalled when a make ends, made or failed: a draw waiting for it looks again.
+     ended: Condvar,
+-    /// Whether a make of it was handed over for draws left out and has not ended
+-    /// ([`Main::made_or_handed`]): one is handed over at a time.
+-    late: AtomicBool,
++    /// Only a queued or running job holds its ticket. A full queue can drop it without
++    /// stranding this cell or needing a callback into the runtime.
++    late: Mutex<Weak<()>>,
+ }
+ 
+ #[cfg(test)]
+@@ -1375,24 +1375,28 @@ impl Main {
+     }
+ 
+     /// The pipeline, or its permanent refusal, where it is resolved; else `None`, waiting for
+-    /// nothing, `hand` called where no make of it handed over is still to end
+-    /// ([`Main::late_ended`]): for a draw that is left out rather than wait
++    /// nothing, `hand` called where no previous job holds its ticket:
++    /// for a draw that is left out rather than wait
+     /// ([`RenderCompiled::pipeline_made`]).
+     pub(crate) fn made_or_handed(
+         &self,
+-        hand: impl FnOnce(),
++        hand: impl FnOnce(Arc<()>),
+     ) -> Option<Result<vk::Pipeline, Error>> {
+-        let resolved = self.resolved();
+-        if resolved.is_none() && !self.late.swap(true, Relaxed) {
+-            hand();
++        if let Some(result) = self.resolved() {
++            return Some(result);
+         }
+-        resolved
+-    }
+-
+-    /// The make handed over by [`made_or_handed`](Self::made_or_handed) ended: where it failed
+-    /// transiently, the next draw left out hands one over again.
+-    pub(crate) fn late_ended(&self) {
+-        self.late.store(false, Relaxed);
++        let mut late = lock(&self.late);
++        if late.strong_count() != 0 {
++            return None;
++        }
++        if let Some(result) = self.resolved() {
++            return Some(result);
++        }
++        let ticket = Arc::new(());
++        *late = Arc::downgrade(&ticket);
++        drop(late);
++        hand(ticket);
++        None
+     }
+ 
+     /// Makes the pipeline with `make` on the calling thread, where it is neither resolved nor being
+@@ -3622,7 +3626,7 @@ impl RenderCompiled {
+     /// nor being made ([`RenderPipelineState::finish_pipeline`]): the primary class's, then the
+     /// named class's, each counted as made, both tried where the first fails. Err: the first
+     /// make's error, the call counted as failed.
+-    fn finish(&self) -> Result<(), Error> {
++    fn finish(self: &Arc<Self>) -> Result<(), Error> {
+         let cells = &self.cells;
+         let primary = (
+             self.class(vk::PrimitiveTopology::TRIANGLE_LIST),
+@@ -3786,7 +3790,7 @@ impl RenderCompiled {
+     /// blend or an alpha plane needs an input attachment and the pass provides none.
+     /// [`Error::Vulkan`] where the pipeline cannot be made.
+     pub(crate) fn pipeline(
+-        &self,
++        self: &Arc<Self>,
+         topology: vk::PrimitiveTopology,
+         raster: Raster,
+         words: bool,
+@@ -3853,9 +3857,15 @@ impl RenderCompiled {
+                 kind: crate::DrawKind::FetchedAttachment,
+             }));
+         }
+-        let hand = || {
+-            let me = Arc::clone(self);
+-            late(Box::new(move || me.make_late(topology, raster, words, inputs)));
++        let hand = |ticket| {
++            let me = Arc::downgrade(self);
++            let make = move || {
++                if let Some(me) = me.upgrade() {
++                    me.make_late(topology, raster, words, inputs);
++                }
++                drop(ticket);
++            };
++            late(crate::LateMake::Draw, Box::new(make));
+         };
+         (self.drawn_cell(topology, raster, words, inputs, |cell| cell.made_or_handed(hand)))
+             .transpose()
+@@ -3866,7 +3876,7 @@ impl RenderCompiled {
+     /// ([`Metrics::late_pipelines`](crate::Metrics::late_pipelines)): no first-use wait, as no
+     /// encoding call waited.
+     fn make_late(
+-        &self,
++        self: &Arc<Self>,
+         topology: vk::PrimitiveTopology,
+         raster: Raster,
+         words: bool,
+@@ -3896,7 +3906,6 @@ impl RenderCompiled {
+         self.core
+             .counters
+             .late_pipeline(host_time().saturating_sub(began));
+-        self.drawn_cell(topology, raster, words, inputs, Main::late_ended);
+     }
+ 
+     /// `with` of the cell whose `VkPipeline` a draw of `topology` under `raster` takes, as
+@@ -4030,7 +4039,7 @@ impl RenderCompiled {
+     /// where it makes one, before the driver's create.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fn pipeline_during(
+-        &self,
++        self: &Arc<Self>,
+         topology: vk::PrimitiveTopology,
+         during: impl FnOnce(),
+     ) -> Result<vk::Pipeline, Error> {
+@@ -4074,8 +4083,16 @@ impl RenderCompiled {
+     /// other's fails permanently, that refusal stays cached on the other form's cell without
+     /// discarding a working requested form; where it fails transiently, this form's is given back
+     /// and the error answered. Where this form's fails, the other's stays in its cell.
++    ///
++    /// Where the consumer named a maker of late pipelines
++    /// ([`Device::make_late_pipelines_with`](crate::Device::make_late_pipelines_with)), the make
++    /// is of the form `inputs` names alone, and the other's, where it is neither made nor refused
++    /// for good, is handed to the maker as [`LateMake::Form`](crate::LateMake::Form): the caller
++    /// waits for no form it did not ask for, and no helper thread compiles beside it. That make
++    /// hands nothing on, and answers its errors to no one: a refusal for good stays in its cell,
++    /// a transient one leaves the form to the first draw that needs it.
+     fn make_formed(
+-        &self,
++        self: &Arc<Self>,
+         class: vk::PrimitiveTopology,
+         raster: Raster,
+         inputs: bool,
+@@ -4084,6 +4101,19 @@ impl RenderCompiled {
+             return self.make_twinned(class, raster, inputs);
+         }
+         let (cells, _) = self.cells_of(!inputs);
++        if let Some(late) = self.core.late.get() {
++            if Self::cell(self.named, cells, (class, raster), |c| c.resolved().is_none()) {
++                let me = Arc::downgrade(self);
++                let other = move || {
++                    let Some(me) = me.upgrade() else { return };
++                    let (cells, _) = me.cells_of(!inputs);
++                    let make = || me.make_twinned(class, raster, !inputs);
++                    let _ = me.ahead(cells, (class, raster), make);
++                };
++                late(crate::LateMake::Form, Box::new(other));
++            }
++            return self.formed(|| self.make_twinned(class, raster, inputs));
++        }
+         let other = || {
+             let make = || self.formed(|| self.make_twinned(class, raster, !inputs));
+             self.ahead(cells, (class, raster), make)
+@@ -5079,7 +5109,9 @@ impl RenderPipelineState {
+     /// thread of its own after it has answered. On a device without the attachment feedback loop,
+     /// where each main pipeline is made in both render pass object forms, the no inputs form's is
+     /// made on one helper thread that lives only for that make, beside the own inputs form's on
+-    /// the calling thread.
++    /// the calling thread; or, where the consumer named a maker of late pipelines
++    /// ([`Device::make_late_pipelines_with`](crate::Device::make_late_pipelines_with)), by that
++    /// maker, this call making the own inputs form's alone.
+     ///
+     /// The main pipelines are the triangle class's (a post-tessellation vertex function's patch
+     /// class's, its only class) and, where the descriptor's `inputPrimitiveTopology` names the
+diff --git a/crates/metal2vulkan-runtime/src/tests/amplification.rs b/crates/metal2vulkan-runtime/src/tests/amplification.rs
+index a027f7280a0633fd55bf6c1a4589b8d6de582b58..91c11f3e4bf236416452a43e409ceffb8ec7b796 100644
+--- a/crates/metal2vulkan-runtime/src/tests/amplification.rs
++++ b/crates/metal2vulkan-runtime/src/tests/amplification.rs
+@@ -14,17 +14,21 @@ fn a_pipeline_not_made_is_handed_over_once_until_its_make_ends() {
+     use ash::vk::{self, Handle};
+     let cell = Main::default();
+     let handed = std::cell::Cell::new(0);
+-    let hand = || handed.set(handed.get() + 1);
++    let queued = std::cell::RefCell::new(None);
++    let hand = |ticket| {
++        handed.set(handed.get() + 1);
++        assert!(queued.replace(Some(ticket)).is_none());
++    };
+     assert!(cell.made_or_handed(hand).is_none());
+     assert!(cell.made_or_handed(hand).is_none());
+     assert_eq!(handed.get(), 1, "one make at a time");
+-    // The make failed for the moment: the next draw hands it over again.
+-    cell.late_ended();
++    // A full queue drops the job unrun. The next frame can immediately retry.
++    drop(queued.take());
+     assert!(cell.made_or_handed(hand).is_none());
+     assert_eq!(handed.get(), 2);
+     let pipeline = vk::Pipeline::from_raw(7);
+     assert!(matches!(cell.make_ahead(|| Ok(pipeline)), Ok(Some(_))));
+-    cell.late_ended();
++    drop(queued.take());
+     let made = cell.made_or_handed(hand).map(|made| made.ok());
+     assert_eq!(made, Some(Some(pipeline)));
+     assert_eq!(handed.get(), 2, "a pipeline made is handed to nobody");
+@@ -478,7 +482,13 @@ mod on_device {
+             type Job = Box<dyn FnOnce() + Send>;
+             let jobs: Arc<Mutex<Vec<Job>>> = Arc::default();
+             let handed = Arc::clone(&jobs);
+-            device.make_late_pipelines_with(move |job| handed.lock().unwrap().push(job));
++            // Another form's make (`LateMake::Form`, on a device without the feedback loop) is
++            // dropped unrun: the draw that needs the form makes it.
++            device.make_late_pipelines_with(move |why, job| {
++                if why == crate::LateMake::Draw {
++                    handed.lock().unwrap().push(job);
++                }
++            });
+             let state = state(name, &device, &d);
+             let queue = device.new_command_queue(4).expect("a queue");
+             let two = [[1, 0], [0, 0]].map(mapping);
+diff --git a/crates/metal2vulkan-runtime/src/tests/formed_makes.rs b/crates/metal2vulkan-runtime/src/tests/formed_makes.rs
+index 21c0e462d912250bf40aef4b10a4882c2b0a13ea..5baed2e578b105ea87073cc75dba00a94776c6bc 100644
+--- a/crates/metal2vulkan-runtime/src/tests/formed_makes.rs
++++ b/crates/metal2vulkan-runtime/src/tests/formed_makes.rs
+@@ -10,6 +10,11 @@
+ //! two pipelines made, one main pipeline finished, and a draw of either form then makes nothing
+ //! and waits for nothing. A device with the loop makes one form and is passed over, visibly.
+ //!
++//! With a maker of late pipelines named (`Device::make_late_pipelines_with`), a make is of the
++//! form asked for alone, and the other's is handed to the maker as `LateMake::Form`: a finish
++//! makes one pipeline and hands one make, which makes the other; a draw of the form not made,
++//! its make handed over and not run, makes it itself and waits for no other thread.
++//!
+ //! `llvm-as` assembles the fixture; without it a device test skips visibly.
+ 
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+@@ -34,7 +39,7 @@ mod on_device {
+             }
+             let counters = device.counters();
+             let state = unfinished(name, &device, &plain);
+-            let compiled = &*state.inner.compiled;
++            let compiled = &state.inner.compiled;
+             compiled.meeting.hold();
+             let before = counters.metrics();
+             (state.finish_pipeline()).unwrap_or_else(|error| panic!("{name}: finished: {error}"));
+@@ -78,4 +83,80 @@ mod on_device {
+             println!("{name}: finish_pipeline made both forms' main pipelines at once");
+         });
+     }
++
++    #[test]
++    fn a_make_is_of_its_form_alone_where_a_maker_takes_the_other() {
++        use crate::LateMake;
++        use std::sync::{Arc, Mutex};
++        let Some(library) = examples() else {
++            return;
++        };
++        let finished = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
++        let drawn = descriptor(&library, "colored_fragment", PixelFormat::BGRA8Unorm);
++        each_device(Label::FormedMakesLate, |name, _, device| {
++            if !device.core().render_pass_inputs {
++                println!("{name}: dynamic rendering: one form, passed over");
++                return;
++            }
++            type Job = Box<dyn FnOnce() + Send>;
++            let jobs: Arc<Mutex<Vec<(LateMake, Job)>>> = Arc::default();
++            let handed = Arc::clone(&jobs);
++            device.make_late_pipelines_with(move |why, job| {
++                handed.lock().unwrap().push((why, job));
++            });
++            let taken = || -> Vec<(LateMake, Job)> { jobs.lock().unwrap().drain(..).collect() };
++            let counters = device.counters();
++            let made = |since: &crate::Metrics| {
++                let now = counters.metrics();
++                (
++                    now.pipelines_created - since.pipelines_created,
++                    now.first_use_waits - since.first_use_waits,
++                )
++            };
++            let draw = |state: &crate::RenderPipelineState, inputs| {
++                (state.inner.compiled.pipeline(
++                    vk::PrimitiveTopology::TRIANGLE_LIST,
++                    Raster::default(),
++                    false,
++                    inputs,
++                ))
++                .unwrap_or_else(|error| panic!("{name}: a draw of form {inputs}: {error}"))
++            };
++
++            // A finish: the own inputs form on its thread, the other handed over.
++            let state = unfinished(name, &device, &finished);
++            let before = counters.metrics();
++            (state.finish_pipeline()).unwrap_or_else(|error| panic!("{name}: finished: {error}"));
++            assert_eq!(made(&before), (1, 0), "{name}: the finish made one form");
++            let mut handed = taken();
++            assert_eq!(handed.len(), 1, "{name}: the other form's make is handed over");
++            let (why, job) = handed.remove(0);
++            assert_eq!(why, LateMake::Form, "{name}");
++            job();
++            assert_eq!(made(&before), (2, 0), "{name}: the maker's job made the other form");
++            assert!(taken().is_empty(), "{name}: the other form's make hands nothing on");
++            let (own, bare) = (draw(&state, true), draw(&state, false));
++            assert!(
++                own != vk::Pipeline::null() && bare != vk::Pipeline::null() && own != bare,
++                "{name}: each form's cell holds its own pipeline"
++            );
++            assert_eq!(made(&before), (2, 0), "{name}: a draw of either form made nothing");
++            assert!(taken().is_empty(), "{name}: with both made, a draw hands nothing over");
++
++            // A draw before any finish: its form alone; the other, handed over and never run, is
++            // made by the draw that needs it.
++            let state = unfinished(name, &device, &drawn);
++            let before = counters.metrics();
++            let bare = draw(&state, false);
++            assert_eq!(made(&before), (1, 1), "{name}: the draw made its form and no other");
++            let handed = taken();
++            assert_eq!(handed.len(), 1, "{name}: the own inputs form is handed over");
++            assert_eq!(handed[0].0, LateMake::Form, "{name}");
++            drop(handed);
++            let own = draw(&state, true);
++            assert!(own != bare, "{name}: the draw of the other form made its own");
++            assert_eq!(made(&before), (2, 2), "{name}: made by the draw that needed it");
++            println!("{name}: a make is of one form, the other is the maker's");
++        });
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index fe90bde134cd1c536119678420f74e5bb01312ab..c09ed4fc1ab5ec1278ce2e66391325742077dbd0 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -581,6 +581,7 @@ labels! {
+     FloatDepthUpload = "float_depth_upload",
+     Floor = "floor",
+     FormedMakes = "formed_makes",
++    FormedMakesLate = "formed_makes_late",
+     FragmentSimdFills = "fragment_simd_fills",
+     FragmentSubgroupSize = "fragment_subgroup_size",
+     FramebuffersFreedHandles = "framebuffers_freed_handles",
+diff --git a/crates/metal2vulkan-runtime/src/tests/later_cells.rs b/crates/metal2vulkan-runtime/src/tests/later_cells.rs
+index 9969f43c67873587f1d2a6b8c1155162ef038aa4..3913c763220966581f9af513bae62e62cebdaa2e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/later_cells.rs
++++ b/crates/metal2vulkan-runtime/src/tests/later_cells.rs
+@@ -42,7 +42,7 @@ mod on_device {
+         each_device(Label::LaterCellsPoints, |name, _, device| {
+             let counters = device.counters();
+             let state = state(name, &device, &plain);
+-            let compiled = &*state.inner.compiled;
++            let compiled = &state.inner.compiled;
+             let forms = forms(&device);
+             let before = counters.metrics();
+             let (started, start) = mpsc::channel();
+@@ -102,7 +102,7 @@ mod on_device {
+         each_device(Label::LaterCellsLines, |name, _, device| {
+             let counters = device.counters();
+             let state = state(name, &device, &plain);
+-            let compiled = &*state.inner.compiled;
++            let compiled = &state.inner.compiled;
+             let forms = forms(&device);
+             let before = counters.metrics();
+             let (started, start) = mpsc::channel();
+diff --git a/crates/metal2vulkan-runtime/src/tests/line_first_draw.rs b/crates/metal2vulkan-runtime/src/tests/line_first_draw.rs
+index abd59a45b8922246d190f5695b9fe312f7bc0ca8..bcbd0f238d2828107229a5e4e70d96f1f4e8379b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/line_first_draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/line_first_draw.rs
+@@ -73,7 +73,7 @@ mod on_device {
+                 "{name}: the device's form is its query's"
+             );
+             let state = state(name, &device, &plain);
+-            let compiled = &*state.inner.compiled;
++            let compiled = &state.inner.compiled;
+             let finished = lock(&compiled.handed).len();
+             let fragment = |stages: &[vk::ShaderStageFlags]| {
+                 (stages.iter())
+diff --git a/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs b/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs
+index 6367ba89ff98a1edf75419ace4898f75a31413c8..a44394ce1b2b85685a2fb6a3588ab2ef14e38174 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs
+@@ -328,7 +328,7 @@ mod on_device {
+     /// links the two classes' pipelines of each form.
+     fn names(name: &str, device: &Device, own: &RenderPipelineDescriptor) {
+         let state = state(name, device, own);
+-        let compiled = &*state.inner.compiled;
++        let compiled = &state.inner.compiled;
+         (compiled.pipeline(
+             vk::PrimitiveTopology::LINE_LIST,
+             Raster::default(),
+@@ -404,7 +404,7 @@ mod on_device {
+         assert_eq!(since(), step(true), "{name}: the finished triangle class");
+         let created = counters.metrics();
+         lowered(name, &created);
+-        let compiled = &*state.inner.compiled;
++        let compiled = &state.inner.compiled;
+         let pipeline = |class, raster| {
+             (compiled.pipeline(class, raster, false, true)).unwrap_or_else(|error| {
+                 panic!("{name}: class {} {raster:?}: {error}", class.as_raw())

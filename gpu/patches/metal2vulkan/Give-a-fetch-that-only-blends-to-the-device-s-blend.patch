@@ -1,0 +1,1726 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:54:16 +0800
+Subject: [PATCH] Give a fetch that only blends to the device's blend
+
+A fragment function that reads the colour under it in a pass of four
+samples runs once for each sample, and each run waits for the earlier
+fragments of its pixel. CoreAnimation's layers on visionOS read it for one
+thing: they return factor * colour + own, with a factor and an own colour
+that do not depend on it. That is a blend.
+
+The translator now finds such a function. It returns its own colour and the
+factor as two outputs, and the attachment blends them (ONE, SRC1_COLOR,
+ADD, and the same for alpha). The function reads no colour, so it runs once
+for each pixel and no read is ordered. Any other use of the colour, any
+other effect of the function, a second attached colour, an attachment that
+blends already and every format but the 8-bit normalized ones of four
+channels and RGBA16Float keep the read, each as before.
+
+A normalized attachment's blend clamps the own colour before it adds it. An
+own colour below 0 no longer takes from the colour under it, and that is
+the one difference beside the rounding.
+
+The kept translations of older builds are not read (SEMANTICS_VERSION 2522,
+ARTIFACT_FORMAT_VERSION 644).
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     |  10 +
+ crates/metal2vulkan-runtime/src/render.rs     |  22 +-
+ .../src/tests/fetch_blend.rs                  | 475 ++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   5 +
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
+ .../src/tests/translator_fields.rs            |   4 +
+ crates/metal2vulkan/src/cache/codec.rs        |   4 +-
+ crates/metal2vulkan/src/cache/mod.rs          |  10 +-
+ .../metal2vulkan/src/lower/stage_io/plan.rs   |   3 +
+ crates/metal2vulkan/src/pipeline/api_tests.rs |   3 +
+ crates/metal2vulkan/src/pipeline/artifact.rs  |   5 +
+ crates/metal2vulkan/src/pipeline/compile.rs   |  26 +
+ .../metal2vulkan/src/pipeline/compile/api.rs  |   1 +
+ .../metal2vulkan/src/pipeline/compile/key.rs  |   5 +
+ .../src/pipeline/compile/tests.rs             |   1 +
+ .../metal2vulkan/src/pipeline/fetch_blend.rs  | 703 ++++++++++++++++++
+ crates/metal2vulkan/src/pipeline/link.rs      |  15 +-
+ crates/metal2vulkan/src/pipeline/link/band.rs |   1 +
+ crates/metal2vulkan/src/pipeline/link/mesh.rs |   1 +
+ .../src/pipeline/link/tessellation/mod.rs     |   1 +
+ .../metal2vulkan/src/pipeline/lower_inputs.rs |   9 +
+ crates/metal2vulkan/src/pipeline/mod.rs       |   1 +
+ crates/metal2vulkan/src/pipeline/stage_io.rs  |   7 +
+ 23 files changed, 1307 insertions(+), 6 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/fetch_blend.rs
+ create mode 100644 crates/metal2vulkan/src/pipeline/fetch_blend.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 04ea3935ce9b1db362f7873eb13c4ac73db4ef1f..37bb02528d2c45fbc334dd9a86933eb03518cd8c 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -330,6 +330,9 @@ pub(crate) struct Core {
+     /// function fetches in place through its tile image where the attachment allows it
+     /// (`crate::render_encoder`'s attachment reads), with no barrier.
+     pub(crate) tile_image_color_read: bool,
++    /// Whether the device's blend stands for a fragment function's read of a colour it only blends
++    /// over ([`fetch_blends`](Self::fetch_blends)).
++    pub(crate) blends_fetches: AtomicBool,
+     /// Whether multisampled passes must use subpass inputs instead of tile reads.
+     avoid_multisample_tile_read: bool,
+     /// Whether a dynamic rendering may be recorded in a secondary command buffer
+@@ -1432,6 +1435,7 @@ impl Device {
+             loop_enable,
+             color_writes,
+             tile_image_color_read: capabilities.tile_image_color_read,
++            blends_fetches: AtomicBool::new(true),
+             avoid_multisample_tile_read,
+             secondary_in_dynamic_rendering: !(capabilities.driver_bugs)
+                 .contains(&floor::DriverBug::SecondaryInDynamicRendering),
+@@ -2533,6 +2537,12 @@ pub(crate) struct EncoderLimits {
+ }
+ 
+ impl Core {
++    /// Whether a fragment function that reads a colour only to blend its own over it leaves that to
++    /// the device's blend (`VariantKey::fetch_blends`): always, but where a test compares the two.
++    pub(crate) fn fetch_blends(&self) -> bool {
++        self.blends_fetches.load(Ordering::Relaxed)
++    }
++
+     /// Lowering and attachment tracking must choose the same source for a colour.
+     pub(crate) fn tile_reads(&self, samples: u32) -> bool {
+         self.tile_image_color_read && (samples == 1 || !self.avoid_multisample_tile_read)
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 475a2e29527b08ff7a60c97ac93116c4ce3a87a7..d152cf6f12740b11ffa68f215bd1fdeb36f00120 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1897,6 +1897,20 @@ impl crate::Device {
+                     } else {
+                         digest
+                     };
++                    // One device's cache may hold contents made with and without the device's
++                    // blend for a fetch (`Core::fetch_blends`).
++                    let kept: Hash256;
++                    let content = if core.fetch_blends() {
++                        content
++                    } else {
++                        use sha2::{Digest, Sha256};
++                        kept = Sha256::new()
++                            .chain_update(b"kept-fetches")
++                            .chain_update(content)
++                            .finalize()
++                            .into();
++                        &kept
++                    };
+                     // A content for a pass's 2D arrays or for its draws' bindings has no record of
+                     // its own, nor has one that writes zero to a colour, which is lowered beside
+                     // the descriptor's own.
+@@ -2592,6 +2606,9 @@ pub struct FragmentFacts {
+     pub per_sample: bool,
+     /// It reads a colour attachment of the pass (`[[color(n)]]`).
+     pub reads_color: bool,
++    /// Its Metal function reads a colour attachment, and the device's blend does what it does with
++    /// it (`StageModule::fetch_blends`).
++    pub blends_fetch: bool,
+     /// The words of its SPIR-V module, the longest where it has more than one form; 0 for a state
+     /// with no fragment function.
+     pub words: u32,
+@@ -2608,6 +2625,7 @@ impl FragmentFacts {
+         FragmentFacts {
+             per_sample: modules().any(|words| runs_per_sample(words)),
+             reads_color,
++            blends_fetch: stages.iter().any(|s| !s.fetch_blends.is_empty()),
+             words: (modules().map(|words| words.len()).max()).map_or(0, |len| len as u32),
+         }
+     }
+@@ -2942,7 +2960,8 @@ fn lower_stages(
+ /// (`Core::tile_reads`), the content's fragment function reading the colours it
+ /// fetches in place through their tile images (`VariantKey::tile_image_attachments`); for draws of
+ /// one vertex amplification each, its functions reading theirs from the push bytes
+-/// (`VariantKey::amplification_draws`); and with `zeroed`, the fragment function writing zero to
++/// (`VariantKey::amplification_draws`); a fragment function that reads a colour only to blend over
++/// it leaving that to the device's blend (`Core::fetch_blends`); and with `zeroed`, the fragment function writing zero to
+ /// that colour ([`stores_kept_by`]), which the answer writes whole and unblended.
+ fn lowered_content(
+     core: &Core,
+@@ -2960,6 +2979,7 @@ fn lowered_content(
+         amplified.map(|a| metal2vulkan::pipeline::AmplificationDraws::new(a.layered, false));
+     variant.input_attachments = inputs && core.use_inputs(descriptor.raster_sample_count);
+     variant.tile_image_attachments = core.tile_reads(descriptor.raster_sample_count);
++    variant.fetch_blends = core.fetch_blends();
+     // The translator zeroes a colour its pipeline lacks, and links the function with it attached.
+     let mut own = std::borrow::Cow::Borrowed(descriptor);
+     let mut lacking = own.clone();
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch_blend.rs b/crates/metal2vulkan-runtime/src/tests/fetch_blend.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..09891880da2183457dfdcee9ed5f0ab5e693b5e7
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/fetch_blend.rs
+@@ -0,0 +1,475 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! A fragment function that reads the colour under it only to blend its own over it
++//! (`metal2vulkan::pipeline`'s `fetch_blend`): the device's blend gives what the function's read
++//! gave, once per pixel, and a function or an attachment that is anything else keeps its read.
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++pub(crate) mod on_device {
++    use crate::tests::command::on_device::each_device;
++    use crate::tests::draw::on_device::{floats, run, state, Buffers, SIDE};
++    use crate::tests::labels::Label;
++    use crate::{
++        Buffer, ClearColor, ColorAttachmentDescriptor, Device, FragmentFacts, FunctionDescriptor,
++        IndexClass, Library, LoadAction, PixelFormat, PrimitiveType, Region, RenderPassDescriptor,
++        RenderPipelineDescriptor, StageSource, StorageMode, StoreAction, TextureDescriptor,
++        TextureType, TextureUsage,
++    };
++    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
++    use std::collections::BTreeMap;
++    use std::sync::atomic::Ordering::Relaxed;
++
++    /// What a fragment function does beside returning `factor * dst + own`.
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    enum Beside {
++        /// Nothing: where `own` is above 8 it returns `dst`, and where it is above 4 a colour of
++        /// its own without `dst`.
++        Nothing,
++        /// It ends its invocation where `own` is above 100.
++        Discards,
++        /// It writes a buffer.
++        Stores,
++        /// It reads its sample's index.
++        ReadsSample,
++        /// An input is taken at its sample.
++        AtSample,
++        /// It compares `dst`.
++        Compares,
++        /// Its factor depends on `dst`.
++        Squares,
++        /// It writes color 1.
++        WritesSecond,
++    }
++
++    const KEPT: [Beside; 6] = [
++        Beside::Discards,
++        Beside::Stores,
++        Beside::ReadsSample,
++        Beside::AtSample,
++        Beside::Compares,
++        Beside::Squares,
++    ];
++
++    /// The library of the vertex function `vs`, three `float4`s a vertex: its position, `own` and
++    /// `factor`; and of the fragment function `fs`. `None` where `llvm-as` is missing.
++    fn library(beside: Beside) -> Option<Library> {
++        use Beside as B;
++        let pick = |of: Beside, text: &'static str| if of == beside { text } else { "" };
++        let second = beside == B::WritesSecond;
++        let (ret, last) = match second {
++            true => ("<{ <4 x half>, <4 x half> }>", "%both"),
++            false => ("<{ <4 x half> }>", "%whole"),
++        };
++        let text = format!(
++            r#"target datalayout = "e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++define <{{ <4 x float>, <4 x float>, <4 x float> }}> @vs(i32 %id, ptr addrspace(1) "air-buffer-no-alias" %table) {{
++  %at = mul i32 %id, 3
++  %a0 = zext i32 %at to i64
++  %a1 = add i64 %a0, 1
++  %a2 = add i64 %a0, 2
++  %p0 = getelementptr inbounds <4 x float>, ptr addrspace(1) %table, i64 %a0
++  %p1 = getelementptr inbounds <4 x float>, ptr addrspace(1) %table, i64 %a1
++  %p2 = getelementptr inbounds <4 x float>, ptr addrspace(1) %table, i64 %a2
++  %v0 = load <4 x float>, ptr addrspace(1) %p0, align 16
++  %v1 = load <4 x float>, ptr addrspace(1) %p1, align 16
++  %v2 = load <4 x float>, ptr addrspace(1) %p2, align 16
++  %r0 = insertvalue <{{ <4 x float>, <4 x float>, <4 x float> }}> undef, <4 x float> %v0, 0
++  %r1 = insertvalue <{{ <4 x float>, <4 x float>, <4 x float> }}> %r0, <4 x float> %v1, 1
++  %r2 = insertvalue <{{ <4 x float>, <4 x float>, <4 x float> }}> %r1, <4 x float> %v2, 2
++  ret <{{ <4 x float>, <4 x float>, <4 x float> }}> %r2
++}}
++
++declare <4 x half> @llvm.fmuladd.v4f16(<4 x half>, <4 x half>, <4 x half>)
++declare void @air.discard_fragment()
++
++define {ret} @fs(<4 x float> %own, <4 x float> %factor, <4 x half> %dst{params}) {{
++entry:
++  %h = fptrunc <4 x float> %own to <4 x half>
++  %f = fptrunc <4 x float> %factor to <4 x half>
++  %x = extractelement <4 x float> %own, i64 0
++  %keeps = fcmp ogt float %x, 8.0
++  br i1 %keeps, label %done, label %draws
++
++draws:
++{body}
++  %alone = fcmp ogt float %x, 4.0
++  br i1 %alone, label %own_only, label %blends
++
++own_only:
++  br label %joined
++
++blends:
++  %sum = call <4 x half> @llvm.fmuladd.v4f16(<4 x half> {by}, <4 x half> %dst, <4 x half> %h)
++  br label %joined
++
++joined:
++  %drawn = phi <4 x half> [ <half 0xH3800, half 0xH3400, half 0xH3000, half 0xH3C00>, %own_only ], [ %sum, %blends ]
++  br label %done
++
++done:
++  %color = phi <4 x half> [ %dst, %entry ], [ %drawn, %joined ]
++  %whole = insertvalue {ret} undef, <4 x half> %color, 0
++{both}
++  ret {ret} {last}
++}}
++
++!air.vertex = !{{!0}}
++!air.fragment = !{{!10}}
++!air.version = !{{!30}}
++!air.language_version = !{{!31}}
++!air.compile_options = !{{!32, !33}}
++!0 = !{{ptr @vs, !1, !5}}
++!1 = !{{!2, !3, !4}}
++!2 = !{{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}}
++!3 = !{{!"air.vertex_output", !"user(own)", !"air.arg_type_name", !"float4", !"air.arg_name", !"own"}}
++!4 = !{{!"air.vertex_output", !"user(factor)", !"air.arg_type_name", !"float4", !"air.arg_name", !"factor"}}
++!5 = !{{!6, !7}}
++!6 = !{{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}}
++!7 = !{{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"table"}}
++!10 = !{{ptr @fs, !{outputs}, !13}}
++!11 = !{{!12}}
++!12 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"half4", !"air.arg_name", !"color"}}
++!13 = !{{!14, !15, !16{inputs}}}
++!14 = !{{i32 0, !"air.fragment_input", !"user(own)", !"{sampling}", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"own"}}
++!15 = !{{i32 1, !"air.fragment_input", !"user(factor)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"factor"}}
++!16 = !{{i32 2, !"air.render_target", i32 0, !"air.arg_type_name", !"half4", !"air.arg_name", !"dst"}}
++!17 = !{{i32 3, !"air.sample_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"sample"}}
++!18 = !{{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}}
++!20 = !{{!12, !21}}
++!21 = !{{!"air.render_target", i32 1, i32 0, !"air.arg_type_name", !"half4", !"air.arg_name", !"second"}}
++!30 = !{{i32 2, i32 8, i32 0}}
++!31 = !{{!"Metal", i32 4, i32 0, i32 0}}
++!32 = !{{!"air.compile.framebuffer_fetch_enable"}}
++!33 = !{{!"air.compile.fast_math_enable"}}
++"#,
++            params = match beside {
++                B::ReadsSample => ", i32 %sample",
++                B::Stores => ", ptr addrspace(1) \"air-buffer-no-alias\" %out",
++                _ => "",
++            },
++            inputs = match beside {
++                B::ReadsSample => ", !17",
++                B::Stores => ", !18",
++                _ => "",
++            },
++            by = match beside {
++                B::ReadsSample => "%shifted",
++                B::Compares => "%chosen",
++                B::Squares => "%dst",
++                _ => "%f",
++            },
++            body = [
++                pick(
++                    B::Discards,
++                    "  %ends = fcmp ogt float %x, 3.0\n  br i1 %ends, label %gone, label %stays\n\
++                     gone:\n  call void @air.discard_fragment()\n  br label %stays\nstays:",
++                ),
++                pick(B::Stores, "  store i32 7, ptr addrspace(1) %out, align 4"),
++                pick(
++                    B::ReadsSample,
++                    "  %index = uitofp i32 %sample to half\n\
++                     \x20 %one = insertelement <4 x half> %f, half %index, i64 3\n\
++                     \x20 %shifted = fmul <4 x half> %one, %f",
++                ),
++                pick(
++                    B::Compares,
++                    "  %red = extractelement <4 x half> %dst, i64 0\n\
++                     \x20 %dark = fcmp olt half %red, 0xH3400\n\
++                     \x20 %chosen = select i1 %dark, <4 x half> %f, <4 x half> %h",
++                ),
++            ]
++            .concat(),
++            both = pick(
++                B::WritesSecond,
++                "  %both = insertvalue <{ <4 x half>, <4 x half> }> %whole, <4 x half> %f, 1",
++            ),
++            outputs = if second { 20 } else { 11 },
++            sampling = if beside == B::AtSample {
++                "air.sample"
++            } else {
++                "air.center"
++            },
++        );
++        match llvm_assemble_text(&text) {
++            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
++            Err(AssembleError::Missing(why)) => {
++                eprintln!("SKIPPED: {why}");
++                None
++            }
++            Err(error) => panic!("{beside:?}: {error:?}"),
++        }
++    }
++
++    /// `library`'s functions into one attachment of `format` at `samples` a pixel.
++    fn pipeline(library: &Library, format: PixelFormat, samples: u32) -> RenderPipelineDescriptor {
++        let function = |name| {
++            StageSource::Function(FunctionDescriptor::new(
++                library.function(name).expect("the function"),
++            ))
++        };
++        let mut d = RenderPipelineDescriptor::new(function("vs"));
++        d.fragment = Some(function("fs"));
++        d.raster_sample_count = samples;
++        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
++        d
++    }
++
++    /// Triangles of three vertices of `vs` each, their edges aslant and each over the last ones.
++    fn triangles(owns: &[[f32; 4]], factors: &[[f32; 4]]) -> Vec<f32> {
++        let mut table = Vec::new();
++        for (n, (own, factor)) in owns.iter().zip(factors).enumerate() {
++            let slant = 0.37 * n as f32;
++            for [x, y] in [[-1.0 + slant, -1.0], [3.0, -1.0 + slant], [-1.0, 3.0]] {
++                table.extend([x, y, 0.5, 1.0]);
++                table.extend(own);
++                table.extend(factor);
++            }
++        }
++        table
++    }
++
++    /// What one draw of `table`'s triangles leaves of a target cleared to `CLEAR`, through a
++    /// multisampled one where the pipeline has several samples: its texels' bytes.
++    fn drawn(
++        (name, device, indices): (&str, &Device, &mut dyn Iterator<Item = u32>),
++        d: &RenderPipelineDescriptor,
++        table: &[f32],
++    ) -> (Vec<u8>, FragmentFacts) {
++        let state = state(name, device, d);
++        let color = d.color_attachments[0].expect("a colour");
++        let samples = d.raster_sample_count;
++        let mut target = |samples: u32| {
++            let ty = match samples {
++                1 => TextureType::Type2D,
++                _ => TextureType::Type2DMultisample,
++            };
++            let mut t = TextureDescriptor::new(ty, color.pixel_format, SIDE, SIDE);
++            t.sample_count = samples;
++            t.usage = TextureUsage::RENDER_TARGET;
++            t.storage_mode = match samples {
++                1 => StorageMode::Shared,
++                _ => StorageMode::Memoryless,
++            };
++            (device.new_texture(&t, indices.next())).unwrap_or_else(|e| panic!("{name}: {e}"))
++        };
++        let shown = target(1);
++        let mut pass = RenderPassDescriptor::default();
++        let c = &mut pass.color_attachments[0];
++        c.load_action = LoadAction::Clear;
++        c.clear_color = CLEAR;
++        c.texture = Some(shown.clone());
++        if samples > 1 {
++            c.texture = Some(target(samples));
++            c.resolve_texture = Some(shown.clone());
++            c.store_action = StoreAction::MultisampleResolve;
++        }
++        let mut buffers = Buffers::new(device);
++        let vertices: Buffer = buffers.of(device, &floats(table));
++        let queue = device.new_command_queue(1).expect("a queue");
++        let command = queue.command_buffer().expect("a command buffer");
++        let mut e = command.render_command_encoder(&pass).expect("an encoder");
++        e.set_render_pipeline_state(&state).expect("the state");
++        e.set_vertex_buffer(Some(&vertices), 0, 0)
++            .expect("vertices");
++        let count = (table.len() / 12) as u32;
++        (e.draw_primitives(PrimitiveType::Triangle, 0, count, 1, 0)).expect("a draw");
++        e.end_encoding();
++        run(name, &command);
++        let texel = match color.pixel_format {
++            PixelFormat::RGBA16Float => 8,
++            _ => 4,
++        };
++        let row = SIDE as usize * texel;
++        let mut bytes = vec![0; row * SIDE as usize];
++        let whole = Region {
++            origin: [0; 3],
++            size: [SIDE, SIDE, 1],
++        };
++        let image = bytes.len() as u64;
++        (shown.get_bytes(&mut bytes, row as u64, image, whole, 0, 0)).expect("the texels");
++        (bytes, state.fragment_facts())
++    }
++
++    const CLEAR: ClearColor = ClearColor {
++        red: 0.75,
++        green: 0.25,
++        blue: 0.5,
++        alpha: 0.5,
++    };
++
++    /// The channels of `bytes`, texels of `format`, as codes of 255: a float one's a multiple of
++    /// them.
++    fn codes(format: PixelFormat, bytes: &[u8]) -> Vec<f32> {
++        match format {
++            PixelFormat::RGBA16Float => (bytes.chunks(2))
++                .map(|b| {
++                    let bits = u16::from_le_bytes([b[0], b[1]]);
++                    let (exponent, mantissa) = (i32::from(bits >> 10 & 31), f32::from(bits & 1023));
++                    let size = match exponent {
++                        0 => mantissa * 2f32.powi(-24),
++                        _ => (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15),
++                    };
++                    255.0 * if bits >> 15 == 1 { -size } else { size }
++                })
++                .collect(),
++            _ => bytes.iter().map(|&b| f32::from(b)).collect(),
++        }
++    }
++
++    /// Runs `body` on each device with its fetches kept, then on each leaving them to the blend.
++    fn both(labels: [Label; 2], mut body: impl FnMut(&str, &Device, bool)) {
++        for (label, blends) in labels.into_iter().zip([false, true]) {
++            each_device(label, |name, _, device| {
++                device.core().blends_fetches.store(blends, Relaxed);
++                (device.grant_indices(IndexClass::Texture, 4096, 512)).expect("indices");
++                body(name, &device, blends);
++            });
++        }
++    }
++
++    const FORMATS: [PixelFormat; 5] = [
++        PixelFormat::BGRA8UnormSRGB,
++        PixelFormat::BGRA8Unorm,
++        PixelFormat::RGBA8UnormSRGB,
++        PixelFormat::RGBA8Unorm,
++        PixelFormat::RGBA16Float,
++    ];
++
++    /// `factor * dst + own`, its path that returns `dst` and its path that returns a colour without
++    /// it, over triangles of one draw that overlap: the blend leaves the texels the fetch left,
++    /// at 1 and 4 samples, and the function then reads no colour and runs once per pixel.
++    #[test]
++    fn the_blend_draws_what_a_fetch_that_blends_drew() {
++        let Some(library) = library(Beside::Nothing) else {
++            return;
++        };
++        // Coverings of a layer, one that keeps what is under it, one that covers it whole, and a
++        // light.
++        let table = triangles(
++            &[
++                [0.3, 0.1, 0.2, 0.4],
++                [9.0, 0.0, 0.0, 0.0],
++                [0.05, 0.4, 0.1, 0.5],
++                [5.0, 0.0, 0.0, 0.0],
++                [0.2, 0.0, 0.3, 0.25],
++                [0.6, 0.7, 0.1, 0.0],
++            ],
++            &[
++                [0.6; 4],
++                [0.1; 4],
++                [0.5, 0.25, 0.75, 0.5],
++                [0.3; 4],
++                [0.75; 4],
++                [1.0; 4],
++            ],
++        );
++        let mut fetched = BTreeMap::new();
++        both(
++            [Label::FetchBlendKept, Label::FetchBlend],
++            |name, device, blends| {
++                let mut indices = 4096u32..;
++                for format in FORMATS {
++                    for samples in [1, 4] {
++                        let d = pipeline(&library, format, samples);
++                        let at = (name, device, &mut indices as &mut dyn Iterator<Item = u32>);
++                        let (texels, facts) = drawn(at, &d, &table);
++                        let case = format!("{name}: {format:?} at {samples} samples");
++                        let how = (facts.blends_fetch, facts.reads_color, facts.per_sample);
++                        assert_eq!(how, (blends, !blends, !blends && samples > 1), "{case}");
++                        if !blends {
++                            let distinct: std::collections::BTreeSet<_> = texels
++                                .chunks(texels.len() / (SIDE * SIDE) as usize)
++                                .collect();
++                            assert!(distinct.len() > 5, "{case}: {} texels", distinct.len());
++                            fetched.insert(case, texels);
++                            continue;
++                        }
++                        let was = fetched.get(&case).expect("the fetch's texels");
++                        let most = (codes(format, was).iter().zip(codes(format, &texels)))
++                            .map(|(was, is)| (was - is).abs())
++                            .fold(0.0, f32::max);
++                        // Six blends of one texel, each rounded by its own rule.
++                        assert!(most <= 2.0, "{case}: {most} of 255 apart");
++                    }
++                }
++            },
++        );
++    }
++
++    /// An own colour below 0 takes from the colour under it in the function and in a float
++    /// attachment, and nothing where a normalized attachment's blend clamps it.
++    #[test]
++    fn an_own_colour_below_0_is_0_in_a_normalized_attachment_alone() {
++        let Some(library) = library(Beside::Nothing) else {
++            return;
++        };
++        let table = triangles(&[[-0.125, 0.25, 1.5, 0.5]], &[[0.5; 4]]);
++        both(
++            [Label::FetchBlendBelowKept, Label::FetchBlendBelow],
++            |name, device, blends| {
++                let mut indices = 4096u32..;
++                for format in [PixelFormat::RGBA8Unorm, PixelFormat::RGBA16Float] {
++                    let d = pipeline(&library, format, 1);
++                    let at = (name, device, &mut indices as &mut dyn Iterator<Item = u32>);
++                    let texels = codes(format, &drawn(at, &d, &table).0);
++                    let float = format == PixelFormat::RGBA16Float;
++                    // 0.75 / 2 - 0.125, 0.25 / 2 + 0.25, 0.5 / 2 + 1.5 and 0.5 / 2 + 0.5.
++                    let red = if blends && !float { 0.375 } else { 0.25 };
++                    let blue = if float { 1.75 } else { 1.0 };
++                    for (got, want) in texels.iter().zip([red, 0.375, blue, 0.75]) {
++                        let want = want * 255.0;
++                        assert!(
++                            (got - want).abs() <= 1.0,
++                            "{name}: {format:?}, blends {blends}: {got} for {want}"
++                        );
++                    }
++                }
++            },
++        );
++    }
++
++    /// A function that does anything beside, a second colour that is attached, an attachment
++    /// that blends already, and a format whose clamp or rounding is not the blend's keep the read.
++    #[test]
++    fn a_fetch_that_is_more_than_a_blend_keeps_its_read() {
++        let kept: Option<Vec<_>> = (KEPT.iter().map(|&b| Some((b, library(b)?)))).collect();
++        let (Some(kept), Some(plain), Some(second)) = (
++            kept,
++            library(Beside::Nothing),
++            library(Beside::WritesSecond),
++        ) else {
++            return;
++        };
++        each_device(Label::FetchBlendRefused, |name, _, device| {
++            let format = PixelFormat::BGRA8UnormSRGB;
++            let reads = |case: &str, d: &RenderPipelineDescriptor| {
++                let facts = state(name, &device, d).fragment_facts();
++                (facts.reads_color, facts.blends_fetch, case.to_string())
++            };
++            for (beside, library) in &kept {
++                for samples in [1, 4] {
++                    let case = format!("{name}: {beside:?} at {samples}");
++                    let d = pipeline(library, format, samples);
++                    assert_eq!(reads(&case, &d), (true, false, case));
++                }
++            }
++            let mut d = pipeline(&second, format, 4);
++            let case = format!("{name}: a second colour no pass has");
++            assert_eq!(reads(&case, &d), (false, true, case));
++            d.color_attachments[1] = Some(ColorAttachmentDescriptor::new(format));
++            let case = format!("{name}: a second colour");
++            assert_eq!(reads(&case, &d), (true, false, case));
++            let mut d = pipeline(&plain, format, 4);
++            let c = d.color_attachments[0].as_mut().expect("a colour");
++            c.blending_enabled = true;
++            let case = format!("{name}: an attachment that blends");
++            assert_eq!(reads(&case, &d), (true, false, case));
++            for format in [PixelFormat::BGR10A2Unorm, PixelFormat::RGBA32Float] {
++                let case = format!("{name}: {format:?}");
++                let d = pipeline(&plain, format, 1);
++                assert_eq!(reads(&case, &d), (true, false, case));
++            }
++        });
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 3d7093f606deb25f87804fa6cfb11712f30a8e15..5713ede982e94aa53617aaaabe199bcd6bef4b57 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -541,6 +541,11 @@ labels! {
+     Fetch = "fetch",
+     FetchA8 = "fetch_a8",
+     FetchArray = "fetch_array",
++    FetchBlend = "fetch_blend",
++    FetchBlendKept = "fetch_blend_kept",
++    FetchBlendBelow = "fetch_blend_below",
++    FetchBlendBelowKept = "fetch_blend_below_kept",
++    FetchBlendRefused = "fetch_blend_refused",
+     FetchLayers = "fetch_layers",
+     FetchLayersInPlace = "fetch_layers_in_place",
+     FetchLayersMultisampled = "fetch_layers_multisampled",
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index 93485de9546965e9c92a166cb56d9743bc04f878..83ca98465d314b22f0c2e43b4e3d32af407bcbf5 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -82,6 +82,7 @@ mod fault;
+ mod feature_enables;
+ mod fence;
+ mod fetch;
++mod fetch_blend;
+ mod fetch_stencil;
+ mod filter_nest;
+ mod first_use_sites;
+diff --git a/crates/metal2vulkan-runtime/src/tests/translator_fields.rs b/crates/metal2vulkan-runtime/src/tests/translator_fields.rs
+index 34afe1d6d5b0be40bb11735209d2e779fcf67590..5161698ff5808948637abf207be8bdfd440c5454 100644
+--- a/crates/metal2vulkan-runtime/src/tests/translator_fields.rs
++++ b/crates/metal2vulkan-runtime/src/tests/translator_fields.rs
+@@ -145,6 +145,10 @@ const STAGE_MODULE: &[(&str, Verdict)] = &[
+         Fact("what the rounding costs, which the module pays"),
+     ),
+     ("own_pixel_textures", Applied),
++    (
++        "fetch_blends",
++        Fact("the linked state's color attachments blend them already"),
++    ),
+     ("in_place_colors", Applied),
+     ("in_place_textures", Applied),
+     (
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 8b4245669309db8f6da41cd055fe551f5af1251c..5fc78c1d24476b4589fc743edc61a3869a98436e 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -1136,7 +1136,7 @@ codec_struct! {
+         position_depth, coverage_loop, color_writes, rounded_colors, primitive_inputs,
+         early_fragment_tests, extended_range_colors, extended_unorm_colors, unattached_colors,
+         sample_mask,
+-        rotated_colors, rotated_factors, rotated_blends, decoded_fetches, kept_colors,
++        rotated_colors, rotated_factors, rotated_blends, decoded_fetches, kept_colors, fetch_blends,
+         texture_write_rounding, uniform_outputs, uniform_inputs, instanced_attributes,
+         half_blend_colors, half_fast_colors, float_blend_colors, zero_indices,
+         word_colors, alpha_in_red_colors, alpha_test, depth_compares,
+@@ -1301,7 +1301,7 @@ codec_struct! {
+     StageModule {
+         stage, entry_point, spirv, specialization, required_subgroup_size, stage_flags,
+         reconvergence, precision_notes, strategies, rounded_colors, own_pixel_textures,
+-        private_bytes, stats, in_place_colors, in_place_textures,
++        private_bytes, stats, in_place_colors, in_place_textures, fetch_blends,
+     }
+     SpecializationLayout { constants }
+     SpecConstant { id, key, size, default }
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 57e3fa99d82f0a084b2c3bf15f2f770822425b78..307de96da0b60f169aef47b001a60ea878fb9255 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2521;
++pub const SEMANTICS_VERSION: u32 = 2522;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2521;
+ /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
+ /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
+ /// bumps it says what changed; this comment keeps no history.
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 643;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 644;
+ 
+ /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
+ /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
+@@ -282,6 +282,11 @@ pub struct VariantKey {
+     /// no set 3.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub tile_image_attachments: bool,
++    /// A fragment function that reads the color under it (`[[color(n)]]`) only to blend its own
++    /// over it has the device's blend do that where it can (`LoweringInputs::fetch_blends`): it
++    /// then runs once per pixel of a multisampled pass, not once per covered sample.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub fetch_blends: bool,
+ }
+ 
+ impl VariantKey {
+@@ -314,6 +319,7 @@ impl VariantKey {
+             && !self.depth_range_fold
+             && !self.input_attachments
+             && !self.tile_image_attachments
++            && !self.fetch_blends
+     }
+ 
+     /// The lowering inputs of the function of `stage` under this key: its storage-image choices,
+diff --git a/crates/metal2vulkan/src/lower/stage_io/plan.rs b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+index 9e4a38e546767f63917b2e5cf6b55c6e288d16a9..d74be72e3736491520a8f8611f97dffdb689849e 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/plan.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+@@ -2172,6 +2172,9 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     cx.families.stage_io.interface.multisampled =
+         cx.stage == Stage::Fragment && cx.inputs.multisampled;
+     let outputs = cx.entry.ep.outputs.clone();
++    if cx.stage == Stage::Fragment {
++        cx.families.stage_io.interface.fetch_blends = cx.inputs.fetch_blends.clone();
++    }
+     // Drawn one amplification at a time, a vertex function adds the amplification's offsets to
+     // the indices it writes, and writes those it does not where the draw needs them.
+     let amplified = cx
+diff --git a/crates/metal2vulkan/src/pipeline/api_tests.rs b/crates/metal2vulkan/src/pipeline/api_tests.rs
+index fa7b73bc740413aeeb526dd2ec4d4e55fa3a696d..ec8a881e357fadd78845b651b3fac007ca3a475e 100644
+--- a/crates/metal2vulkan/src/pipeline/api_tests.rs
++++ b/crates/metal2vulkan/src/pipeline/api_tests.rs
+@@ -35,6 +35,7 @@ fn stage_module_bytes_are_little_endian_words() {
+         rounded_colors: Vec::new(),
+         own_pixel_textures: Vec::new(),
+         in_place_colors: Vec::new(),
++        fetch_blends: Vec::new(),
+         in_place_textures: Vec::new(),
+         private_bytes: 0,
+         stats: ModuleStats::default(),
+@@ -120,6 +121,7 @@ mod serde_round_trips {
+             depth_range_fold: true,
+             input_attachments: true,
+             tile_image_attachments: true,
++            fetch_blends: true,
+         });
+         round_trip(&SpecializationKey {
+             data: vec![1, 0, 0, 0],
+@@ -285,6 +287,7 @@ mod serde_round_trips {
+             input_attachments: BTreeMap::from([(0, SampledType::Float), (2, SampledType::Uint)]),
+             tile_image_attachments: true,
+             kept_colors: BTreeSet::from([0]),
++            fetch_blends: BTreeSet::from([0]),
+             texture_rows: true,
+         });
+     }
+diff --git a/crates/metal2vulkan/src/pipeline/artifact.rs b/crates/metal2vulkan/src/pipeline/artifact.rs
+index f2547fb094f5853f3b2395d9e215a09aad03496c..fd229f6c500a1bbcf844878de62ba8f70e0577d7 100644
+--- a/crates/metal2vulkan/src/pipeline/artifact.rs
++++ b/crates/metal2vulkan/src/pipeline/artifact.rs
+@@ -81,6 +81,7 @@ fn stage_footprint(stage: &StageModule) -> u64 {
+             stage.rounded_colors.capacity()
+                 + stage.own_pixel_textures.capacity()
+                 + stage.in_place_colors.capacity()
++                + stage.fetch_blends.capacity()
+                 + stage.in_place_textures.capacity(),
+         )
+ }
+@@ -153,6 +154,10 @@ pub struct StageModule {
+     /// The colour attachments this fragment stage reads in place where the pushed word says so,
+     /// sorted (`StageInterface::in_place_colors`). Empty for every other stage.
+     pub in_place_colors: Vec<u32>,
++    /// The colour attachments whose texel this fragment stage's function reads in Metal, and the
++    /// device's blend adds in its place, sorted (`StageIo::fetch_blends`). Empty for every other
++    /// stage.
++    pub fetch_blends: Vec<u32>,
+     /// The own-pixel texture slots this fragment stage reads in place where the slot's in-place
+     /// word says so, sorted (`StageInterface::in_place_textures`). Empty for every other stage.
+     pub in_place_textures: Vec<u32>,
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index 104693370a0b04377bb22341cdd6984b2d7e4733..2840a1a3a3412a93c5b37028a86ebd9160d85e94 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -59,6 +59,7 @@ use crate::pipeline::descriptor::{
+     VertexDescriptor,
+ };
+ use crate::pipeline::facts::RuntimeFact;
++use crate::pipeline::fetch_blend;
+ use crate::pipeline::interface::{SlotInterface, StageInterface};
+ use crate::pipeline::sym::{SlotClass, VaryingKey};
+ use crate::reflection;
+@@ -2901,7 +2902,20 @@ fn lower_inputs_with(
+             Ok(key::canonical_inputs(&out))
+         }
+         InputsFrom::Fragment(d, variant, written, primitive, varyings, uniform) => {
++            // A variant that zeroes or drops a color writes it whole.
++            let whole = !variant.zeroed_colors.is_empty() || !variant.dropped_colors.is_empty();
++            let folded = match variant.fetch_blends && !whole {
++                true => fetch_blend::found(spec, &d, p, m)?.into_iter().collect(),
++                false => BTreeSet::new(),
++            };
++            // The function writes for the attachments as they blend its fetch.
++            let colors = fetch_blend::blending(d.color_attachments, &folded);
++            let d = FragmentPass {
++                color_attachments: &colors,
++                ..d
++            };
+             let mut out = fragment_inputs(d, variant, p);
++            out.fetch_blends = folded;
+             out.signed_color_attachments = signed_colors_written(spec, d.color_attachments);
+             (out.signed_color_attachments).extend(signed_colors_fetched(spec, d.color_attachments));
+             out.unattached_colors =
+@@ -3213,6 +3227,18 @@ fn analyze_one(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Anal
+         &inputs,
+         (&linked, &r.dynamic.key()),
+     );
++    // A fetch the device's blend gives leaves the entry this compile lowers, not the shared one.
++    let ordered = match inputs.fetch_blends.is_empty() {
++        true => ordered,
++        false => {
++            let mut own = Arc::unwrap_or_clone(ordered);
++            own.spec = m.weighted(weights::REST, |m| {
++                fetch_blend::rewrite(own.spec, &inputs.fetch_blends, m)
++            })?;
++            Arc::new(own)
++        }
++    };
++    let spec = &ordered.spec;
+     let memory = m.weighted(crate::pipeline::compile::weights::MEMORY, |m| {
+         crate::memory::plan::analyze_memory(spec, p, m)
+     })?;
+diff --git a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulkan/src/pipeline/compile/api.rs
+index d559398c10400f74bf30179278fcf6df4c2ef964..9d32118052227fcefc39f34aac8200f4f1704e81 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/api.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/api.rs
+@@ -1672,6 +1672,7 @@ fn stage_module(c: &CompiledFunction, linked: &Linked, i: usize) -> Result<Stage
+         rounded_colors,
+         own_pixel_textures: a.interface.own_pixel_textures.clone(),
+         in_place_colors: a.interface.in_place_colors.clone(),
++        fetch_blends: a.interface.io.fetch_blends.iter().copied().collect(),
+         in_place_textures: a.interface.in_place_textures.clone(),
+         private_bytes: a.interface.private_bytes,
+         // Link resolves the module's symbols and adds no instruction, so the function's own
+diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+index dd2d21b6d215b2e8d463026c4b69765622e89c52..994e4ad4b20f47b31ede5b8d31ca03fe8fe65d5c 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -484,6 +484,11 @@ pub fn function_key(
+         h.bytes(b"kept-colors")
+             .bytes(format!("{:?}", inputs.kept_colors).as_bytes());
+     }
++    // Appended only when set, as `signed_color_attachments`.
++    if !inputs.fetch_blends.is_empty() {
++        h.bytes(b"fetch-blends")
++            .bytes(format!("{:?}", inputs.fetch_blends).as_bytes());
++    }
+     // Appended only when set: a function compiled without the rows form keeps its key.
+     if inputs.texture_rows {
+         h.bytes(b"texture-rows");
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+index f7481f0c7d640559d6a082cd1d7dd125f1caf3ab..a0af3e51cb3c7970bc98ff1154b2d061fa6d572b 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -683,6 +683,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
+                 .replace(", padded_handles: false", "")
+                 .replace(", input_attachments: {}", "")
+                 .replace(", kept_colors: {}", "")
++                .replace(", fetch_blends: {}", "")
+                 .replace(", tile_image_attachments: false", "")
+                 .replace(", texture_rows: false", ""),
+             "{derived}"
+diff --git a/crates/metal2vulkan/src/pipeline/fetch_blend.rs b/crates/metal2vulkan/src/pipeline/fetch_blend.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f8a4619c2c1180e334f5747c912fe4d60760479c
+--- /dev/null
++++ b/crates/metal2vulkan/src/pipeline/fetch_blend.rs
+@@ -0,0 +1,703 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! A framebuffer fetch that is a blend, given to the device's blend.
++//!
++//! A fragment function that reads the color under it (`[[color(n)]]`) of a multisampled pass runs
++//! once per covered sample (`lower::fragment::fetch`), and its read is ordered after every earlier
++//! fragment of the pixel. Many such functions use that color in one way: they return
++//! `factor * color + own`, where neither `factor` nor `own` depends on it. That is a blend. Vulkan
++//! gives it with a second output: the function stores `own` as its first output and `factor` as
++//! its second (dual-source index 1), and the attachment blends `ONE`, `SRC1_COLOR`, `ADD` (the
++//! alpha `ONE`, `SRC1_ALPHA`, `ADD`). The function then reads no color, so it runs once per pixel,
++//! and nothing orders a read.
++//!
++//! **Which functions** ([`split`]). The color is an operand of `llvm.fmuladd` or `llvm.fma` calls
++//! only, as one of the two factors, of phis of its own type, and of the returned value. A path that
++//! returns the color as it is has the factor 1 and an own color of 0; one that returns a color
++//! without it has the factor 0. The function has no other effect than its color: it ends no
++//! invocation, writes no memory but its own, orders nothing, asks nothing of its SIMD-group
++//! (a quad holds the same pixels either way), reads and writes no coverage, depth or stencil,
++//! reads no sample index and nothing at a sample, reads no second color, and writes no second
++//! color of the pipeline. Any other function keeps its read.
++//!
++//! **Which attachments** ([`attachment`]). An unblended one of an 8-bit normalized format of four
++//! channels (its sRGB form too) or of `RGBA16Float`, in a pipeline without alpha to coverage, alpha
++//! to one, a logic operation and private masks, on a device that blends its format from two
++//! sources. Every other format keeps the read.
++//!
++//! **What differs.** The function computed the sum in `half` and the store rounded it; now the
++//! blend computes it, in at least the format's precision. A normalized attachment's blend clamps
++//! both outputs to `[0, 1]` before it adds them. An own color above 1 gives 1 either way, as the
++//! color under it adds nothing negative. One below 0 (a color outside the attachment's gamut) no
++//! longer takes from the color under it: where `factor` is 0 the result is 0 either way, and
++//! elsewhere it is higher by at most the part below 0. A factor outside `[0, 1]` is clamped too.
++//! `RGBA16Float` clamps nothing.
++//!
++//! `VariantKey::fetch_blends` asks for it; `LoweringInputs::fetch_blends` names the attachment it
++//! was found for, `StageIo::fetch_blends` states it, and link gives the attachment its blend
++//! ([`linked`]).
++
++use std::collections::{BTreeMap, BTreeSet};
++
++use crate::air;
++use crate::air::abi::{
++    AbiInt, ArgTypeInfo, Builtin, Interpolation, OutputBinding, OutputRole, ParamRole, Sampling,
++    Stage as AbiStage,
++};
++use crate::air::budget::Meter;
++use crate::air::intrinsics::{AirIntrinsic, GroupScope, LlvmFloatOp, LlvmIntrinsic, TexOp};
++use crate::air::ir::{
++    AddrSpace, ArgIdx, Block, BlockId, Body, Callee, Const, Constant, Idx, Inst, InstId, InstKind,
++    Module, Type, TypeId, Value,
++};
++use crate::device::requirements::FormatUsage;
++use crate::device::DeviceProfile;
++use crate::error::{Error, InternalError, InternalKind};
++use crate::metal::format::vk_format;
++use crate::metal::{BlendFactor, BlendOperation, PixelFormat};
++use crate::pipeline::compile::FragmentPass;
++use crate::pipeline::descriptor::ColorAttachmentDescriptor;
++use crate::pipeline::interface::StageInterface;
++
++fn invariant(what: &'static str) -> Error {
++    Error::Internal(InternalError::new(InternalKind::Invariant, what))
++}
++
++/// Whether the device's blend may stand for a fetch of an attachment `c` on `p` (module docs).
++fn attachment_blends(c: &ColorAttachmentDescriptor, p: &DeviceProfile) -> bool {
++    let format = matches!(
++        c.pixel_format,
++        PixelFormat::RGBA8Unorm
++            | PixelFormat::RGBA8UnormSRGB
++            | PixelFormat::BGRA8Unorm
++            | PixelFormat::BGRA8UnormSRGB
++            | PixelFormat::RGBA16Float
++    );
++    let usages = BTreeSet::from([
++        FormatUsage::ColorAttachment,
++        FormatUsage::ColorAttachmentBlend,
++    ]);
++    format && !c.blending_enabled && vk_format(c.pixel_format, &usages, p).is_ok()
++}
++
++/// Whether the device's blend may stand for a fetch of color `n` in a pipeline of state `d` on `p`.
++fn attachment(d: &FragmentPass<'_>, n: u32, p: &DeviceProfile) -> bool {
++    let f = p.fields();
++    d.rasterization_enabled
++        && d.plain_outputs
++        && d.sample_mask.is_none()
++        && d.alpha_test.is_none()
++        && f.fragment.dual_src_blend
++        && n < f.limits.max_fragment_dual_src_attachments
++        && (d.color_attachments.get(n as usize))
++            .and_then(Option::as_ref)
++            .is_some_and(|c| attachment_blends(c, p))
++}
++
++/// Attachment `c` blending what [`rewrite`]'s function writes.
++fn blended(c: &ColorAttachmentDescriptor) -> ColorAttachmentDescriptor {
++    let mut c = *c;
++    c.blending_enabled = true;
++    c.rgb_blend_operation = BlendOperation::Add;
++    c.alpha_blend_operation = BlendOperation::Add;
++    c.source_rgb_blend_factor = BlendFactor::One;
++    c.source_alpha_blend_factor = BlendFactor::One;
++    c.destination_rgb_blend_factor = BlendFactor::Source1Color;
++    c.destination_alpha_blend_factor = BlendFactor::Source1Alpha;
++    c
++}
++
++/// The attachments `colors` with those of `folded` blending as [`rewrite`]'s function needs.
++pub(crate) fn blending(
++    colors: &[Option<ColorAttachmentDescriptor>; 8],
++    folded: &BTreeSet<u32>,
++) -> [Option<ColorAttachmentDescriptor>; 8] {
++    let mut out = *colors;
++    for (n, c) in (0u32..).zip(out.iter_mut()) {
++        if folded.contains(&n) {
++            *c = c.as_ref().map(blended);
++        }
++    }
++    out
++}
++
++/// The attachments `colors` as link blends them under fragment stage `fs` on `p`: the stage's
++/// `StageIo::fetch_blends` through their second output. `None` where the stage was compiled for
++/// other attachments than these: link refuses it.
++pub(crate) fn linked(
++    colors: &[Option<ColorAttachmentDescriptor>; 8],
++    fs: &StageInterface,
++    p: &DeviceProfile,
++) -> Option<[Option<ColorAttachmentDescriptor>; 8]> {
++    let folded = &fs.io.fetch_blends;
++    let holds = folded.iter().all(|&n| {
++        (colors.get(n as usize))
++            .and_then(Option::as_ref)
++            .is_some_and(|c| attachment_blends(c, p))
++    });
++    holds.then(|| blending(colors, folded))
++}
++
++/// The color whose fetch the fragment entry `e` makes in a pipeline of state `d` on `p` and that
++/// the device's blend gives (module docs); `None` for any other entry, which keeps its read.
++pub(crate) fn found(
++    e: &air::Entry,
++    d: &FragmentPass<'_>,
++    p: &DeviceProfile,
++    m: &mut Meter,
++) -> Result<Option<u32>, Error> {
++    let Some((_, n)) = color_input(e) else {
++        return Ok(None);
++    };
++    // Its other colors are the pipeline's too, or it has none: a second written color takes the
++    // attachments past the dual-source limit, and one that is not attached is stored nowhere.
++    let alone = e.ep.outputs.iter().all(|o| match o.role {
++        OutputRole::RenderTarget {
++            attachment: AbiInt::Const(a),
++            ..
++        } => {
++            a == n
++                || (d.color_attachments.get(a as usize))
++                    .and_then(Option::as_ref)
++                    .is_none()
++        }
++        _ => false,
++    });
++    if !alone || !attachment(d, n, p) {
++        return Ok(None);
++    }
++    Ok(split(e, m)?.map(|_| n))
++}
++
++/// The one color input of fragment entry `e`: its parameter and its color index.
++fn color_input(e: &air::Entry) -> Option<(ArgIdx, u32)> {
++    if !matches!(e.ep.stage, AbiStage::Fragment { .. }) {
++        return None;
++    }
++    let mut colors = e.ep.params.iter().filter_map(|b| match b.role {
++        ParamRole::ColorInput {
++            index,
++            raster_order_group,
++        } => Some((b.param, index, raster_order_group)),
++        _ => None,
++    });
++    match (colors.next(), colors.next()) {
++        (Some((param, AbiInt::Const(n), None)), None) => Some((ArgIdx::new(param), n)),
++        _ => None,
++    }
++}
++
++/// What one instruction that reads the color makes of it.
++#[derive(Clone, Copy)]
++enum Part {
++    /// `factor * color + own`.
++    Blend { factor: Value, own: Value },
++    /// The phi of such values.
++    Phi,
++    /// The returned struct holding `color`.
++    Returned { color: Value },
++}
++
++/// How the entry's color input takes part in what it returns.
++struct Split {
++    /// The color input's parameter.
++    param: ArgIdx,
++    /// Its color index.
++    color: u32,
++    /// Its type, and its output's.
++    texel: TypeId,
++    /// Every instruction that reads the color.
++    parts: BTreeMap<InstId, Part>,
++}
++
++/// [`Split`] of entry `e`, or `None` where the color is used in any other way than a blend uses
++/// it, or the entry does anything a function run once per pixel would do otherwise.
++fn split(e: &air::Entry, m: &mut Meter) -> Result<Option<Split>, Error> {
++    let Some((param, color)) = color_input(e) else {
++        return Ok(None);
++    };
++    let Some(func) = e.module.func(e.func) else {
++        return Ok(None);
++    };
++    let (Some(body), Some(texel)) = (
++        func.body.as_ref(),
++        e.module.value_ty(e.func, Value::Arg(param)),
++    ) else {
++        return Ok(None);
++    };
++    let types = e.module.types();
++    let four = matches!(types.get(texel), Some(Type::Vector { elem, len: 4 })
++        if matches!(types.get(*elem), Some(Type::Half | Type::Float)));
++    let Some(Type::Function { ret, .. }) = types.get(func.ty) else {
++        return Ok(None);
++    };
++    let mut outputs = e.ep.outputs.iter().filter(|o| {
++        matches!(o.role, OutputRole::RenderTarget { attachment: AbiInt::Const(a), .. } if a == color)
++    });
++    let field = match (outputs.next(), outputs.next()) {
++        (Some(o), None) => match o.role {
++            OutputRole::RenderTarget {
++                index: 0,
++                raster_order_group: None,
++                ..
++            } => o.field,
++            _ => return Ok(None),
++        },
++        _ => return Ok(None),
++    };
++    let returned = match types.get(*ret) {
++        Some(Type::Struct { fields, .. }) => fields.get(field as usize).copied(),
++        _ => Some(*ret),
++    };
++    if !four || returned != Some(texel) || !pixel_rate(e, body, m)? {
++        return Ok(None);
++    }
++    let whole = *ret == texel;
++    let texel_arg = Value::Arg(param);
++    let mut parts: BTreeMap<InstId, Part> = BTreeMap::new();
++    // A phi may read an instruction after it, around a loop: until nothing is added.
++    loop {
++        let before = parts.len();
++        for (id, inst) in body.insts.iter() {
++            m.tick(1)?;
++            let holds = |v: Value| match v {
++                Value::Inst(i) => parts.contains_key(&i),
++                other => other == texel_arg,
++            };
++            let mut any = false;
++            inst.kind.for_each_value(|v| any |= holds(v));
++            if !any || parts.contains_key(&id) {
++                continue;
++            }
++            // Whether `v` is a color this pass can split, and no struct that holds one.
++            let colored = |v: Value| match v {
++                Value::Inst(i) => !matches!(parts.get(&i), None | Some(Part::Returned { .. })),
++                other => other == texel_arg,
++            };
++            let part = match &inst.kind {
++                InstKind::Call(call) => match (&call.callee, &call.args[..]) {
++                    (
++                        Callee::Llvm {
++                            op:
++                                LlvmIntrinsic::Float {
++                                    op: LlvmFloatOp::FMulAdd | LlvmFloatOp::Fma,
++                                    ..
++                                },
++                            ..
++                        },
++                        &[a, b, own],
++                    ) if !holds(own) => match (a == texel_arg, b == texel_arg) {
++                        (true, false) if !holds(b) => Part::Blend { factor: b, own },
++                        (false, true) if !holds(a) => Part::Blend { factor: a, own },
++                        _ => return Ok(None),
++                    },
++                    _ => return Ok(None),
++                },
++                InstKind::Phi { .. } if inst.ty == texel => Part::Phi,
++                InstKind::InsertValue { agg, val, indices } if inst.ty == *ret && !whole => {
++                    let into = indices.first() == Some(&field);
++                    match agg {
++                        Value::Inst(i) if parts.contains_key(i) => match parts.get(i) {
++                            Some(&Part::Returned { color }) if !holds(*val) && !into => {
++                                Part::Returned { color }
++                            }
++                            _ => return Ok(None),
++                        },
++                        _ if colored(*val) && indices[..] == [field] => {
++                            Part::Returned { color: *val }
++                        }
++                        _ => return Ok(None),
++                    }
++                }
++                InstKind::Ret(Some(v)) => {
++                    let returns = match v {
++                        Value::Inst(i) => match parts.get(i) {
++                            Some(Part::Returned { .. }) => !whole,
++                            Some(_) => whole,
++                            None => false,
++                        },
++                        _ => whole,
++                    };
++                    if !returns {
++                        return Ok(None);
++                    }
++                    continue;
++                }
++                _ => return Ok(None),
++            };
++            parts.insert(id, part);
++        }
++        if parts.len() == before {
++            break;
++        }
++    }
++    // A phi's other values are colors too, or read nothing: nothing it merges holds a struct.
++    let reads = !parts.is_empty()
++        || (body.insts.values()).any(|i| i.kind == InstKind::Ret(Some(Value::Arg(param))));
++    Ok(reads.then_some(Split {
++        param,
++        color,
++        texel,
++        parts,
++    }))
++}
++
++/// Whether entry `e` of body `body` answers the same run once per pixel as run once per covered
++/// sample, but for the color it reads, and does nothing beside returning its colors.
++fn pixel_rate(e: &air::Entry, body: &Body, m: &mut Meter) -> Result<bool, Error> {
++    let mut used: BTreeSet<ArgIdx> = BTreeSet::new();
++    for inst in body.insts.values() {
++        m.tick(1)?;
++        inst.kind.for_each_value(|v| {
++            if let Value::Arg(a) = v {
++                used.insert(a);
++            }
++        });
++        let own = |v: Value| {
++            matches!(
++                e.module
++                    .value_ty(e.func, v)
++                    .and_then(|t| e.module.types().ptr_space(t)),
++                Some(AddrSpace::Thread)
++            )
++        };
++        let plain = match &inst.kind {
++            InstKind::AtomicRmw { .. } | InstKind::CmpXchg { .. } | InstKind::Fence(_) => false,
++            InstKind::Store { ptr, atomic, .. } => atomic.is_none() && own(*ptr),
++            InstKind::Call(call) => match &call.callee {
++                Callee::Llvm { op, .. } => match op {
++                    LlvmIntrinsic::Memset { dst, .. }
++                    | LlvmIntrinsic::Memcpy { dst, .. }
++                    | LlvmIntrinsic::Memmove { dst, .. } => *dst == AddrSpace::Thread,
++                    _ => true,
++                },
++                Callee::Air { op, .. } => match op {
++                    AirIntrinsic::Math(_)
++                    | AirIntrinsic::Convert(_)
++                    | AirIntrinsic::Pack(_)
++                    | AirIntrinsic::Derivative(_)
++                    | AirIntrinsic::BoolReduce(_)
++                    | AirIntrinsic::Sampler(_)
++                    | AirIntrinsic::FunctionConstant(_) => true,
++                    // The pixels of a quad, one invocation each, as derivatives read them: a
++                    // SIMD-group holds other pixels, and more invocations of them, either way.
++                    AirIntrinsic::Group(g) => g.scope == GroupScope::Quad,
++                    AirIntrinsic::Texture(t) => matches!(
++                        t.op,
++                        TexOp::Sample { .. }
++                            | TexOp::SampleGrad { .. }
++                            | TexOp::Gather { .. }
++                            | TexOp::Read
++                            | TexOp::Query(_)
++                            | TexOp::IsNull
++                            | TexOp::GetNull
++                            | TexOp::CalculateLod { .. }
++                    ),
++                    _ => false,
++                },
++                _ => false,
++            },
++            _ => true,
++        };
++        if !plain {
++            return Ok(false);
++        }
++    }
++    Ok(e.ep.params.iter().all(|b| {
++        !used.contains(&ArgIdx::new(b.param))
++            || match &b.role {
++                ParamRole::Builtin(Builtin::SampleId | Builtin::SampleMaskIn)
++                | ParamRole::Imageblock(_) => false,
++                ParamRole::FragmentInput(v) => !matches!(
++                    v.interpolation,
++                    Interpolation::Smooth {
++                        sampling: Sampling::Sample | Sampling::Interpolant,
++                        ..
++                    }
++                ),
++                _ => true,
++            }
++    }))
++}
++
++/// Entry `e`, whose color `folded` names [`found`] gave: it reads no color, returns its own
++/// color where it returned the blend, and the factor of the color under it as a second output of
++/// that color (dual-source index 1), a field after its others. The blocks and their edges are
++/// unchanged, so its control-flow graph and dominator tree stay its own.
++pub(crate) fn rewrite(
++    mut e: air::Entry,
++    folded: &BTreeSet<u32>,
++    m: &mut Meter,
++) -> Result<air::Entry, Error> {
++    let split = split(&e, m)?.filter(|s| folded.iter().eq([&s.color]));
++    let Some(split) = split else {
++        return Err(invariant("a fetch no blend gives compiled as one"));
++    };
++    let mut parts = e.module.into_parts();
++    let func = parts
++        .funcs
++        .get(e.func)
++        .ok_or_else(|| invariant("entry out of range"))?;
++    let Some(Type::Function {
++        ret,
++        params,
++        vararg,
++    }) = parts.types.get(func.ty).cloned()
++    else {
++        return Err(invariant("an entry without a function type"));
++    };
++    let (mut fields, packed) = match parts.types.get(ret) {
++        Some(Type::Struct { fields, packed, .. }) => (Some(fields.to_vec()), *packed),
++        _ => (None, false),
++    };
++    let old = fields.as_ref().map(Vec::len);
++    let all = fields.get_or_insert_with(|| vec![ret]);
++    all.push(split.texel);
++    let second = u32::try_from(all.len() - 1).map_err(|_| invariant("too many outputs"))?;
++    let made = Type::Struct {
++        fields: all.clone().into_boxed_slice(),
++        packed,
++        name: None,
++    };
++    let tys = all.clone();
++    let returned = parts.types.intern(made, m)?;
++    let signature = Type::Function {
++        ret: returned,
++        params,
++        vararg,
++    };
++    let signature = parts.types.intern(signature, m)?;
++    let elem = parts.types.scalar(split.texel);
++    let one = match parts.types.float_bits(elem) {
++        Some(16) => 0x3c00,
++        Some(32) => 0x3f80_0000,
++        _ => return Err(invariant("a color of no float type")),
++    };
++    let mut constant = |ty: TypeId, value: Const| {
++        parts
++            .consts
++            .intern(Constant { ty, value }, m)
++            .map(Value::Const)
++    };
++    let empty = constant(returned, Const::Undef)?;
++    let zero = constant(split.texel, Const::Null)?;
++    let one = constant(elem, Const::Float(one))?;
++    let Value::Const(lane) = one else {
++        return Err(invariant("a constant that is none"));
++    };
++    let one = constant(split.texel, Const::Aggregate(Box::new([lane; 4])))?;
++    let ends = Ends {
++        zero,
++        one,
++        empty,
++        returned,
++        tys: &tys,
++        whole: old.is_none(),
++        second,
++    };
++    let func = parts
++        .funcs
++        .get_mut(e.func)
++        .ok_or_else(|| invariant("entry out of range"))?;
++    let body = func
++        .body
++        .take()
++        .ok_or_else(|| invariant("the entry has no body"))?;
++    let out = rewritten(&body, &split, &ends, m)?;
++    func.body = Some(out);
++    func.ty = signature;
++    body.release(m);
++    e.module = Module::new(parts, m)?;
++    e.ep.params.retain(|b| b.param != split.param.raw());
++    e.ep.outputs.push(OutputBinding {
++        field: second,
++        role: OutputRole::RenderTarget {
++            attachment: AbiInt::Const(split.color),
++            index: 1,
++            raster_order_group: None,
++        },
++        shared: false,
++        predicate: None,
++        ty: ArgTypeInfo {
++            size: None,
++            align: None,
++            name: None,
++        },
++        name: None,
++    });
++    Ok(e)
++}
++
++/// The constants and types [`rewritten`] builds a return of.
++struct Ends<'a> {
++    zero: Value,
++    one: Value,
++    /// The undefined value of the new returned struct.
++    empty: Value,
++    /// The new returned struct.
++    returned: TypeId,
++    /// Its fields' types.
++    tys: &'a [TypeId],
++    /// The entry returned its color alone, in no struct.
++    whole: bool,
++    /// The factor's field.
++    second: u32,
++}
++
++/// `body` with every use of the color split into the own color and its factor (`Split`).
++fn rewritten(body: &Body, s: &Split, ends: &Ends<'_>, m: &mut Meter) -> Result<Body, Error> {
++    let texel = Value::Arg(s.param);
++    let fields = ends.tys.len() - 1;
++    // How many instructions one becomes.
++    let made = |id: InstId, inst: &Inst| match (s.parts.get(&id), &inst.kind) {
++        (Some(Part::Blend { .. }), _) => 0,
++        (Some(Part::Phi), _) => 2,
++        (_, InstKind::Ret(_)) if ends.whole => 3,
++        (_, InstKind::Ret(_)) => 2 * fields + 2,
++        _ => 1,
++    };
++    let mut map: Vec<u32> = Vec::new();
++    m.reserve(&mut map, body.insts.len())?;
++    let mut next = 0usize;
++    for (id, inst) in body.insts.iter() {
++        map.push(u32::try_from(next).map_err(|_| invariant("instruction ids"))?);
++        next = next.saturating_add(made(id, inst));
++    }
++    let at = |i: InstId| -> Result<InstId, Error> {
++        (map.get(i.index()).copied())
++            .map(InstId::new)
++            .ok_or_else(|| invariant("an operand names no instruction"))
++    };
++    let plain = |v: Value| -> Result<Value, Error> {
++        match v {
++            Value::Inst(i) => at(i).map(Value::Inst),
++            other => Ok(other),
++        }
++    };
++    // The own color of `v`, and the factor of the color under it.
++    let own = |v: Value| -> Result<Value, Error> {
++        match v {
++            _ if v == texel => Ok(ends.zero),
++            Value::Inst(i) => match s.parts.get(&i) {
++                Some(Part::Blend { own, .. }) => plain(*own),
++                _ => plain(v),
++            },
++            _ => Ok(v),
++        }
++    };
++    let factor = |v: Value| -> Result<Value, Error> {
++        match v {
++            _ if v == texel => Ok(ends.one),
++            Value::Inst(i) => match s.parts.get(&i) {
++                Some(Part::Blend { factor, .. }) => plain(*factor),
++                Some(Part::Phi) => Ok(Value::Inst(InstId::new(at(i)?.raw() + 1))),
++                _ => Ok(ends.zero),
++            },
++            _ => Ok(ends.zero),
++        }
++    };
++    let each = |inst: &Inst, of: &dyn Fn(Value) -> Result<Value, Error>| -> Result<Inst, Error> {
++        let mut kind = inst.kind.clone();
++        let mut failed = None;
++        kind.for_each_value_mut(|v| match of(*v) {
++            Ok(n) => *v = n,
++            Err(e) => {
++                failed.get_or_insert(e);
++            }
++        });
++        match failed {
++            Some(e) => Err(e),
++            None => Ok(Inst { ty: inst.ty, kind }),
++        }
++    };
++    let mut out = Body::with_capacity(next, body.blocks.len(), m)?;
++    let here = |out: &Body| -> Result<InstId, Error> {
++        u32::try_from(out.insts.len())
++            .map(InstId::new)
++            .map_err(|_| invariant("instruction ids"))
++    };
++    for (_, block) in body.blocks.iter() {
++        m.tick(1)?;
++        let start = here(&out)?;
++        for id in block.inst_ids() {
++            let inst = (body.insts.get(id))
++                .ok_or_else(|| invariant("a block names a missing instruction"))?;
++            match (s.parts.get(&id), &inst.kind) {
++                (Some(Part::Blend { .. }), _) => {}
++                (Some(Part::Phi), _) => {
++                    out.push_inst(each(inst, &own)?, m)?;
++                    out.push_inst(each(inst, &factor)?, m)?;
++                }
++                (_, InstKind::Ret(Some(v))) => {
++                    let color = match v {
++                        _ if ends.whole => Some(*v),
++                        Value::Inst(i) => match s.parts.get(i) {
++                            Some(Part::Returned { color }) => Some(*color),
++                            _ => None,
++                        },
++                        _ => None,
++                    };
++                    let scale = color.map_or(Ok(ends.zero), factor)?;
++                    let mut whole = ends.empty;
++                    for (k, &ty) in (0u32..).zip(&ends.tys[..fields]) {
++                        let val = match ends.whole {
++                            true => own(*v)?,
++                            false => Value::Inst(out.push_inst(
++                                Inst {
++                                    ty,
++                                    kind: InstKind::ExtractValue {
++                                        agg: plain(*v)?,
++                                        indices: Box::new([k]),
++                                    },
++                                },
++                                m,
++                            )?),
++                        };
++                        whole = insert(&mut out, ends, (whole, val, k), m)?;
++                    }
++                    let last = insert(&mut out, ends, (whole, scale, ends.second), m)?;
++                    out.push_inst(
++                        Inst {
++                            ty: inst.ty,
++                            kind: InstKind::Ret(Some(last)),
++                        },
++                        m,
++                    )?;
++                }
++                (Some(Part::Returned { .. }), _) => {
++                    out.push_inst(each(inst, &own)?, m)?;
++                }
++                _ => {
++                    out.push_inst(each(inst, &plain)?, m)?;
++                }
++            }
++        }
++        let end = here(&out)?;
++        let block = Block {
++            start,
++            end,
++            name: block.name,
++        };
++        let _: BlockId = out.blocks.push(block, m)?;
++    }
++    m.release(crate::air::budget::vec_bytes(&map));
++    if out.insts.len() != next {
++        return Err(invariant("a fetch's blend of another length than counted"));
++    }
++    Ok(out)
++}
++
++/// `agg`, the new returned struct, with field `k` set to `val`.
++fn insert(
++    out: &mut Body,
++    ends: &Ends<'_>,
++    (agg, val, k): (Value, Value, u32),
++    m: &mut Meter,
++) -> Result<Value, Error> {
++    let kind = InstKind::InsertValue {
++        agg,
++        val,
++        indices: Box::new([k]),
++    };
++    let ty = ends.returned;
++    Ok(Value::Inst(out.push_inst(Inst { ty, kind }, m)?))
++}
+diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
+index 7218ca2721ebed06dade5d9c49aa9eeba28b0a70..adad8e07b5ceae5afaf76581f6efeacc7f1d62bc 100644
+--- a/crates/metal2vulkan/src/pipeline/link.rs
++++ b/crates/metal2vulkan/src/pipeline/link.rs
+@@ -59,7 +59,7 @@ use crate::device::requirements::VkLimit;
+ use crate::device::DeviceProfile;
+ use crate::error::{
+     Capability, DescriptorError, Error, Feature, IdentityCause, InternalError, InternalKind,
+-    Unsupported,
++    RuntimeInput, Unsupported,
+ };
+ use crate::library::FunctionArtifact;
+ use crate::metal;
+@@ -513,6 +513,19 @@ fn render_state(
+     p: &DeviceProfile,
+ ) -> Result<GraphicsState, Error> {
+     let fs = fragment.map(|f| &f.interface);
++    // The attachments of a fetch the device's blend gives (`fetch_blend`) blend it.
++    let folded;
++    let r = match fs.filter(|f| !f.io.fetch_blends.is_empty()) {
++        None => r,
++        Some(f) => {
++            folded = RenderLinkInputs {
++                color_attachments: crate::pipeline::fetch_blend::linked(&r.color_attachments, f, p)
++                    .ok_or(Error::NeedsInput(RuntimeInput::ColorWrites))?,
++                ..r.clone()
++            };
++            &folded
++        }
++    };
+     let mut gs = graphics::graphics_state(r, (geometry, fs), vi, ts, p)?;
+     // The color writes the fragment rounds against this pipeline's attachments, once the
+     // descriptor's checks of its outputs passed.
+diff --git a/crates/metal2vulkan/src/pipeline/link/band.rs b/crates/metal2vulkan/src/pipeline/link/band.rs
+index 67f172d8357c4771b0de659611b68808a3627945..1de0cb4f5743110e74885738d7d026b216001a95 100644
+--- a/crates/metal2vulkan/src/pipeline/link/band.rs
++++ b/crates/metal2vulkan/src/pipeline/link/band.rs
+@@ -383,6 +383,7 @@ impl LineBand {
+                     rounded_colors: Vec::new(),
+                     own_pixel_textures: Vec::new(),
+                     in_place_colors: Vec::new(),
++                    fetch_blends: Vec::new(),
+                     in_place_textures: Vec::new(),
+                     private_bytes: 0,
+                     stats,
+diff --git a/crates/metal2vulkan/src/pipeline/link/mesh.rs b/crates/metal2vulkan/src/pipeline/link/mesh.rs
+index da59125ae73da5743e66523838e3608aa22e0f0b..bddd50e89cd5057b4899a027b0ae4dc00ae81e29 100644
+--- a/crates/metal2vulkan/src/pipeline/link/mesh.rs
++++ b/crates/metal2vulkan/src/pipeline/link/mesh.rs
+@@ -151,6 +151,7 @@ impl Launcher {
+                 rounded_colors: Vec::new(),
+                 own_pixel_textures: Vec::new(),
+                 in_place_colors: Vec::new(),
++                fetch_blends: Vec::new(),
+                 in_place_textures: Vec::new(),
+                 private_bytes: 0,
+                 stats,
+diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs b/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
+index efde7a50d25f837d78a7418f9ab183b634bc28f6..eb80040920c9d2c53eec8af72c92e545e7199717 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
+@@ -412,6 +412,7 @@ pub fn synthesized_stages(
+                 rounded_colors: Vec::new(),
+                 own_pixel_textures: Vec::new(),
+                 in_place_colors: Vec::new(),
++                fetch_blends: Vec::new(),
+                 in_place_textures: Vec::new(),
+                 private_bytes: 0,
+                 stats,
+diff --git a/crates/metal2vulkan/src/pipeline/lower_inputs.rs b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+index f015daeecbddbb1e71713c146e2a72b2e4a7d9cc..3e3d2895789f4e9c5b24d9d627eeb1c210ab1092 100644
+--- a/crates/metal2vulkan/src/pipeline/lower_inputs.rs
++++ b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+@@ -833,6 +833,15 @@ pub struct LoweringInputs {
+     /// Empty for any other function.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub kept_colors: BTreeSet<u32>,
++    /// The color the fragment function reads (`[[color(n)]]`) only to blend its own over it, and
++    /// which the device's blend gives (`pipeline::fetch_blend`): the function reads no color, its
++    /// first output there is its own color and its second (dual-source index 1) the factor of the
++    /// color under it, and link blends the attachment `ONE`, `SRC1_COLOR` and `ONE`, `SRC1_ALPHA`
++    /// (`StageIo::fetch_blends`). `Device::render_variant_key` sets it for a `Function` fragment
++    /// stage under `VariantKey::fetch_blends`, where the function and the attachment fit. Empty
++    /// for any other function.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub fetch_blends: BTreeSet<u32>,
+     /// Whether the colours of `input_attachments` are read through their tile images
+     /// (`SPV_EXT_shader_tile_image`): each a `TileImageEXT` variable at `Location(c)` that a
+     /// coherent `OpColorAttachmentReadEXT` reads, where without it each is an input attachment.
+diff --git a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/pipeline/mod.rs
+index ac16efe12c7717449cecf290e6fc3f0c343a0ea5..3abee75b1aa7d9ee01e900a8a7d42466831b9c5e 100644
+--- a/crates/metal2vulkan/src/pipeline/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/mod.rs
+@@ -85,6 +85,7 @@ pub(crate) mod compile;
+ pub(crate) mod descriptor;
+ pub(crate) mod extended_blend;
+ pub(crate) mod facts;
++pub(crate) mod fetch_blend;
+ pub(crate) mod graphics;
+ mod indirect_draws;
+ pub(crate) mod interface;
+diff --git a/crates/metal2vulkan/src/pipeline/stage_io.rs b/crates/metal2vulkan/src/pipeline/stage_io.rs
+index a09252e7a5ff53bdf80e97a601797959df75118b..8575b53720db2aca55a665e246ff5148ee22d855 100644
+--- a/crates/metal2vulkan/src/pipeline/stage_io.rs
++++ b/crates/metal2vulkan/src/pipeline/stage_io.rs
+@@ -220,6 +220,13 @@ pub struct StageIo {
+     /// unblended, whatever the pipeline's mask and blend there.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub kept_colors: std::collections::BTreeSet<u32>,
++    /// The attachments whose color the fragment function reads in Metal and blends its own over,
++    /// and whose blend the device computes instead (`LoweringInputs::fetch_blends`), by color
++    /// index: `outputs` lists its two outputs there, and link gives the attachment the blend that
++    /// reads them. Link refuses a stage compiled for an attachment that takes no such blend
++    /// (`NeedsInput(ColorWrites)`).
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub fetch_blends: std::collections::BTreeSet<u32>,
+     /// The attachments held with their channels rotated (`LoweringInputs::rotated_colors`) that
+     /// the fragment function writes through an output variable of either dual-source index, by
+     /// color index: each such output stores Metal's channels rotated

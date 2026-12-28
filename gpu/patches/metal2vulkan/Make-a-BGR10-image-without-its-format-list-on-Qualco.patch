@@ -1,0 +1,986 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:47:40 +0800
+Subject: [PATCH] Make a BGR10 image without its format list on Qualcomm's
+ driver
+
+Qualcomm's driver keeps an optimal A2R10G10B10 image whose format list
+names another format in A2B10G10R10's order for the views of the other
+formats. A kernel writes BGR10_XR through an R32_UINT view, so what
+visionOS's kernels wrote into the mipmaps of its icons had red and blue
+exchanged. The image is now made mutable without the list there
+(DriverBug::ListedViewChannels), and each view sees the format's bits.
+
+Measured on an Adreno 840, driverVersion 0x80357000, with the repro in
+metal2vulkan-devtools. lavapipe answers the same with and without the
+list, so the new test catches the fault only on such a driver.
+
+RUNTIME_VERSION 2642 -> 2643.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../repros/listed_view_channels/main.c        | 375 ++++++++++++++++++
+ .../repros/listed_view_channels/rf.comp       |   7 +
+ .../repros/listed_view_channels/ru.comp       |   7 +
+ .../repros/listed_view_channels/wf.comp       |   7 +
+ .../repros/listed_view_channels/wu.comp       |   6 +
+ crates/metal2vulkan-runtime/README.md         |   5 +
+ crates/metal2vulkan-runtime/src/device.rs     |   7 +
+ .../metal2vulkan-runtime/src/driver_bugs.rs   |  12 +
+ crates/metal2vulkan-runtime/src/floor.rs      |   6 +
+ .../src/tests/driver_bugs.rs                  |  15 +
+ .../src/tests/extended_range_srgb.rs          | 192 ++++++++-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   3 +-
+ crates/metal2vulkan-runtime/src/texture.rs    |  44 +-
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ crates/metal2vulkan/tests/api_signatures.tsv  |   1 +
+ 15 files changed, 672 insertions(+), 17 deletions(-)
+ create mode 100644 crates/metal2vulkan-devtools/repros/listed_view_channels/main.c
+ create mode 100644 crates/metal2vulkan-devtools/repros/listed_view_channels/rf.comp
+ create mode 100644 crates/metal2vulkan-devtools/repros/listed_view_channels/ru.comp
+ create mode 100644 crates/metal2vulkan-devtools/repros/listed_view_channels/wf.comp
+ create mode 100644 crates/metal2vulkan-devtools/repros/listed_view_channels/wu.comp
+
+diff --git a/crates/metal2vulkan-devtools/repros/listed_view_channels/main.c b/crates/metal2vulkan-devtools/repros/listed_view_channels/main.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..66c2227be511c7bf6f32d7f4281d02fff085e67e
+--- /dev/null
++++ b/crates/metal2vulkan-devtools/repros/listed_view_channels/main.c
+@@ -0,0 +1,375 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//
++// A minimal repro for the red and blue of an image made with a format list
++// (`VkImageFormatListCreateInfo`), `DriverBug::ListedViewChannels`.
++//
++// Each image is filled in five ways (a copy, a clear, and a storage write through a view of each
++// listed format) and read in four (a copy, and a fetch through a view of each). A line prints the
++// texel's bits as each reader sees them, against the bits the image's format gives the colour.
++//
++// On an Adreno 840 (Qualcomm's driver, driverVersion 0x80357000), an optimal A2R10G10B10 image
++// with the list answers "SWAPPED" between its own format on one side (copies among it) and the
++// other views on the other. The same image without the list, a linear one, and A2B10G10R10 and
++// B8G8R8A8 images answer "right" everywhere, and so does lavapipe for all.
++//
++//   for s in wu wf ru rf; do glslangValidator -V --target-env vulkan1.1 --vn spv_$s \
++//       -o spv_$s.h $s.comp; done
++//   $NDK_BIN/aarch64-linux-android33-clang -o repro main.c -lvulkan
++//   adb push repro /data/local/tmp/ && adb shell /data/local/tmp/repro
++//
++// VALIDATE=1 enables the Khronos validation layer.
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <vulkan/vulkan.h>
++
++#include "spv_rf.h"
++#include "spv_ru.h"
++#include "spv_wf.h"
++#include "spv_wu.h"
++
++#define V(x)                                                                                       \
++    do {                                                                                           \
++        VkResult r_ = (x);                                                                         \
++        if (r_) {                                                                                  \
++            printf("%s: %d\n", #x, r_);                                                            \
++            exit(1);                                                                               \
++        }                                                                                          \
++    } while (0)
++static VkInstance I;
++static VkPhysicalDevice P;
++static VkDevice D;
++static VkQueue Q;
++static VkCommandPool CP;
++static VkBuffer buf;
++static uint32_t *map;
++static VkDescriptorPool DP;
++static VkDescriptorSetLayout DL;
++static VkPipelineLayout PL;
++static VkPipeline pipe[4];
++static VkPhysicalDeviceMemoryProperties mp;
++static uint32_t mt(uint32_t bits, VkFlags f) {
++    for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
++        if ((bits >> i & 1) && (mp.memoryTypes[i].propertyFlags & f) == f)
++            return i;
++    for (uint32_t i = 0; i < 32; i++)
++        if (bits >> i & 1)
++            return i;
++    return 0;
++}
++typedef struct {
++    const char *n;
++    VkFormat f;
++} F;
++static const F A2R = {"A2R10G10B10", VK_FORMAT_A2R10G10B10_UNORM_PACK32},
++               A2B = {"A2B10G10R10", VK_FORMAT_A2B10G10R10_UNORM_PACK32},
++               U32 = {"R32_UINT", VK_FORMAT_R32_UINT},
++               BGRA = {"B8G8R8A8", VK_FORMAT_B8G8R8A8_UNORM},
++               RGBA = {"R8G8B8A8", VK_FORMAT_R8G8B8A8_UNORM};
++static uint32_t pack(VkFormat f, const float *c) {
++    if (f == A2R.f || f == A2B.f) {
++        uint32_t r = c[0] * 1023 + .5f, g = c[1] * 1023 + .5f, b = c[2] * 1023 + .5f,
++                 a = c[3] * 3 + .5f;
++        return f == A2R.f ? a << 30 | r << 20 | g << 10 | b : a << 30 | b << 20 | g << 10 | r;
++    }
++    uint32_t r = c[0] * 255 + .5f, g = c[1] * 255 + .5f, b = c[2] * 255 + .5f, a = c[3] * 255 + .5f;
++    return f == BGRA.f ? a << 24 | r << 16 | g << 8 | b : a << 24 | b << 16 | g << 8 | r;
++}
++static void unpack(VkFormat f, uint32_t w, float *c) {
++    if (f == A2R.f || f == A2B.f) {
++        float x = (w & 1023) / 1023.f, g = (w >> 10 & 1023) / 1023.f, z = (w >> 20 & 1023) / 1023.f;
++        c[0] = f == A2R.f ? z : x;
++        c[1] = g;
++        c[2] = f == A2R.f ? x : z;
++        c[3] = (w >> 30) / 3.f;
++    } else {
++        float x = (w & 255) / 255.f, g = (w >> 8 & 255) / 255.f, z = (w >> 16 & 255) / 255.f;
++        c[0] = f == BGRA.f ? z : x;
++        c[1] = g;
++        c[2] = f == BGRA.f ? x : z;
++        c[3] = (w >> 24) / 255.f;
++    }
++}
++static VkCommandBuffer cb;
++static void begin(void) {
++    VkCommandBufferAllocateInfo a = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, 0, CP, 0, 1};
++    V(vkAllocateCommandBuffers(D, &a, &cb));
++    VkCommandBufferBeginInfo b = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++    V(vkBeginCommandBuffer(cb, &b));
++}
++static void end(void) {
++    V(vkEndCommandBuffer(cb));
++    VkSubmitInfo s = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
++    s.commandBufferCount = 1;
++    s.pCommandBuffers = &cb;
++    V(vkQueueSubmit(Q, 1, &s, 0));
++    V(vkQueueWaitIdle(Q));
++    vkFreeCommandBuffers(D, CP, 1, &cb);
++}
++static void bar(VkImage im, VkImageLayout from) {
++    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++                              0,
++                              VK_ACCESS_MEMORY_WRITE_BIT,
++                              VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++                              from,
++                              VK_IMAGE_LAYOUT_GENERAL,
++                              ~0u,
++                              ~0u,
++                              im,
++                              {1, 0, VK_REMAINING_MIP_LEVELS, 0, 1}};
++    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                         0, 0, 0, 0, 0, 1, &b);
++}
++static VkImageView view(VkImage im, VkFormat f, uint32_t l, VkImageUsageFlags u) {
++    VkImageViewUsageCreateInfo uc = {VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, 0, u};
++    VkImageViewCreateInfo c = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++                               &uc,
++                               0,
++                               im,
++                               VK_IMAGE_VIEW_TYPE_2D,
++                               f,
++                               {0},
++                               {1, l, 1, 0, 1}};
++    VkImageView v;
++    V(vkCreateImageView(D, &c, 0, &v));
++    return v;
++}
++static void run(int p, VkImageView v, int bind, const float *f, uint32_t u, uint32_t n) {
++    VkDescriptorSetAllocateInfo a = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, 0, DP, 1, &DL};
++    VkDescriptorSet s;
++    V(vkAllocateDescriptorSets(D, &a, &s));
++    VkDescriptorImageInfo ii = {0, v, VK_IMAGE_LAYOUT_GENERAL};
++    VkDescriptorBufferInfo bi = {buf, 0, 16};
++    VkWriteDescriptorSet w[2] = {
++        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, 0, s, bind, 0, 1,
++         bind ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii},
++        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, 0, s, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++         0, &bi}};
++    vkUpdateDescriptorSets(D, 2, w, 0, 0);
++    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe[p]);
++    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, PL, 0, 1, &s, 0, 0);
++    struct {
++        float f[4];
++        uint32_t u;
++    } pc;
++    memcpy(pc.f, f, 16);
++    pc.u = u;
++    vkCmdPushConstants(cb, PL, VK_SHADER_STAGE_COMPUTE_BIT, 0, 20, &pc);
++    vkCmdDispatch(cb, n, n, 1);
++}
++static uint32_t copyout(VkImage im, uint32_t l, uint32_t s) {
++    map[4] = 0xdeadbeef;
++    begin();
++    bar(im, VK_IMAGE_LAYOUT_GENERAL);
++    VkBufferImageCopy r = {16, s, s, {1, l, 0, 1}, {0, 0, 0}, {s, s, 1}};
++    vkCmdCopyImageToBuffer(cb, im, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &r);
++    end();
++    return map[4 + 3 * s + 5];
++}
++static uint32_t readv(VkImage im, F f, uint32_t l) {
++    VkImageView v = view(im, f.f, l, VK_IMAGE_USAGE_SAMPLED_BIT);
++    float z[4] = {0};
++    begin();
++    bar(im, VK_IMAGE_LAYOUT_GENERAL);
++    run(f.f == U32.f ? 2 : 3, v, 1, z, 0, 1);
++    end();
++    uint32_t o;
++    if (f.f == U32.f)
++        o = map[0];
++    else {
++        float c[4];
++        memcpy(c, map, 16);
++        o = pack(f.f, c);
++    }
++    vkDestroyImageView(D, v, 0);
++    vkResetDescriptorPool(D, DP, 0);
++    return o;
++}
++static const char *say(uint32_t got, uint32_t want, F f) {
++    uint32_t sw = (f.f == A2R.f || f.f == A2B.f)
++                      ? (want & 0xC00FFC00u) | (want & 1023) << 20 | (want >> 20 & 1023)
++                      : (want & 0xFF00FF00u) | (want & 255) << 16 | (want >> 16 & 255);
++    return got == want ? "right" : got == sw ? "SWAPPED" : "other";
++}
++static void test(F im, F other, int list, VkImageTiling til, uint32_t size, uint32_t level) {
++    const float c[4] = {820 / 1023.f, 640 / 1023.f, 450 / 1023.f, 1};
++    uint32_t want = pack(im.f, c);
++    VkFormat fs[3] = {im.f, other.f, U32.f};
++    VkImageFormatListCreateInfo li = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, 0, 3, fs};
++    uint32_t lv = til == VK_IMAGE_TILING_LINEAR ? 1 : level + 1;
++    if (til == VK_IMAGE_TILING_LINEAR)
++        level = 0;
++    VkImageCreateInfo ic = {
++        VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++        list ? &li : 0,
++        VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
++        VK_IMAGE_TYPE_2D,
++        im.f,
++        {size, size, 1},
++        lv,
++        1,
++        1,
++        til,
++        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++            VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++            (til == VK_IMAGE_TILING_LINEAR ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)};
++    VkImage i;
++    VkResult r = vkCreateImage(D, &ic, 0, &i);
++    printf("\n%s image, %s, %s, %ux%u level %u: ", im.n, til ? "linear" : "optimal",
++           list ? "format list" : "no list", size, size, level);
++    if (r) {
++        printf("not made (%d)\n", r);
++        return;
++    }
++    VkMemoryRequirements mr;
++    vkGetImageMemoryRequirements(D, i, &mr);
++    VkMemoryAllocateInfo ma = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, mr.size,
++                               mt(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
++    VkDeviceMemory m;
++    V(vkAllocateMemory(D, &ma, 0, &m));
++    V(vkBindImageMemory(D, i, m, 0));
++    printf("want %08x\n", want);
++    uint32_t s = size >> level;
++    begin();
++    bar(i, VK_IMAGE_LAYOUT_UNDEFINED);
++    end();
++    F vs[3] = {im, other, U32};
++    for (int w = 0; w < 5; w++) {
++        const char *how;
++        begin();
++        VkImageView v = 0;
++        VkFormatProperties fp;
++        if (w == 0) {
++            how = "copied in";
++            for (uint32_t k = 0; k < s * s; k++)
++                map[4 + k] = want;
++            VkBufferImageCopy b = {16, s, s, {1, level, 0, 1}, {0, 0, 0}, {s, s, 1}};
++            vkCmdCopyBufferToImage(cb, buf, i, VK_IMAGE_LAYOUT_GENERAL, 1, &b);
++        } else if (w == 1) {
++            how = "cleared";
++            VkClearColorValue cc;
++            memcpy(cc.float32, c, 16);
++            VkImageSubresourceRange sr = {1, level, 1, 0, 1};
++            vkCmdClearColorImage(cb, i, VK_IMAGE_LAYOUT_GENERAL, &cc, 1, &sr);
++        } else {
++            F f = vs[w - 2];
++            how = f.n;
++            vkGetPhysicalDeviceFormatProperties(P, f.f, &fp);
++            if (!((til ? fp.linearTilingFeatures : fp.optimalTilingFeatures) &
++                  VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
++                printf("  stored through %s: no storage image\n", f.n);
++                end();
++                continue;
++            }
++            v = view(i, f.f, level, VK_IMAGE_USAGE_STORAGE_BIT);
++            float t[4];
++            unpack(f.f == U32.f ? RGBA.f : f.f, want, t);
++            run(f.f == U32.f ? 0 : 1, v, 0, t, want, (s + 7) / 8);
++        }
++        end();
++        vkResetDescriptorPool(D, DP, 0);
++        uint32_t o = copyout(i, level, s);
++        printf("  %s%-12s: copied out %08x %s", w < 2 ? "" : "stored through ", how, o,
++               say(o, want, im));
++        for (int k = 0; k < 3; k++) {
++            uint32_t q = readv(i, vs[k], level);
++            printf("; read through %s %08x %s", vs[k].n, q, say(q, want, im));
++        }
++        puts("");
++        if (v)
++            vkDestroyImageView(D, v, 0);
++    }
++    vkDestroyImage(D, i, 0);
++    vkFreeMemory(D, m, 0);
++}
++int main(void) {
++    setvbuf(stdout, 0, _IOLBF, 0);
++    VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
++    ai.apiVersion = VK_API_VERSION_1_2;
++    VkInstanceCreateInfo ic = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++    ic.pApplicationInfo = &ai;
++    const char *ly = "VK_LAYER_KHRONOS_validation";
++    if (getenv("VALIDATE")) {
++        ic.enabledLayerCount = 1;
++        ic.ppEnabledLayerNames = &ly;
++    }
++    V(vkCreateInstance(&ic, 0, &I));
++    uint32_t n = 1;
++    vkEnumeratePhysicalDevices(I, &n, &P);
++    VkPhysicalDeviceProperties pp;
++    vkGetPhysicalDeviceProperties(P, &pp);
++    printf("%s driver %x\n", pp.deviceName, pp.driverVersion);
++    vkGetPhysicalDeviceMemoryProperties(P, &mp);
++    F all[] = {A2R, A2B, U32, BGRA, RGBA};
++    for (int k = 0; k < 5; k++) {
++        VkFormatProperties f;
++        vkGetPhysicalDeviceFormatProperties(P, all[k].f, &f);
++        printf("%s optimal %08x linear %08x storage %d\n", all[k].n, f.optimalTilingFeatures,
++               f.linearTilingFeatures, !!(f.optimalTilingFeatures & 2));
++    }
++    float one = 1;
++    VkDeviceQueueCreateInfo qc = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, 0, 0, 0, 1, &one};
++    VkPhysicalDeviceFeatures ft = {0};
++    ft.shaderStorageImageWriteWithoutFormat = 1;
++    VkDeviceCreateInfo dc = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
++    dc.queueCreateInfoCount = 1;
++    dc.pQueueCreateInfos = &qc;
++    dc.pEnabledFeatures = &ft;
++    V(vkCreateDevice(P, &dc, 0, &D));
++    vkGetDeviceQueue(D, 0, 0, &Q);
++    VkCommandPoolCreateInfo cc = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++    V(vkCreateCommandPool(D, &cc, 0, &CP));
++    VkBufferCreateInfo bc = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 0, 0, 1 << 20,
++                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
++                                 VK_BUFFER_USAGE_TRANSFER_DST_BIT};
++    V(vkCreateBuffer(D, &bc, 0, &buf));
++    VkMemoryRequirements mr;
++    vkGetBufferMemoryRequirements(D, buf, &mr);
++    VkMemoryAllocateInfo ma = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, mr.size,
++                               mt(mr.memoryTypeBits, 6)};
++    VkDeviceMemory m;
++    V(vkAllocateMemory(D, &ma, 0, &m));
++    vkBindBufferMemory(D, buf, m, 0);
++    vkMapMemory(D, m, 0, 1 << 20, 0, (void **)&map);
++    VkDescriptorSetLayoutBinding b[3] = {
++        {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT},
++        {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT},
++        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
++    VkDescriptorSetLayoutCreateInfo lc = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, 0, 0,
++                                          3, b};
++    V(vkCreateDescriptorSetLayout(D, &lc, 0, &DL));
++    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 20};
++    VkPipelineLayoutCreateInfo plc = {
++        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, 0, 0, 1, &DL, 1, &pr};
++    V(vkCreatePipelineLayout(D, &plc, 0, &PL));
++    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8},
++                                  {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8},
++                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8}};
++    VkDescriptorPoolCreateInfo dpc = {
++        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, 0, 0, 8, 3, ps};
++    V(vkCreateDescriptorPool(D, &dpc, 0, &DP));
++    const uint32_t *code[4] = {spv_wu, spv_wf, spv_ru, spv_rf};
++    size_t len[4] = {sizeof spv_wu, sizeof spv_wf, sizeof spv_ru, sizeof spv_rf};
++    for (int k = 0; k < 4; k++) {
++        VkShaderModuleCreateInfo sm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, 0, 0, len[k],
++                                       code[k]};
++        VkShaderModule s;
++        V(vkCreateShaderModule(D, &sm, 0, &s));
++        VkComputePipelineCreateInfo c = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++                                         0,
++                                         0,
++                                         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0,
++                                          VK_SHADER_STAGE_COMPUTE_BIT, s, "main"},
++                                         PL};
++        V(vkCreateComputePipelines(D, 0, 1, &c, 0, &pipe[k]));
++    }
++    for (int list = 1; list >= 0; list--)
++        for (int k = 0; k < 2; k++) {
++            uint32_t size = k ? 256 : 32, l = k ? 3 : 0;
++            test(A2R, A2B, list, 0, size, l);
++            test(A2B, A2R, list, 0, size, l);
++            test(BGRA, RGBA, list, 0, size, l);
++        }
++    test(A2R, A2B, 1, 1, 32, 0);
++    puts("done");
++}
+diff --git a/crates/metal2vulkan-devtools/repros/listed_view_channels/rf.comp b/crates/metal2vulkan-devtools/repros/listed_view_channels/rf.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..feff62d0b92b96256ffc45c7aaa7d2ac90391db0
+--- /dev/null
++++ b/crates/metal2vulkan-devtools/repros/listed_view_channels/rf.comp
+@@ -0,0 +1,7 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++#version 450
++#extension GL_EXT_samplerless_texture_functions : enable
++layout(local_size_x=1) in;
++layout(set=0,binding=1) uniform texture2D src;
++layout(set=0,binding=2) buffer B { uvec4 o; } b;
++void main(){ b.o=floatBitsToUint(texelFetch(src,ivec2(5,3),0)); }
+diff --git a/crates/metal2vulkan-devtools/repros/listed_view_channels/ru.comp b/crates/metal2vulkan-devtools/repros/listed_view_channels/ru.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..df2a916fd6b8f774e96bde1889c3fd54632083d8
+--- /dev/null
++++ b/crates/metal2vulkan-devtools/repros/listed_view_channels/ru.comp
+@@ -0,0 +1,7 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++#version 450
++#extension GL_EXT_samplerless_texture_functions : enable
++layout(local_size_x=1) in;
++layout(set=0,binding=1) uniform utexture2D src;
++layout(set=0,binding=2) buffer B { uvec4 o; } b;
++void main(){ b.o=texelFetch(src,ivec2(5,3),0); }
+diff --git a/crates/metal2vulkan-devtools/repros/listed_view_channels/wf.comp b/crates/metal2vulkan-devtools/repros/listed_view_channels/wf.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b85729ac3768774b9e91cea9ca13285e154d5eb
+--- /dev/null
++++ b/crates/metal2vulkan-devtools/repros/listed_view_channels/wf.comp
+@@ -0,0 +1,7 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++#version 450
++#extension GL_EXT_shader_image_load_formatted : enable
++layout(local_size_x=8,local_size_y=8) in;
++layout(set=0,binding=0) uniform writeonly image2D dst;
++layout(push_constant) uniform P { vec4 f; uint u; } p;
++void main(){ if(all(lessThan(ivec2(gl_GlobalInvocationID.xy),imageSize(dst)))) imageStore(dst,ivec2(gl_GlobalInvocationID.xy),p.f); }
+diff --git a/crates/metal2vulkan-devtools/repros/listed_view_channels/wu.comp b/crates/metal2vulkan-devtools/repros/listed_view_channels/wu.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9eae5ff10f05b0c9f784c48bd20f0a53bdda1d75
+--- /dev/null
++++ b/crates/metal2vulkan-devtools/repros/listed_view_channels/wu.comp
+@@ -0,0 +1,6 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++#version 450
++layout(local_size_x=8,local_size_y=8) in;
++layout(set=0,binding=0,r32ui) uniform writeonly uimage2D dst;
++layout(push_constant) uniform P { vec4 f; uint u; } p;
++void main(){ if(all(lessThan(ivec2(gl_GlobalInvocationID.xy),imageSize(dst)))) imageStore(dst,ivec2(gl_GlobalInvocationID.xy),uvec4(p.u)); }
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 16d2c292c74a3c1386c6a5812beeb0577335d89a..3a75f66ebe86ca900145b4fc552c31c783f793c6 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -2542,6 +2542,11 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+   has none (`StorageElementCase::Unextended`), the one query that leaves a view so. A texture
+   written through its storage alias (Known gaps of textures) is extended for the alias in the same
+   way, and its own resource ID's storage element stays null.
++- An optimal image of `A2R10G10B10_UNORM_PACK32` that has views of another format is made mutable
++  without its format list on Qualcomm's driver from version `0x80357000`
++  (`floor::DriverBug::ListedViewChannels`): with the list, the views of the other formats see red
++  and blue exchanged, a kernel's write of `BGR10_XR` through `R32_UINT` among them. Its repro is
++  `crates/metal2vulkan-devtools/repros/listed_view_channels/`.
+ - The sampled element's view is the format's, through its component mapping with the
+   descriptor's swizzle composed over it; a depth or stencil format's view takes its depth, else
+   its stencil. The storage element is written where the usage has shader write and the device
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 5b0bf96415df9f3d97f3c761776510e90288a19b..d089e32e6923ab12727b261b47b6f336650d6a0e 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -371,6 +371,10 @@ pub(crate) struct Core {
+     /// allowing `VK_IMAGE_COMPRESSION_DISABLED_EXT` without adding `MUTABLE_FORMAT | STORAGE`
+     /// (which would also disable Mali Transaction Elimination / CRC on PanVK).
+     pub(crate) avoid_optimal_color_afbc_via_ext: bool,
++    /// `DriverBug::ListedViewChannels` applies to this device's driver: an image of
++    /// `A2R10G10B10_UNORM_PACK32` with views of another format is made without its format list
++    /// (`crate::texture`).
++    pub(crate) unlists_bgr10: bool,
+     /// `DriverBug::DeclaredSharedHeapCoherence` applies to this device's driver: keep full cache
+     /// maintenance for runtime-allocated Shared heaps declared via `use_heap`.
+     pub(crate) keep_declared_shared_heap_coherence: bool,
+@@ -1404,6 +1408,9 @@ impl Device {
+                 .contains(&crate::floor::DriverBug::LinearPlanePitch),
+             avoid_optimal_color_afbc,
+             avoid_optimal_color_afbc_via_ext,
++            unlists_bgr10: capabilities
++                .driver_bugs
++                .contains(&floor::DriverBug::ListedViewChannels),
+             keep_declared_shared_heap_coherence: capabilities
+                 .driver_bugs
+                 .contains(&floor::DriverBug::DeclaredSharedHeapCoherence),
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 04da9702e8dddc51aa5a3e30c8faff33a1ea324c..11d9fdec665deb2dc01f0b2ba8a29b1ceb2a2159 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -199,6 +199,18 @@ const ROWS: &[Row] = rows! {
+         repro: "https://github.com/tiann/iDroid/pull/2258",
+         dies: "mali_declared_shared_heap_coherence_bug_range",
+     },
++    // Qualcomm's driver (measured on an Adreno 840, driverVersion 0x80357000, a PICO Space Pro): an
++    // optimal A2R10G10B10_UNORM_PACK32 image whose format list names another format holds
++    // A2B10G10R10's order for the views of the other formats. visionOS makes the mipmaps of its
++    // icons by writing BGR10_XR from a kernel, through the R32_UINT view, and their red and blue
++    // came out exchanged. The same image without the list, a linear one, an A2B10G10R10 one and a
++    // B8G8R8A8 one are right. Earlier drivers were not measured, and no fixed one is known.
++    DriverBug {
++        bug: DriverBug::ListedViewChannels,
++        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
++        versions: 0x8035_7000..,
++        repro: "crates/metal2vulkan-devtools/repros/listed_view_channels/main.c",
++    },
+ };
+ 
+ /// The bugs of the rows that apply to a driver of ID `driver` at version `version` and
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index ed86afb5297540d1280045376b0d6de979d6a4f1..f88b858ecbdbf9d807d274474a02ba8737ea5ebc 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1361,6 +1361,12 @@ pub enum DriverBug {
+     /// EXTENDED_USAGE | STORAGE` via `ImageQuery` for formats that natively support
+     /// `STORAGE_IMAGE` to keep those images uncompressed without violating view usage rules.
+     OptimalColorAfbc,
++    /// An `OPTIMAL` image of `A2R10G10B10_UNORM_PACK32` made with a format list
++    /// (`VkImageFormatListCreateInfo`) that names another format holds red and blue exchanged for
++    /// the views of the other formats: a write through its `R32_UINT` view, as a kernel writes
++    /// `BGR10_XR`, stores blue where red belongs. The image is made mutable without the list, and
++    /// each view then sees the format's bits.
++    ListedViewChannels,
+     /// Runtime-allocated non-coherent Shared heaps declared via `use_heap` require full cache
+     /// maintenance during rapid compositing/scrolling; direct host-pointer imports keep
+     /// declaration tracking unchanged.
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 4ef4bb5ca0e7ad9b23b5b2682f8da9bf408e8d5c..f043f6a3f79ffd3e442d68a7aa3f45a4485d3180 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -38,6 +38,21 @@ fn multisample_tile_read_bug_range() {
+     ));
+ }
+ 
++/// The row of the exchanged channels applies to Qualcomm's driver from the version it was measured
++/// at, its range being open, and to no other driver on the same cards.
++#[test]
++fn the_listed_view_channels_row_applies_to_qualcomm_alone() {
++    let affected =
++        |id, version| applying_to(id, version, b"").contains(&DriverBug::ListedViewChannels);
++    let qualcomm = vk::DriverId::QUALCOMM_PROPRIETARY;
++    assert!(!affected(qualcomm, 0x8035_6fff));
++    assert!(affected(qualcomm, 0x8035_7000));
++    assert!(affected(qualcomm, u32::MAX));
++    for driver in (0..=64).map(vk::DriverId::from_raw) {
++        assert!(driver == qualcomm || !affected(driver, 0x8035_7000));
++    }
++}
++
+ /// Verified-clean ARM Mali r49p1 DDK `driverInfo` builds captured on MediaTek MT6991
+ /// (Mali-G925 MC11) and MediaTek MT6899 (Mali-G720 MC7).
+ const MALI_R49P1_03BET0_VERIFIED: &[&[u8]] = &[
+diff --git a/crates/metal2vulkan-runtime/src/tests/extended_range_srgb.rs b/crates/metal2vulkan-runtime/src/tests/extended_range_srgb.rs
+index fd6773b1c4640ad45e98be896cfbfd6f81803eb7..e2cbb9d2e57cb2ac4aa2990a62a42bade57d144a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/extended_range_srgb.rs
++++ b/crates/metal2vulkan-runtime/src/tests/extended_range_srgb.rs
+@@ -17,7 +17,9 @@
+ //! - a multisample resolve is refused, as `Gap::RenderPass` of `RenderPassKind::Resolve`;
+ //! - a mipmap chain of each of the four formats is within a code of the linear filter of the
+ //!   format's values, in every slice of an array, in Shared and Private storage, and leaves the
+-//!   first level's bytes.
++//!   first level's bytes;
++//! - every level keeps red and blue in their places, whether a copy, a clear, a mipmap chain or a
++//!   kernel filled it, through the format or a view of its twin.
+ 
+ use crate::tests::command::on_device::each_device;
+ use crate::tests::draw::on_device::{run as finish, Buffers};
+@@ -25,12 +27,14 @@ use crate::tests::extended_range::on_device::{
+     half_bits, half_value, library, library_at, point, run, state, stored, texel_at,
+ };
+ use crate::tests::labels::Label;
++use crate::tests::srgb_twin::on_device::fixture;
+ use crate::{
+-    BufferLayout, ClearColor, ColorAttachmentDescriptor, ComputePipelineState, Device, Error,
+-    FunctionDescriptor, Gap, HostBytes, IndexClass, Library, LoadAction, PixelFormat,
+-    PrimitiveType, Region, RenderPassDescriptor, RenderPassKind, RenderPipelineDescriptor,
+-    RenderPipelineState, SamplerDescriptor, SamplerMinMagFilter, StageSource, StorageMode,
+-    StoreAction, Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
++    BufferLayout, ClearColor, ColorAttachmentDescriptor, ComputePipelineState, Device,
++    DispatchType, Error, FunctionDescriptor, Gap, HostBytes, IndexClass, Library, LoadAction,
++    PixelFormat, PrimitiveType, Region, RenderPassDescriptor, RenderPassKind,
++    RenderPipelineDescriptor, RenderPipelineState, SamplerDescriptor, SamplerMinMagFilter,
++    StageSource, StorageMode, StoreAction, Texture, TextureDescriptor, TexturePlace, TextureType,
++    TextureUsage,
+ };
+ use metal2vulkan::metal::{BlendFactor as F, ColorWriteMask};
+ use metal2vulkan_devtools::engine_dir;
+@@ -744,3 +748,179 @@ fn every_device_makes_extended_range_mipmaps_of_the_values() {
+         }
+     });
+ }
++
++/// How the levels of a texture are filled.
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Filled {
++    /// Each by `copyFromBuffer:`.
++    Copied,
++    /// The first by a copy, the others by `generateMipmapsForTexture:` of the view.
++    Chained,
++    /// The first by a clear of a render pass, the others by `generateMipmapsForTexture:`.
++    ClearedAndChained,
++    /// The first by a clear of a render pass, each other by a kernel's write to a view of the
++    /// level, as visionOS makes the mipmaps of its icons.
++    ClearedAndWritten,
++}
++
++/// One colour whose red, green and blue differ, in each of the four formats: each level, filled in
++/// each way through the format or a view of its twin, reads as that colour in a kernel and copies
++/// out as its bytes. The two ways out are checked apart: a device that exchanged red and blue in
++/// both a copy in and a copy out would answer the right bytes of a wrong image. Qualcomm's driver
++/// exchanges them in what a kernel writes to an image that lists the written view's format
++/// (`DriverBug::ListedViewChannels`); lavapipe does not, and passes with that list too.
++#[test]
++fn every_device_keeps_red_and_blue_apart_in_every_level() {
++    let Some(library) = library() else {
++        return;
++    };
++    let Some(writes) = fixture("fpv_srgb_storage") else {
++        return;
++    };
++    const SIZE: u32 = 256;
++    const LEVELS: u32 = 9;
++    const COLOUR: Codes = [820, 640, 450, 894];
++    let side = |level: u32| SIZE >> level;
++    let place = |level: u32| TexturePlace {
++        level,
++        ..TexturePlace::default()
++    };
++    each_device(Label::ExtendedRangeLevelColours, |name, _, device| {
++        let _textures = (device.grant_indices(IndexClass::Texture, 1, 3 + LEVELS))
++            .unwrap_or_else(|e| panic!("{name}: {e}"));
++        let _samplers = (device.grant_indices(IndexClass::Sampler, 1, 1))
++            .unwrap_or_else(|e| panic!("{name}: {e}"));
++        let nearest = (device.new_sampler_state(&SamplerDescriptor::new(), 1))
++            .unwrap_or_else(|e| panic!("{name}: {e}"));
++        let read = state(&device, &library, "fpv_swz_read");
++        let write = state(&device, &writes, "fpv_srgb_write");
++        let mut wrong = Vec::new();
++        let mut held = 0;
++        let formats = (TWINS.into_iter()).flat_map(|(s, l)| [(s, s), (s, l), (l, l), (l, s)]);
++        let ways = [
++            Filled::Copied,
++            Filled::Chained,
++            Filled::ClearedAndChained,
++            Filled::ClearedAndWritten,
++        ];
++        for ((pf, through), filled) in formats.flat_map(|f| ways.map(|w| (f, w))) {
++            let what = format!("{pf:?} through {through:?}, {filled:?}");
++            let fail = |e: Error| -> ! { panic!("{name}: {what}: {e}") };
++            let mut d = TextureDescriptor::new(TextureType::Type2D, pf, SIZE, SIZE);
++            d.mipmap_level_count = LEVELS;
++            d.usage = TextureUsage::SHADER_READ
++                | TextureUsage::SHADER_WRITE
++                | TextureUsage::RENDER_TARGET
++                | TextureUsage::PIXEL_FORMAT_VIEW;
++            d.storage_mode = StorageMode::Private;
++            let texture = made(name, &device, &d, Some(1));
++            let view = |pf, levels, index| {
++                (texture.new_texture_view(pf, TextureType::Type2D, levels, 0..1, Some(index)))
++                    .unwrap_or_else(|e| fail(e))
++            };
++            let mut buffers = Buffers::sized(&device, 1 << 22);
++            let bytes = texels(pf, &vec![COLOUR; (SIZE * SIZE) as usize]);
++            let from = buffers.of(&device, &bytes);
++            let layout = |w: u32| BufferLayout {
++                offset: 0,
++                bytes_per_row: u64::from(w) * unit(pf) as u64,
++                bytes_per_image: 0,
++            };
++            let value = value_of(through, COLOUR).map(|v| v as f32);
++            let values: Vec<u8> = (0..side(1) * side(1))
++                .flat_map(|_| value.iter().flat_map(|v| v.to_le_bytes()))
++                .collect();
++            let values = buffers.of(&device, &values);
++            let widths: Vec<_> = (0..LEVELS)
++                .map(|level| buffers.of(&device, &side(level).to_le_bytes()))
++                .collect();
++            let chain = view(through, 0..LEVELS, 2);
++            let each: Vec<Texture> = (1..LEVELS)
++                .map(|level| view(through, level..level + 1, 3 + level))
++                .collect();
++            let queue = device.new_command_queue(1).expect("a queue");
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            if let Filled::ClearedAndChained | Filled::ClearedAndWritten = filled {
++                let [r, g, b, a] = value_of(pf, COLOUR);
++                let mut p = RenderPassDescriptor::default();
++                let c = &mut p.color_attachments[0];
++                c.texture = Some(texture.clone());
++                c.load_action = LoadAction::Clear;
++                c.store_action = StoreAction::Store;
++                c.clear_color = ClearColor::new(r, g, b, a);
++                (command_buffer.render_command_encoder(&p))
++                    .unwrap_or_else(|e| fail(e))
++                    .end_encoding();
++            }
++            if filled == Filled::ClearedAndWritten {
++                let mut encoder = (command_buffer.compute_command_encoder(DispatchType::Serial))
++                    .expect("an encoder");
++                (encoder.set_compute_pipeline_state(&write)).expect("the state");
++                encoder.set_buffer(Some(&values), 0, 0).expect("a buffer");
++                for (level, one) in (1..LEVELS).zip(&each) {
++                    let w = side(level);
++                    let group = w.min(16);
++                    encoder.set_texture(Some(one), 0).expect("a texture");
++                    (encoder.set_buffer(Some(&widths[level as usize]), 0, 1)).expect("a buffer");
++                    (encoder.dispatch_threadgroups([w / group, w, 1], [group, 1, 1]))
++                        .unwrap_or_else(|e| fail(e));
++                }
++                encoder.end_encoding();
++            }
++            let mut blit = command_buffer.blit_command_encoder().expect("an encoder");
++            let copied = match filled {
++                Filled::Copied => LEVELS,
++                Filled::Chained => 1,
++                Filled::ClearedAndChained | Filled::ClearedAndWritten => 0,
++            };
++            for level in 0..copied {
++                let w = side(level);
++                (blit.copy_from_buffer(&from, layout(w), [w, w, 1], &texture, place(level)))
++                    .unwrap_or_else(|e| fail(e));
++            }
++            if let Filled::Chained | Filled::ClearedAndChained = filled {
++                blit.generate_mipmaps(&chain).unwrap_or_else(|e| fail(e));
++            }
++            let mut out = Vec::new();
++            for level in 0..LEVELS {
++                let w = side(level);
++                let to = buffers.of(&device, &vec![0; (w * w) as usize * unit(pf)]);
++                let size = [w, w, 1];
++                (blit.copy_from_texture_to_buffer(&texture, place(level), size, &to, layout(w)))
++                    .unwrap_or_else(|e| fail(e));
++                out.push(to);
++            }
++            blit.end_encoding();
++            finish(name, &command_buffer);
++            for (level, to) in (0..LEVELS).zip(&out) {
++                let w = side(level);
++                let len = (w * w) as usize * unit(pf);
++                let contents = to.contents().expect("a Shared buffer");
++                // SAFETY: the buffer holds the bytes, and its command buffer completed.
++                let bytes =
++                    unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<u8>(), len) };
++                let codes = codes_in(pf, bytes);
++                let (d, i) = apart(&codes, &vec![COLOUR; codes.len()]);
++                if d > 1 {
++                    wrong.push(format!("{what}: level {level} copied out: {:?}", codes[i]));
++                }
++                let one = view(pf, level..level + 1, 3);
++                let at = [texel_at(w / 2, w / 2)];
++                let v = run(&device, (&read, &one, &nearest), &at)[0];
++                let seen = stored_codes(pf, v.map(f64::from));
++                let (d, _) = apart(&[seen], &[COLOUR]);
++                if d > 1 {
++                    wrong.push(format!("{what}: level {level} read: {seen:?}"));
++                }
++                held += 1;
++            }
++        }
++        assert!(
++            wrong.is_empty(),
++            "{name}: not {COLOUR:?} in {} places:\n{}",
++            wrong.len(),
++            wrong.join("\n")
++        );
++        println!("{name}: red and blue in their places in {held} levels, read and copied out");
++    });
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 92ba94ff22e533db35a354cedef2b4a1fdcda6f3..20d07965570fd1bc01357d409d35124df6501350 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -466,9 +466,8 @@ labels! {
+     ExtendedRangeArgumentBuffer = "extended_range_argument_buffer",
+     AggregateGlobals = "aggregate_globals",
+     OwnCoverage = "own_coverage",
+-    PaddedPhotoPlanes = "padded_photo_planes",
+-    PaddedPhotoHeap = "padded_photo_heap",
+     ExtendedRangeKernels = "extended_range_kernels",
++    ExtendedRangeLevelColours = "extended_range_level_colours",
+     ExtendedRangeMipmaps = "extended_range_mipmaps",
+     ExtendedRangeSrgbBlends = "extended_range_srgb_blends",
+     ExtendedRangeSrgbKernels = "extended_range_srgb_kernels",
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 66142bc6e4a9b465b18ea87942074385e4dcdf92..c9caf131233b1bc10136254f9fcbea80d75d6583 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3454,6 +3454,10 @@ pub(crate) struct Plan {
+     /// format the device holds in the image format's class (`view_formats`); empty where it has no
+     /// such view, and the image is not mutable.
+     view_formats: Vec<vk::Format>,
++    /// The image is mutable and is made without its format list, which Vulkan then takes for any
++    /// format of its class: the driver answers wrong texels through a listed image's views
++    /// (`DriverBug::ListedViewChannels`, [`unlisted`]).
++    unlisted: bool,
+     /// The image is made cube-compatible, so Metal's cube view of six of a 2D array's slices
+     /// views it ([`Texture::new_texture_view`]): a square 2D array of six slices or more whose
+     /// format the device's image format query makes so ([`plan`]). Vulkan takes the flag on such
+@@ -3586,6 +3590,7 @@ impl Plan {
+             plane_loop: false,
+             plane_inputs: false,
+             view_formats: self.view_formats.clone(),
++            unlisted: self.unlisted,
+             ..*self
+         }
+     }
+@@ -3690,6 +3695,7 @@ impl Plan {
+             extended: false,
+             alias: None,
+             view_formats: self.view_formats.clone(),
++            unlisted: self.unlisted,
+             ..*self
+         }
+     }
+@@ -3750,10 +3756,19 @@ impl Plan {
+             .map_or(self.format, |word| word.word_format().into())
+     }
+ 
+-    /// The image's format list, which its create info and its format queries chain where it is
+-    /// mutable.
++    /// The formats the image's create info and its format queries list: `view_formats`, or none
++    /// where the image is made without the list (`unlisted`).
++    fn listed_formats(&self) -> &[vk::Format] {
++        match self.unlisted {
++            true => &[],
++            false => &self.view_formats,
++        }
++    }
++
++    /// The image's format list, which its create info and its format queries chain where it has
++    /// one ([`listed_formats`](Self::listed_formats)).
+     fn format_list(&self) -> vk::ImageFormatListCreateInfo<'_> {
+-        vk::ImageFormatListCreateInfo::default().view_formats(&self.view_formats)
++        vk::ImageFormatListCreateInfo::default().view_formats(self.listed_formats())
+     }
+ 
+     /// The image format query of the plan's image over `shape`, of `tiling`, `usage` and
+@@ -3771,7 +3786,7 @@ impl Plan {
+             tiling,
+             usage,
+             flags,
+-            view_formats: self.view_formats.clone(),
++            view_formats: self.listed_formats().to_vec(),
+         }
+     }
+ 
+@@ -3801,6 +3816,7 @@ impl Plan {
+             class,
+             supported,
+             view_formats,
++            unlisted,
+             cube,
+             resolves,
+             linear_resolves,
+@@ -3837,6 +3853,7 @@ impl Plan {
+             ("class", *class == asked.class),
+             ("supported", *supported == asked.supported),
+             ("view_formats", *view_formats == asked.view_formats),
++            ("unlisted", *unlisted == asked.unlisted),
+             ("cube", *cube == asked.cube),
+             ("resolves", *resolves == asked.resolves),
+             ("linear_resolves", *linear_resolves == asked.linear_resolves),
+@@ -4316,7 +4333,7 @@ fn laid_extent(core: &Core, shape: &Shape, plan: &Plan, laid: Laid) -> Option<vk
+         .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+         .usage(plan.linear_usage())
+         .flags(plan.flags(shape));
+-    if !plan.view_formats.is_empty() {
++    if !plan.listed_formats().is_empty() {
+         info = info.push_next(&mut list);
+     }
+     let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle);
+@@ -4519,7 +4536,7 @@ fn linear_extent(
+         .tiling(tiling)
+         .usage(plan.linear_usage())
+         .flags(plan.flags(shape));
+-    if !plan.view_formats.is_empty() {
++    if !plan.listed_formats().is_empty() {
+         linear = linear.push_next(&mut list);
+     }
+     let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle);
+@@ -4867,6 +4884,7 @@ fn planned(
+     let mut plan = kept.facts.form(key, kept.counters, || {
+         form(profile, d, usage).map(|plan| listed(profile, d, usage, plan, extend))
+     })?;
++    plan.unlisted = unlisted(core.unlists_bgr10, &plan);
+     // A texture of a format with a second plane that shaders read or a pass renders holds the
+     // plane in an image of its own ([`Image`]'s `plane`): one of a type but 2D, or that shaders
+     // read on a device that holds no set 2 layout (`crate::arrays`), whose element the plane's
+@@ -5111,6 +5129,15 @@ fn listed(
+     plan
+ }
+ 
++/// Whether an image of `plan` is made without its format list (`Plan::unlisted`): one of
++/// `A2R10G10B10_UNORM_PACK32` with views of another format, where the device's driver exchanges
++/// the red and blue of those views (`bug`, `DriverBug::ListedViewChannels`). It stays mutable,
++/// and the driver then makes it for any format of its class.
++fn unlisted(bug: bool, plan: &Plan) -> bool {
++    bug && !plan.view_formats.is_empty()
++        && plan.image_format() == vk::Format::A2R10G10B10_UNORM_PACK32
++}
++
+ /// Whether a format held so gives Metal's values through its view, with no conversion in the
+ /// shader but the one every identity function makes where a texture's word names it: an
+ /// extended-range format held as the UNORM codes of its bits (`ExtendedRangeUnorm`), whose
+@@ -5461,6 +5488,7 @@ fn form(
+         class: block.class,
+         supported,
+         view_formats: Vec::new(),
++        unlisted: false,
+         cube: false,
+         resolves: false,
+         linear_resolves: false,
+@@ -6836,7 +6864,7 @@ fn image_info<'a, 'b: 'a>(
+         .usage(plan.image_usage())
+         .sharing_mode(vk::SharingMode::EXCLUSIVE)
+         .initial_layout(vk::ImageLayout::UNDEFINED);
+-    match plan.view_formats.is_empty() {
++    match plan.listed_formats().is_empty() {
+         true => info,
+         false => info.push_next(list),
+     }
+@@ -6981,7 +7009,7 @@ impl Made {
+                     tiling: info.tiling,
+                     usage: try_usage,
+                     flags: try_flags,
+-                    view_formats: plan.view_formats.clone(),
++                    view_formats: plan.listed_formats().to_vec(),
+                 };
+                 if core.image_format_properties(&probe).is_some() {
+                     info.flags = try_flags;
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 79c167f2f0e47798fce0fe6b851c469c3fdd7e80..cce89ec10a79135c2da54212c3f73056d62f24b6 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 641;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2661;
++pub const RUNTIME_VERSION: u32 = 2662;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 81fe09d4a4186207f3dc78a35d372d2efe7f12b4..8c71e9e01c5dc25f9d2d6a294fbd21fb848f24a0 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -9395,6 +9395,7 @@ variant	metal2vulkan-runtime::YCbCrRange::Video	Video
+ variant	metal2vulkan-runtime::floor::DriverBug::BlockingSyncFdExport	BlockingSyncFdExport
+ variant	metal2vulkan-runtime::floor::DriverBug::DeclaredSharedHeapCoherence	DeclaredSharedHeapCoherence
+ variant	metal2vulkan-runtime::floor::DriverBug::LinearPlanePitch	LinearPlanePitch
++variant	metal2vulkan-runtime::floor::DriverBug::ListedViewChannels	ListedViewChannels
+ variant	metal2vulkan-runtime::floor::DriverBug::MultisampleTileRead	MultisampleTileRead
+ variant	metal2vulkan-runtime::floor::DriverBug::OptimalColorAfbc	OptimalColorAfbc
+ variant	metal2vulkan-runtime::floor::DriverBug::PipelineLibraries	PipelineLibraries

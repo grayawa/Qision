@@ -1,0 +1,354 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:36:47 +0800
+Subject: [PATCH] Read inputs as they are where the driver reads at the centre
+
+Vulkan lets an implementation evaluate an ordinary input anywhere in the
+pixel in a multisampled pass; Metal reads it at the centre. So a function
+compiled for one reads each input through InterpolateAtOffset at offset 0.
+By the statistics of Qualcomm's driver that is 6 to 17 % of the instructions
+of the shaders of a visionOS environment.
+
+Qualcomm's proprietary driver reads at the centre by itself. A function that
+runs once per pixel now reads its inputs directly on it. One that runs once per sample
+keeps the offset, and so does every function on any other driver, about
+which nothing was measured.
+
+A runtime test draws small triangles in perspective, most of their fragments
+partly covered, both ways and compares every texel. On an Adreno 840 none
+differs, over 1,696 runs of the shader.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 13 ++++++
+ crates/metal2vulkan-runtime/src/render.rs     | 13 ++++--
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  2 +
+ .../src/tests/shader_runs.rs                  | 46 ++++++++++++++++++-
+ crates/metal2vulkan/src/cache/mod.rs          |  6 +++
+ .../metal2vulkan/src/lower/stage_io/plan.rs   |  4 +-
+ crates/metal2vulkan/src/pipeline/api_tests.rs |  2 +
+ crates/metal2vulkan/src/pipeline/compile.rs   |  2 +
+ .../metal2vulkan/src/pipeline/compile/key.rs  |  3 ++
+ .../src/pipeline/compile/tests.rs             |  1 +
+ .../metal2vulkan/src/pipeline/fade_fetch.rs   | 30 +++++++++++-
+ .../metal2vulkan/src/pipeline/lower_inputs.rs |  7 +++
+ 12 files changed, 122 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 8d12bc7f3c3c61577afcb2c14800d49c734b9cd4..92158db021005b6d61a281e662bc36716cb41ae2 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -337,6 +337,9 @@ pub(crate) struct Core {
+     /// factor it fades by reads one sample, once per pixel
+     /// ([`one_sample_fetches`](Self::one_sample_fetches)).
+     pub(crate) fades_by_a_sample: AtomicBool,
++    /// Whether the device evaluates a fragment function's inputs at the pixel's centre in a
++    /// multisampled pass, without being asked ([`direct_varyings`](Self::direct_varyings)).
++    pub(crate) reads_at_centers: AtomicBool,
+     /// Device creation enabled the pipeline statistics the pass trace counts shader runs with
+     /// (`crate::pass_trace::counts_runs`).
+     pub(crate) statistics: bool,
+@@ -1445,6 +1448,9 @@ impl Device {
+             tile_image_color_read: capabilities.tile_image_color_read,
+             blends_fetches: AtomicBool::new(true),
+             fades_by_a_sample: AtomicBool::new(true),
++            // Vulkan leaves the place open. Qualcomm's driver was measured: at every fragment of a
++            // multisampled pass, partly covered ones too, an input holds what it is at the centre.
++            reads_at_centers: AtomicBool::new(qualcomm),
+             statistics: capabilities.features.core.pipeline_statistics_query == vk::TRUE,
+             avoid_multisample_tile_read,
+             secondary_in_dynamic_rendering: !(capabilities.driver_bugs)
+@@ -2560,6 +2566,13 @@ impl Core {
+         self.fades_by_a_sample.load(Ordering::Relaxed)
+     }
+ 
++    /// Whether a fragment function of a multisampled pass that runs once per pixel reads its
++    /// centre-sampled inputs as they are (`VariantKey::direct_varyings`): on a driver
++    /// that evaluates them at the centre.
++    pub(crate) fn direct_varyings(&self) -> bool {
++        self.reads_at_centers.load(Ordering::Relaxed)
++    }
++
+     /// Lowering and attachment tracking must choose the same source for a colour.
+     pub(crate) fn tile_reads(&self, samples: u32) -> bool {
+         self.tile_image_color_read && (samples == 1 || !self.avoid_multisample_tile_read)
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 5785aea99210ae8132aceb74dd5f8741872fe978..9c6e707b0b28abeaa4edad79b941bd0a85c2eae3 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1898,9 +1898,10 @@ impl crate::Device {
+                         digest
+                     };
+                     // One device's cache may hold contents made with and without the device's
+-                    // blend for a fetch (`Core::fetch_blends`), and one sample for a
+-                    // fade (`Core::one_sample_fetches`).
+-                    let kept: [&[u8]; 2] = [
++                    // blend for a fetch (`Core::fetch_blends`), one sample for a fade
++                    // (`Core::one_sample_fetches`) and inputs read as they are
++                    // (`Core::direct_varyings`).
++                    let kept: [&[u8]; 3] = [
+                         if core.fetch_blends() {
+                             b""
+                         } else {
+@@ -1911,6 +1912,11 @@ impl crate::Device {
+                         } else {
+                             b"kept-samples"
+                         },
++                        if core.direct_varyings() {
++                            b"direct-varyings"
++                        } else {
++                            b""
++                        },
+                     ];
+                     let apart: Hash256;
+                     let content = if kept.concat().is_empty() {
+@@ -2994,6 +3000,7 @@ fn lowered_content(
+     variant.tile_image_attachments = core.tile_reads(descriptor.raster_sample_count);
+     variant.fetch_blends = core.fetch_blends();
+     variant.one_sample_fetches = core.one_sample_fetches();
++    variant.direct_varyings = core.direct_varyings();
+     // The translator zeroes a colour its pipeline lacks, and links the function with it attached.
+     let mut own = std::borrow::Cow::Borrowed(descriptor);
+     let mut lacking = own.clone();
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index fc2fd70221931743203fa724300423cd9f448f90..270291c67d7eb108cd12b8b60ab9ee2d454b63b3 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -702,6 +702,8 @@ labels! {
+     ImportViewDmaBufsTime = "import_view_dma_bufs_time",
+     ImportedAliases = "imported_aliases",
+     InPlaceReads = "in_place_reads",
++    InputsAsTheyAre = "inputs_as_they_are",
++    InputsAtOffset = "inputs_at_offset",
+     InputsWritten = "inputs_written",
+     InPlaceReadsBlended = "in_place_reads_blended",
+     InPlaceReadsBeyond = "in_place_reads_beyond",
+diff --git a/crates/metal2vulkan-runtime/src/tests/shader_runs.rs b/crates/metal2vulkan-runtime/src/tests/shader_runs.rs
+index 5f63de7d0ff024758cd6ee786dc11dbfc8529896..9e4c6c6c7ccc100c949390615dc6d93061516373 100644
+--- a/crates/metal2vulkan-runtime/src/tests/shader_runs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shader_runs.rs
+@@ -1,7 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+ //! What a fragment function of a multisampled pass runs once per sample for, and what it does not
+ //! (`metal2vulkan::pipeline`'s `fade_fetch`): one that reads the colour under it only to choose the
+-//! factor it fades by reads the pixel's first sample.
++//! factor it fades by reads the pixel's first sample, and one that runs once per pixel reads its
++//! inputs as they are where the device evaluates them at the pixel's centre.
+ 
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ pub(crate) mod on_device {
+@@ -367,4 +368,47 @@ done:
+             }
+         });
+     }
++
++    /// A device that evaluates inputs at the pixel's centre, as `Core::direct_varyings` says of it:
++    /// a function that runs once per pixel reads them with fewer instructions, and small triangles
++    /// in perspective, most of whose fragments are partly covered, get the texels they had.
++    #[test]
++    fn inputs_read_as_they_are_draw_what_inputs_read_at_offset_0_drew() {
++        let (Some(vertices), Some(library)) = (vertices(Beside::Nothing), library(With::Nothing))
++        else {
++            return;
++        };
++        let plain = pipeline((&vertices, &library), "plain", 4, false);
++        let table = scattered(200, &[]);
++        let mut asked = std::collections::BTreeMap::new();
++        for (label, direct) in [
++            (Label::InputsAtOffset, false),
++            (Label::InputsAsTheyAre, true),
++        ] {
++            each_device(label, |name, _, device| {
++                // Only a software device beside those the runtime takes for one: Vulkan promises
++                // nothing of another.
++                let known = device.core().direct_varyings() || cfg!(m2v_cpu_icd);
++                device.core().reads_at_centers.store(direct, Relaxed);
++                (device.grant_indices(IndexClass::Texture, 4096, 512)).expect("indices");
++                let mut indices = 4096u32..;
++                let (texels, facts) = drawn((name, &device, &mut indices), &[(&plain, &table)]);
++                assert!(!facts[0].per_sample, "{name}");
++                let words = facts[0].words;
++                if !direct {
++                    let distinct: BTreeSet<_> = texels.iter().collect();
++                    assert!(distinct.len() > 50, "{name}: {} texels", distinct.len());
++                    asked.insert(name.to_string(), (texels, words));
++                    return;
++                }
++                let (was, long) = asked.get(name).expect("the texels read at offset 0");
++                assert!(words < *long, "{name}: {words} words for {long}");
++                let most = (was.iter().flatten().zip(texels.iter().flatten()))
++                    .map(|(a, b)| a.abs_diff(*b))
++                    .max();
++                eprintln!("{name}: {most:?} of 255 apart, {words} words for {long}");
++                assert!(!known || most <= Some(1), "{name}: {most:?} of 255 apart");
++            });
++        }
++    }
+ }
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index daeba03fd6c354c5986c332a46c7caac1df267c1..1517a85b1506ac37063dce7205168010281eef8f 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -292,6 +292,11 @@ pub struct VariantKey {
+     /// (`LoweringInputs::one_sample_fetches`): it too then runs once per pixel.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub one_sample_fetches: bool,
++    /// The device's driver evaluates an undecorated input at the pixel's center where a fragment
++    /// function runs once per pixel, whatever its coverage: such a function reads its
++    /// center-sampled inputs as they are (`LoweringInputs::direct_varyings`).
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub direct_varyings: bool,
+ }
+ 
+ impl VariantKey {
+@@ -326,6 +331,7 @@ impl VariantKey {
+             && !self.tile_image_attachments
+             && !self.fetch_blends
+             && !self.one_sample_fetches
++            && !self.direct_varyings
+     }
+ 
+     /// The lowering inputs of the function of `stage` under this key: its storage-image choices,
+diff --git a/crates/metal2vulkan/src/lower/stage_io/plan.rs b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+index d74be72e3736491520a8f8611f97dffdb689849e..55da3a419693cd1e8e596857d1a5b7adc9a3bc1e 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/plan.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+@@ -742,8 +742,8 @@ pub fn param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error> {
+                     }
+                 );
+             // A center varying's pixel form is `InterpolateAtOffset` at offset 0 where that reads
+-            // from the center.
+-            at_pixel = center && interpolation_functions(cx);
++            // from the center, and nothing where the device reads the input there itself.
++            at_pixel = center && !cx.inputs.direct_varyings && interpolation_functions(cx);
+             let sp = &mut cx.families.stage_io;
+             sp.interface.varyings_at_pixel |= at_pixel;
+             let object = user(sp, key.clone(), IoDir::Input, io_type(f), deco)?;
+diff --git a/crates/metal2vulkan/src/pipeline/api_tests.rs b/crates/metal2vulkan/src/pipeline/api_tests.rs
+index 12b0c65554641fe0a627875f77f577b0fec9bc54..8ac54ffc42c221de4aa140bbc281da7850956668 100644
+--- a/crates/metal2vulkan/src/pipeline/api_tests.rs
++++ b/crates/metal2vulkan/src/pipeline/api_tests.rs
+@@ -123,6 +123,7 @@ mod serde_round_trips {
+             tile_image_attachments: true,
+             fetch_blends: true,
+             one_sample_fetches: true,
++            direct_varyings: true,
+         });
+         round_trip(&SpecializationKey {
+             data: vec![1, 0, 0, 0],
+@@ -290,6 +291,7 @@ mod serde_round_trips {
+             kept_colors: BTreeSet::from([0]),
+             fetch_blends: BTreeSet::from([0]),
+             one_sample_fetches: true,
++            direct_varyings: true,
+             texture_rows: true,
+         });
+     }
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index 0d7ebb2a19f6bbe06b093aa03444011f15d8cf06..8400013c01216532d501433b28f624f885382689 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -2922,6 +2922,8 @@ fn lower_inputs_with(
+                     && !whole
+                     && !blended
+                     && fade_fetch::found(spec, &d, m)?;
++                out.direct_varyings = variant.direct_varyings
++                    && fade_fetch::runs_per_pixel(spec, blended || out.one_sample_fetches);
+             }
+             out.signed_color_attachments = signed_colors_written(spec, d.color_attachments);
+             (out.signed_color_attachments).extend(signed_colors_fetched(spec, d.color_attachments));
+diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+index 71124cbedffbfdda9e3bd23a0fdaecb48a3b3adf..92d4647302587727d65d4c6ba79419613debd765 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -492,6 +492,9 @@ pub fn function_key(
+     if inputs.one_sample_fetches {
+         h.bytes(b"one-sample-fetches");
+     }
++    if inputs.direct_varyings {
++        h.bytes(b"direct-varyings");
++    }
+     // Appended only when set: a function compiled without the rows form keeps its key.
+     if inputs.texture_rows {
+         h.bytes(b"texture-rows");
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+index 2a10b604f83493ea93d9d02c6d96e4d8b2e6d9de..f0ed7108d69904d4448cf041b578486e9be57c43 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -685,6 +685,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
+                 .replace(", kept_colors: {}", "")
+                 .replace(", fetch_blends: {}", "")
+                 .replace(", one_sample_fetches: false", "")
++                .replace(", direct_varyings: false", "")
+                 .replace(", tile_image_attachments: false", "")
+                 .replace(", texture_rows: false", ""),
+             "{derived}"
+diff --git a/crates/metal2vulkan/src/pipeline/fade_fetch.rs b/crates/metal2vulkan/src/pipeline/fade_fetch.rs
+index c70d79b5f68c407fa34584c2a28b7c194476ef89..90d2e1a3d8142dbd09dd38a5f3e89b8cf9020168 100644
+--- a/crates/metal2vulkan/src/pipeline/fade_fetch.rs
++++ b/crates/metal2vulkan/src/pipeline/fade_fetch.rs
+@@ -13,11 +13,19 @@
+ //! drawn before, and there only where the function's factor depends on the color. A pixel whose
+ //! samples are equal and a path that does not use the color give the same bits. Of a pixel its
+ //! primitive covers in part the function may read a sample that it does not cover.
++//!
++//! **Inputs read as they are** ([`runs_per_pixel`]). Without sample shading an implementation may
++//! evaluate an undecorated input anywhere in the pixel, so a function compiled for a multisampled
++//! pipeline reads its center-sampled inputs through `InterpolateAtOffset` at offset 0. A device whose
++//! driver evaluates them at the pixel's center needs that only in a function that runs once per
++//! sample: `LoweringInputs::direct_varyings` lets every other one read them as they are.
+ 
+ use std::collections::BTreeMap;
+ 
+ use crate::air;
+-use crate::air::abi::{AbiInt, OutputRole};
++use crate::air::abi::{
++    AbiInt, Builtin, Interpolation, OutputRole, ParamRole, Sampling, Stage as AbiStage,
++};
+ use crate::air::budget::Meter;
+ use crate::air::ir::{Body, Const, InstId, InstKind, Module, Type, Value};
+ use crate::error::Error;
+@@ -117,3 +125,23 @@ fn one_number(
+     }
+     Ok(true)
+ }
++
++/// Whether the fragment entry `e` runs once per pixel of a multisampled pass: it takes no sample's
++/// index, coverage or place, and reads no color, or those it reads are the blend's or one sample's
++/// (`rewritten`).
++pub(crate) fn runs_per_pixel(e: &air::Entry, rewritten: bool) -> bool {
++    matches!(e.ep.stage, AbiStage::Fragment { .. })
++        && e.ep.params.iter().all(|b| match &b.role {
++            ParamRole::Builtin(Builtin::SampleId | Builtin::SampleMaskIn)
++            | ParamRole::Imageblock(_) => false,
++            ParamRole::ColorInput { .. } => rewritten,
++            ParamRole::FragmentInput(v) => !matches!(
++                v.interpolation,
++                Interpolation::Smooth {
++                    sampling: Sampling::Sample | Sampling::Interpolant,
++                    ..
++                }
++            ),
++            _ => true,
++        })
++}
+diff --git a/crates/metal2vulkan/src/pipeline/lower_inputs.rs b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+index bdd3afc451400a79fde010368ac40929e2fe15a9..bcc8cc23808a03a3e9cd50627b9e6089de5a9ad3 100644
+--- a/crates/metal2vulkan/src/pipeline/lower_inputs.rs
++++ b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+@@ -848,6 +848,13 @@ pub struct LoweringInputs {
+     /// `Function` fragment stage under `VariantKey::one_sample_fetches`, where the function is one.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub one_sample_fetches: bool,
++    /// Under `multisampled`, the fragment function reads its center-sampled varyings as they are,
++    /// and not through `InterpolateAtOffset`: it runs once per pixel
++    /// (`pipeline::fade_fetch::runs_per_pixel`), on a device whose driver evaluates an undecorated
++    /// input at the pixel's center there. `Device::render_variant_key` sets it for a `Function`
++    /// fragment stage under `VariantKey::direct_varyings`.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub direct_varyings: bool,
+     /// Whether the colours of `input_attachments` are read through their tile images
+     /// (`SPV_EXT_shader_tile_image`): each a `TileImageEXT` variable at `Location(c)` that a
+     /// coherent `OpColorAttachmentReadEXT` reads, where without it each is an input attachment.

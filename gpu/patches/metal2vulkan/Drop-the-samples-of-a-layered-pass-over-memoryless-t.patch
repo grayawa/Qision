@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:27:33 +0800
+Subject: [PATCH] Drop the samples of a layered pass over memoryless targets
+
+A pass that ends without an interruption omits the store of its Memoryless
+attachments, but one of several layers never did, and a Memoryless 2D array of
+samples lay in ordinary memory. visionOS draws its two eyes as two layers of 4
+samples with a depth of 4 samples, and wrote both to memory every frame with
+nothing to read them.
+
+Nothing in the omission is of one layer alone, so a layered pass takes it, and
+the array takes the lazily allocated memory a 2D target of samples takes. A
+rendering interrupted inside the encoder keeps both layers' samples, which the
+amplified resolve test now covers. On an Adreno 840 a pass of two layers of
+1680 x 1680 with no draw takes 1.4 ms in place of 1.9 to 2.0 ms in
+BGRA8Unorm_sRGB, and 2.3 in place of 2.4 ms in RGBA16Float, what a pass over one
+texture of both eyes takes.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  2 +-
+ crates/metal2vulkan-runtime/src/pass.rs       |  4 +-
+ .../src/tests/amplification.rs                | 21 ++++-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
+ .../src/tests/memoryless.rs                   | 87 +++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/resolve.rs |  4 +-
+ crates/metal2vulkan-runtime/src/texture.rs    | 23 +++--
+ 7 files changed, 128 insertions(+), 14 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index fe36da3a80cfe9b01db610925cc532c8e6451acf..77e28ded90dd17bb3bf58005806b14ed2a0fa6d5 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -2613,7 +2613,7 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+   `TextureSampleCount`, `TextureSwizzleWithWrites`). A standalone texture of `Memoryless` storage
+   (`Device::new_texture`, `Device::new_texture_for_views`) whose usage is `RenderTarget` alone,
+   with the default swizzle and a single-plane format held without views of another format or a
+-  storage alias (a multisampled 2D one whatever other usages it names, as no shader takes it), is backed as a transient attachment (`VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT`)
++  storage alias (a multisampled 2D one or an array of them whatever other usages it names, as no shader takes it), is backed as a transient attachment (`VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT`)
+   in dedicated lazily allocated memory (`VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT`, without
+   `HOST_VISIBLE` or `PROTECTED`) where the device offers such a memory type and its image format
+   query takes the usage: depth and stencil targets on every such device, and colour targets whose
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 91827aecdea461a830da7e2827943d938fcb681f..95f27b017399392455afa5b6306863f0b643a639 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1051,10 +1051,10 @@ impl DiscardMask {
+ /// Passes with persistent output (stored directly or resolved) and discardable `Memoryless`
+ /// colour, depth, or stencil attachments (`DontCare`, or `MultisampleResolve` whose resolve target
+ /// is stored directly or copied out from the resolved image at encoder end). Excludes late
+-/// stores, source stand-ins/YCbCr, layered rendering, and extra planes. A visibility query counts
++/// stores, source stand-ins/YCbCr, and extra planes. A layered pass discards every layer's. A visibility query counts
+ /// samples, which no store changes. An interrupted encoder must retain every attachment in memory until resumed draws finish.
+ pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMask {
+-    if pass.layers != 1 || !pass.planes.is_empty() {
++    if !pass.planes.is_empty() {
+         return DiscardMask::EMPTY;
+     }
+     let mut stored = false;
+diff --git a/crates/metal2vulkan-runtime/src/tests/amplification.rs b/crates/metal2vulkan-runtime/src/tests/amplification.rs
+index e1159e643de98bd11ce61609ca56afef28ad76f3..2cfe55bf7d3f6235b3f23e46cc1cd9212d73bab2 100644
+--- a/crates/metal2vulkan-runtime/src/tests/amplification.rs
++++ b/crates/metal2vulkan-runtime/src/tests/amplification.rs
+@@ -458,7 +458,7 @@ mod on_device {
+             let moved = buffers.of(&device, &moved);
+             let queue = device.new_command_queue(1).expect("a queue");
+             for transient in [false, true] {
+-                (device.core().transient_anyway).store(transient, Ordering::Relaxed);
++                (device.core().simulate_lazily_allocated).store(transient, Ordering::Relaxed);
+                 let samples = |format| {
+                     let ty = TextureType::Type2DMultisampleArray;
+                     let mut t = TextureDescriptor::new(ty, format, W, SIDE);
+@@ -481,8 +481,15 @@ mod on_device {
+                 };
+                 let (shown, deep) = (slices(PixelFormat::RGBA16Float), slices(combined));
+                 let alone = device.resolves_depth_alone();
+-                for (views, order) in [([[0, 0], [1, 1]], [0, 1]), ([[1, 1], [0, 0]], [1, 0])] {
+-                    let what = format!("{name}: transient={transient} views {views:?}");
++                let (straight, crossed) = ([[0, 0], [1, 1]], [[1, 1], [0, 0]]);
++                for (views, order, interrupted) in [
++                    (straight, [0, 1], false),
++                    (crossed, [1, 0], false),
++                    (straight, [0, 1], true),
++                ] {
++                    let what = format!(
++                        "{name}: transient={transient} views {views:?} interrupted={interrupted}"
++                    );
+                     let mut p = pass(&color, Some(&depth));
+                     p.render_target_array_length = 2;
+                     let c = &mut p.color_attachments[0];
+@@ -513,7 +520,13 @@ mod on_device {
+                     let maps = views.map(mapping);
+                     ok(encoder.set_vertex_amplification_count(2, Some(&maps)));
+                     ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                    // Both layers' samples outlive a rendering that ends inside the encoder.
++                    if interrupted {
++                        ok(encoder.interrupt_for_test());
++                    }
+                     encoder.end_encoding();
++                    // A block of its own: the copies of all the passes are more than one holds.
++                    let mut buffers = Buffers::new(&device);
+                     let mut copied = |from: &Texture, slice, unit: u32, option| {
+                         let row = u64::from(W * unit);
+                         let bytes = row * u64::from(SIDE);
+@@ -585,7 +598,7 @@ mod on_device {
+                     println!("{what}: both layers resolved, depth alone: {alone}");
+                 }
+             }
+-            (device.core().transient_anyway).store(false, Ordering::Relaxed);
++            (device.core().simulate_lazily_allocated).store(false, Ordering::Relaxed);
+         });
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 15039b4b927df5a380aec32fe90e1ee418c227fc..6ac09680f7891e3d651c2cf4ed469edfc60813b1 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -789,6 +789,7 @@ labels! {
+     MemorylessHeap = "memoryless_heap",
+     MemorylessMsaaResolve = "memoryless_msaa_resolve",
+     MemorylessRefusals = "memoryless_refusals",
++    MemorylessLayers = "memoryless_layers",
+     MemorylessStores = "memoryless_stores",
+     MemorylessTransient = "memoryless_transient",
+     MemorylessTransientFetch = "memoryless_transient_fetch",
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+index 02124a0372ca641747b2c53869d94d50717f6eb8..5d7e8a3756cddd3298aa273b12c055f7f7c97d6f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+@@ -407,6 +407,93 @@ mod on_device {
+         });
+     }
+ 
++    /// A pass over `Memoryless` samples of an eye's size, its colour resolved and its depth and
++    /// stencil dropped, defers their stores to drop them at its end, in two layers as in one, and
++    /// over a 2D texture; one of the same samples in `Private` storage stores them. Each device
++    /// prints the shortest GPU time of eight such passes with no draw, and what it committed to
++    /// the samples' lazily allocated memory. On an Adreno 840 two layers take what one texture of
++    /// both eyes does: 1.4 ms of `BGRA8Unorm_sRGB`, 1.9 to 2.0 ms stored; 2.3 ms of `RGBA16Float`,
++    /// 2.4 ms stored; and it commits the colour's bytes in every shape, and none of the depth's.
++    #[test]
++    fn every_device_discards_each_layer_of_a_memoryless_pass() {
++        use crate::{LoadAction, RenderPassDescriptor, StoreAction};
++        const EYE: u32 = 1680;
++        each_device(Label::MemorylessLayers, |name, _, device| {
++            let queue = device.new_command_queue(4).expect("a queue");
++            let kinds = [StorageMode::Memoryless, StorageMode::Private];
++            let formats = [PixelFormat::RGBA16Float, PixelFormat::BGRA8UnormSRGB];
++            let shapes =
++                kinds.map(|kind| formats.map(|format| [0, 1, 2, 3].map(|n| (kind, format, n))));
++            for (kind, colored, layers) in shapes.into_iter().flatten().flatten() {
++                // 0 and 3: a 2D texture, of one eye and of two side by side.
++                let flat = matches!(layers, 0 | 3);
++                let wide = if layers == 3 { 2 * EYE } else { EYE };
++                let shape = ["2D", "1 layer", "2 layers", "2D of two eyes"][layers as usize];
++                let layers = if flat { 1 } else { layers };
++                let made = |format, samples: u32| {
++                    let ty = match samples {
++                        1 if flat => TextureType::Type2D,
++                        1 => TextureType::Type2DArray,
++                        _ if flat => TextureType::Type2DMultisample,
++                        _ => TextureType::Type2DMultisampleArray,
++                    };
++                    let mut d = TextureDescriptor::new(ty, format, wide, EYE);
++                    d.sample_count = samples;
++                    d.array_length = layers;
++                    d.usage = TextureUsage::RENDER_TARGET;
++                    d.storage_mode = match samples {
++                        1 => StorageMode::Private,
++                        _ => kind,
++                    };
++                    (device.new_texture_for_views(&d))
++                        .unwrap_or_else(|e| panic!("{name}: {layers} layers: {format:?}: {e}"))
++                };
++                let color = made(colored, 4);
++                let depth = made(PixelFormat::Depth32FloatStencil8, 4);
++                let shown = made(colored, 1);
++                let mut pass = RenderPassDescriptor::default();
++                pass.render_target_array_length = if flat { 0 } else { layers };
++                let c = &mut pass.color_attachments[0];
++                c.texture = Some(color.clone());
++                c.load_action = LoadAction::Clear;
++                c.store_action = StoreAction::MultisampleResolve;
++                c.resolve_texture = Some(shown);
++                pass.depth_attachment.texture = Some(depth.clone());
++                pass.depth_attachment.load_action = LoadAction::Clear;
++                pass.depth_attachment.store_action = StoreAction::DontCare;
++                pass.stencil_attachment.texture = Some(depth.clone());
++                pass.stencil_attachment.load_action = LoadAction::Clear;
++                pass.stencil_attachment.store_action = StoreAction::DontCare;
++                let mut least = u64::MAX;
++                for _ in 0..8 {
++                    let command_buffer = queue.command_buffer().expect("a command buffer");
++                    let encoder = (command_buffer.render_command_encoder(&pass))
++                        .unwrap_or_else(|e| panic!("{name}: {layers} layers: the pass: {e}"));
++                    let discards = kind == StorageMode::Memoryless;
++                    assert_eq!(
++                        encoder.stores_deferred(),
++                        discards,
++                        "{name}: {layers} layers"
++                    );
++                    encoder.end_encoding();
++                    ended(name, "a layered pass", &command_buffer, false);
++                    let (from, to) = (
++                        command_buffer.gpu_start_time(),
++                        command_buffer.gpu_end_time(),
++                    );
++                    least = least.min(to.saturating_sub(from));
++                }
++                let held = [&color, &depth]
++                    .map(|texture| crate::texture::lazy_commitment(device.core(), texture));
++                println!(
++                    "memoryless layers: {name}: {kind:?} {colored:?}, {shape}: {:.2} ms at least, committed \
++                     {held:?}",
++                    least as f64 / 1e6
++                );
++            }
++        });
++    }
++
+     /// Every pass begins a `Memoryless` depth and stencil attachment cleared, whatever its load
+     /// action, as an Apple M6 answers (macOS 27.2.1): at the descriptor's clear values for
+     /// `Clear` and `DontCare`, at zero for `Load`, where an earlier pass left other values. The
+diff --git a/crates/metal2vulkan-runtime/src/tests/resolve.rs b/crates/metal2vulkan-runtime/src/tests/resolve.rs
+index 202d04d65e26e879d03579f241f602ce70d3c414..b3e89f00d6883b5a5e8e189256901def29102006 100644
+--- a/crates/metal2vulkan-runtime/src/tests/resolve.rs
++++ b/crates/metal2vulkan-runtime/src/tests/resolve.rs
+@@ -589,7 +589,7 @@ mod on_device {
+                 (StorageMode::Memoryless, false),
+                 (StorageMode::Memoryless, true),
+             ] {
+-                (device.core().transient_anyway).store(transient, Ordering::Relaxed);
++                (device.core().simulate_lazily_allocated).store(transient, Ordering::Relaxed);
+                 let mut td =
+                     TextureDescriptor::new(TextureType::Type2DMultisample, combined, SIDE, SIDE);
+                 td.sample_count = 4;
+@@ -671,7 +671,7 @@ mod on_device {
+                     println!("{what}: resolved");
+                 }
+             }
+-            (device.core().transient_anyway).store(false, Ordering::Relaxed);
++            (device.core().simulate_lazily_allocated).store(false, Ordering::Relaxed);
+         });
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 7acb06052da22adf18ae88891c77d7ff3a152e82..2020a38ccfa35e143366c1599acca0aa0769212b 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4235,6 +4235,18 @@ pub(crate) fn linear_losses(
+         .collect()
+ }
+ 
++/// For the device tests: the bytes the device has committed to the lazily allocated memory of
++/// `texture`'s own (`vkGetDeviceMemoryCommitment`); `None` for a texture in any other memory.
++#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++pub(crate) fn lazy_commitment(core: &Core, texture: &Texture) -> Option<u64> {
++    // Its own allocation of no counted byte is the lazily allocated one (`Objects`' make).
++    let Backing::Own(memory, 0, _) = texture.object().imaged().backing else {
++        return None;
++    };
++    // SAFETY: the memory is the live texture's, of the lazily allocated type.
++    Some(unsafe { core.device.get_device_memory_commitment(memory) })
++}
++
+ /// For the device tests: whether `texture`'s image lies in place on its own import of a dma-buf,
+ /// the explicit `DRM_FORMAT_MOD_LINEAR` image ([`Backing::OverImport`]).
+ #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -5762,7 +5774,10 @@ pub(crate) fn transient_usage_candidates(
+     // No shader takes a `Memoryless` multisampled target at a texture slot, a view or a copy
+     // (Metal fails the command buffer), so one that names other usages beside is an attachment
+     // alone too.
+-    let multisampled = d.texture_type == TextureType::Type2DMultisample;
++    let multisampled = matches!(
++        d.texture_type,
++        TextureType::Type2DMultisample | TextureType::Type2DMultisampleArray
++    );
+     let render_only = (usage == TextureUsage::RENDER_TARGET
+         || multisampled && usage.contains(TextureUsage::RENDER_TARGET))
+         && d.swizzle == TextureSwizzleChannels::DEFAULT;
+@@ -5805,10 +5820,8 @@ pub(crate) fn transient_usage_candidates(
+     // by the function (`lower::fragment::input`).
+     let in_place =
+         in_place || multisampled && plan.emulation == FormatEmulation::ExtendedRangeUnorm;
+-    let two_d = matches!(
+-        d.texture_type,
+-        TextureType::Type2D | TextureType::Type2DMultisample
+-    );
++    // An input attachment reads the layer the fragment renders, an array's too.
++    let two_d = d.texture_type == TextureType::Type2D || multisampled;
+     let can_input =
+         plan.supported.contains(input) && (!plan.attachment_reads || (in_place && two_d));
+     let with_input = can_input.then_some((color | input, vk::ImageLayout::GENERAL));

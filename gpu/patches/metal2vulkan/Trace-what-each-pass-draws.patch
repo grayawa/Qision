@@ -1,0 +1,395 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:06:21 +0800
+Subject: [PATCH] Trace what each pass draws
+
+A pass's line in the trace (M2V_TRACE_PASSES) told its targets and its GPU
+time, not what it drew. It now names the functions its draws ran, each with its
+draws and the vertices they ask for (indices times instances for an indexed
+draw), `+` where only the GPU knows them; its layers and samples, its depth and
+stencil targets with their loads and stores, and what a colour resolves into. A
+tile function's dispatch has a span of its own inside its encoder's, with the
+bytes it copies.
+
+The vertices decide whether a pass is worth drawing once for each rectangle of
+a rasterization rate map.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/pass_trace.rs | 161 +++++++++++++++---
+ crates/metal2vulkan-runtime/src/render.rs     |  14 ++
+ .../src/render_encoder.rs                     |  13 ++
+ .../src/render_encoder/tile.rs                |   9 +
+ 4 files changed, 176 insertions(+), 21 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index 62b419300ff0bccd345dcf3c130eb4768b725715..cdef3f36c5ede8e44e0506974348aa4e926471dc 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -17,6 +17,21 @@ const MAX_SPANS: u32 = 256;
+ struct Span {
+     label: String,
+     interrupts: u32,
++    /// What the encoder drew with, in the order of each name's first draw.
++    draws: Vec<Drawn>,
++}
++
++/// The draws of one function's states in an encoder.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++struct Drawn {
++    name: String,
++    /// Draw calls, an execution of an indirect command buffer counted as its commands.
++    draws: u64,
++    /// The vertices they ask for, an indexed draw's its indices, each times the instances: the
++    /// most the vertex function runs for, as a device runs a shared index once where it can.
++    vertices: u64,
++    /// A draw whose vertices only the GPU knows, or that is no draw of vertices, is among them.
++    more: bool,
+ }
+ 
+ /// A private, bounded query pool. Dropped command buffers never lend out unwritten queries.
+@@ -25,7 +40,9 @@ pub(crate) struct Trace {
+     recording: u64,
+     pub(crate) committed: u64,
+     spans: Vec<Span>,
+-    open: bool,
++    /// The spans begun and not ended, the innermost last: a tile function's dispatch lies in its
++    /// render encoder's.
++    open: Vec<u32>,
+     truncated: bool,
+ }
+ 
+@@ -58,7 +75,7 @@ impl Trace {
+             recording,
+             committed: 0,
+             spans: Vec::new(),
+-            open: false,
++            open: Vec::new(),
+             truncated: false,
+         }))
+     }
+@@ -69,17 +86,17 @@ impl Trace {
+         command: vk::CommandBuffer,
+         label: impl FnOnce() -> String,
+     ) {
+-        debug_assert!(!self.open);
+         let index = self.spans.len() as u32;
+         if index >= MAX_SPANS {
+             self.truncated = true;
++            self.open.push(MAX_SPANS);
+             return;
+         }
+         self.spans.push(Span {
+             label: label(),
+             ..Span::default()
+         });
+-        self.open = true;
++        self.open.push(index);
+         // SAFETY: outside rendering, in the current primary. Every slot is reset and used once.
+         unsafe {
+             device.cmd_write_timestamp2(
+@@ -101,6 +118,13 @@ impl Trace {
+         self.start(device, command, || {
+             let [w, h] = pass.reach;
+             let mut label = format!("R{w}x{h}");
++            if pass.layers > 1 {
++                let _ = write!(label, "x{}", pass.layers);
++            }
++            let samples = pass.samples.as_raw();
++            if samples > 1 {
++                let _ = write!(label, "s{samples}");
++            }
+             for (i, target) in pass.colors.iter().enumerate() {
+                 let Some(t) = target else { continue };
+                 let a = &desc.color_attachments[i];
+@@ -116,11 +140,58 @@ impl Trace {
+                     t.load.as_raw(),
+                     t.store.as_raw()
+                 );
++                if let Some(resolved) = &a.resolve_texture {
++                    let _ = write!(label, "^{}", resolved.gpu_resource_id().index);
++                }
++            }
++            for (name, target) in [("d", &pass.depth), ("s", &pass.stencil)] {
++                let Some(t) = target else { continue };
++                let _ = write!(
++                    label,
++                    "/{name}#{},{:?},{:?}>{}+{}",
++                    t.texture.gpu_resource_id().index,
++                    t.texture.descriptor().pixel_format,
++                    t.texture.descriptor().storage_mode,
++                    t.load.as_raw(),
++                    t.store.as_raw()
++                );
+             }
+             label
+         });
+     }
+ 
++    /// The work of a tile function's dispatch in a render encoder: the copies of the attachments
++    /// and the function's own dispatches, which lie in it.
++    pub(crate) fn tile(&mut self, device: &ash::Device, command: vk::CommandBuffer, copied: u64) {
++        self.start(device, command, || format!("T{copied}B"));
++    }
++
++    /// `draws` draws of the open render encoder with a state of the function `name`, of `vertices`
++    /// in all where the call says so.
++    pub(crate) fn draw(&mut self, name: &str, draws: u64, vertices: Option<u64>) {
++        let Some(span) = self.inner() else { return };
++        let at = match span.draws.iter().position(|drawn| drawn.name == name) {
++            Some(at) => at,
++            None => {
++                span.draws.push(Drawn {
++                    name: name.into(),
++                    ..Drawn::default()
++                });
++                span.draws.len() - 1
++            }
++        };
++        let drawn = &mut span.draws[at];
++        drawn.draws += draws;
++        drawn.vertices += vertices.unwrap_or(0);
++        drawn.more |= vertices.is_none();
++    }
++
++    /// The innermost open span, `None` where there is none or the sample is full.
++    fn inner(&mut self) -> Option<&mut Span> {
++        let at = *self.open.last()?;
++        self.spans.get_mut(at as usize)
++    }
++
+     pub(crate) fn dispatch(
+         &mut self,
+         device: &ash::Device,
+@@ -135,8 +206,11 @@ impl Trace {
+ 
+     /// Attachments whose final store changed to DONT_CARE, decided at encoder end.
+     pub(crate) fn discard(&mut self, mask: DiscardMask) {
+-        if self.open && !mask.is_empty() {
+-            let label = &mut self.spans.last_mut().unwrap().label;
++        if mask.is_empty() {
++            return;
++        }
++        if let Some(span) = self.inner() {
++            let label = &mut span.label;
+             let _ = write!(label, "~{:x}", mask.colors);
+             if mask.depth || mask.stencil {
+                 label.push(':');
+@@ -151,20 +225,14 @@ impl Trace {
+     }
+ 
+     pub(crate) fn interrupt(&mut self) {
+-        if self.open {
+-            self.spans.last_mut().unwrap().interrupts += 1;
++        if let Some(span) = self.inner() {
++            span.interrupts += 1;
+         }
+     }
+ 
+     pub(crate) fn end(&mut self, device: &ash::Device, command: vk::CommandBuffer) {
+-        if self.open {
+-            times::write_end(
+-                device,
+-                command,
+-                self.pool,
+-                (self.spans.len() as u32 - 1) * 2,
+-            );
+-            self.open = false;
++        if let Some(at) = self.open.pop().filter(|at| *at < MAX_SPANS) {
++            times::write_end(device, command, self.pool, at * 2);
+         }
+     }
+ 
+@@ -176,7 +244,7 @@ impl Trace {
+         retiring: u64,
+         duration: impl Fn(u32) -> Option<u64>,
+     ) -> Option<String> {
+-        let scheduled = scheduled.filter(|_| !self.spans.is_empty() && !self.open)?;
++        let scheduled = scheduled.filter(|_| !self.spans.is_empty() && self.open.is_empty())?;
+         let mut line = match gpu_times {
+             Some((start, end)) => {
+                 format!("m2v-passes start={start} ns={}", end.saturating_sub(start))
+@@ -195,6 +263,21 @@ impl Trace {
+             } else {
+                 line.push('?');
+             }
++            // Each name with its draws and vertices, `+` where some are not known: `{f*3:1200;g*1:0+}`.
++            for (at, d) in s.draws.iter().enumerate() {
++                let _ = write!(
++                    line,
++                    "{}{}*{}:{}{}",
++                    [';', '{'][usize::from(at == 0)],
++                    d.name,
++                    d.draws,
++                    d.vertices,
++                    if d.more { "+" } else { "" }
++                );
++            }
++            if !s.draws.is_empty() {
++                line.push('}');
++            }
+         }
+         Some(line)
+     }
+@@ -219,6 +302,16 @@ impl Trace {
+     }
+ }
+ 
++#[cfg(test)]
++fn drawn(name: &str, draws: u64, vertices: u64, more: bool) -> Drawn {
++    Drawn {
++        name: name.into(),
++        draws,
++        vertices,
++        more,
++    }
++}
++
+ #[test]
+ fn completed_passes_do_not_need_calibration() {
+     let trace = Trace {
+@@ -229,13 +322,15 @@ fn completed_passes_do_not_need_calibration() {
+             Span {
+                 label: "R".into(),
+                 interrupts: 1,
++                draws: vec![drawn("a", 2, 300, false), drawn("b", 1, 0, true)],
+             },
+             Span {
+                 label: "C".into(),
+                 interrupts: 0,
++                draws: Vec::new(),
+             },
+         ],
+-        open: false,
++        open: Vec::new(),
+         truncated: false,
+     };
+     let duration = |first| match first {
+@@ -246,13 +341,37 @@ fn completed_passes_do_not_need_calibration() {
+     let line = trace.line(Some(3), None, 100, duration).unwrap();
+     assert_eq!(
+         line,
+-        "m2v-passes start=? ns=? truncated=false recording=1 commit=2 scheduled=3 retiring=100 R@1=42 C@0=?"
++        "m2v-passes start=? ns=? truncated=false recording=1 commit=2 scheduled=3 retiring=100 R@1=42{a*2:300;b*1:0+} C@0=?"
+     );
+     let line = trace.line(Some(3), Some((4, 95)), 100, duration).unwrap();
+     assert!(line.starts_with("m2v-passes start=4 ns=91 "));
+     assert!(trace.line(None, None, 0, |_| unreachable!()).is_none());
+ }
+ 
++#[test]
++fn a_dispatch_inside_a_render_encoder_leaves_the_encoder_open() {
++    let span = |label: &str| Span {
++        label: label.into(),
++        ..Span::default()
++    };
++    let mut trace = Trace {
++        pool: vk::QueryPool::null(),
++        recording: 0,
++        committed: 0,
++        spans: vec![span("R"), span("T")],
++        open: vec![0, 1],
++        truncated: false,
++    };
++    trace.draw("tile", 1, None);
++    assert_eq!(trace.open.pop(), Some(1));
++    trace.draw("fragment", 1, Some(36));
++    trace.draw("fragment", 4, Some(6));
++    trace.interrupt();
++    assert_eq!(trace.spans[1].draws, [drawn("tile", 1, 0, true)]);
++    assert_eq!(trace.spans[0].draws, [drawn("fragment", 5, 42, false)]);
++    assert_eq!(trace.spans[0].interrupts, 1);
++}
++
+ #[test]
+ fn discard_label_reports_colour_depth_and_stencil_bits() {
+     let cases = [
+@@ -313,9 +432,9 @@ fn discard_label_reports_colour_depth_and_stencil_bits() {
+             committed: 0,
+             spans: vec![Span {
+                 label: "R".into(),
+-                interrupts: 0,
++                ..Span::default()
+             }],
+-            open: true,
++            open: vec![0],
+             truncated: false,
+         };
+         trace.discard(mask);
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 642a3f5120fca80771b2c9c416c4917ca55feae0..d980a48cc21e778ceb7a3fcaa248b34680fe2fa5 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -149,6 +149,20 @@ pub struct RenderPipelineState {
+     pub(crate) inner: Arc<RenderInner>,
+ }
+ 
++impl RenderPipelineState {
++    /// The function a pass's trace names its draws by: the fragment function, or the vertex
++    /// function of a state that has none; `?` where the state keeps neither.
++    pub(crate) fn traced_name(&self) -> &str {
++        let Some(descriptor) = &self.inner.descriptor else {
++            return "?";
++        };
++        match descriptor.fragment.as_ref().unwrap_or(&descriptor.vertex) {
++            StageSource::Function(f) => f.function.info().name,
++            _ => "?",
++        }
++    }
++}
++
+ #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+ impl RenderPipelineState {
+     /// For the tests: the vertex function and the fragment function the state keeps, none for a
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 510cdca30cdb94a40e0c6e79b60846a646282553..8c049315d62cae508bde6581d281b3e180f7379f 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5751,6 +5751,19 @@ impl RenderCommandEncoder {
+                 }
+             }
+             building.push_draw(core, command, &self.push);
++            if let Some(trace) = building.pass_trace() {
++                let state = self.pipeline.as_ref();
++                let instances = u64::from(instance_count);
++                let (draws, vertices) = match call {
++                    Call::Direct { vertex_count, .. } => (1, Some(u64::from(vertex_count))),
++                    Call::Indexed { index_count, .. } => (1, Some(u64::from(index_count))),
++                    Call::Commands { sequences, .. } => (u64::from(sequences), None),
++                    Call::Patches { .. } | Call::Indirect { .. } | Call::Mesh(..) => (1, None),
++                };
++                let vertices = vertices.map(|v| v * instances);
++                let name = state.map_or("?", |state| state.traced_name());
++                trace.draw(name, draws, vertices);
++            }
+             // A draw by bits: each of its draws after its tests, its reference and, past the
+             // first, whose bit is the one the push bytes hold, its bit.
+             let bit_draws = bits
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder/tile.rs b/crates/metal2vulkan-runtime/src/render_encoder/tile.rs
+index 09ca4adb316d407467890162e45d57f9ac8b78a8..a25e6ead36de0d01c4b9ce0658843c725ee5cfad 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder/tile.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder/tile.rs
+@@ -342,6 +342,12 @@ impl RenderCommandEncoder {
+         self.suspend()?;
+         // What the encoder's draws wrote is ordered by the barriers below, as `ordered` orders it.
+         (self.drew, self.owed, self.pixel_owed) = (false, false, false);
++        if let Some(building) = self.building.as_deref_mut() {
++            let command = building.ordered_command()?;
++            if let Some(trace) = building.pass_trace() {
++                trace.tile(&self.core.device, command, layer_bytes);
++            }
++        }
+         let recorded = (|| {
+             self.stage_attachments(&staged, layers.clone(), block.as_ref(), place, Way::Out)?;
+             for (run, layer) in (0..).zip(layers.clone()) {
+@@ -371,6 +377,9 @@ impl RenderCommandEncoder {
+         // Whatever was recorded comes before the rendering that begins again.
+         let ordered = building.ordered_command().map(|command| {
+             building.barrier(command, Reach::Commands, Metric::OtherBarriers);
++            if let Some(trace) = building.pass_trace() {
++                trace.end(&self.core.device, command);
++            }
+         });
+         building.count(Metric::TileDispatches);
+         // A copy back the dispatch took may have left the pass's attachments behind.

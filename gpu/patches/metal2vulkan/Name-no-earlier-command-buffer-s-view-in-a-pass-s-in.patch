@@ -1,0 +1,643 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 03:28:52 +0800
+Subject: [PATCH] Name no earlier command buffer's view in a pass's input set
+
+Since "Keep a lazily allocated target for the next frame" a pass writes into
+its set 3 only the colours its draws read in place. A set taken again then
+still names, at the bindings the write leaves, the views an earlier command
+buffer wrote there: of textures that one kept until it retired, and that may
+be freed since. A draw whose fragment function names such a binding and
+chooses at run time to read another texture binds the set all the same.
+Vulkan asks nothing of a partially bound binding no draw reads, but whether
+the GPU touches it is then the driver's.
+
+Vulkan takes no null handle for an input attachment, so the device keeps a
+stand-in, a view of one texel in memory of its own. Each binding of a new
+pool's sets names it, a set keeps the bindings its last write named a view
+at, as a set of set 0 keeps its buffers', and the next write gives those of
+them it does not write the stand-in again, after its views. A set a command
+buffer binds then names a view only where that command buffer keeps it.
+
+The stand-in is in ordinary memory, so its write commits none of a lazily
+allocated target. Run on lavapipe alone; no device has drawn with it.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/bound.rs      | 204 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/command.rs    |  12 +-
+ .../src/render_encoder.rs                     |  43 +++-
+ .../src/tests/in_place_reads.rs               | 115 ++++++++++
+ .../src/tests/input_writes.rs                 |  53 ++++-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ 6 files changed, 405 insertions(+), 23 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/bound.rs b/crates/metal2vulkan-runtime/src/bound.rs
+index ebd1b9302542fe5f4b0611ad168eab571c48c7c1..e27d9ab5c0895477d7c0e044d54cce9abd59a8e5 100644
+--- a/crates/metal2vulkan-runtime/src/bound.rs
++++ b/crates/metal2vulkan-runtime/src/bound.rs
+@@ -64,7 +64,18 @@
+ //! A device without the attachment feedback loop shares sets of set 3, the input attachments, the
+ //! same way ([`Kind::Inputs`], [`Gauge::InputSetPools`]): a pass whose draws read a colour
+ //! attachment in place takes one from its command buffer's runs and writes it once, with the views
+-//! of the colours it renders as their own inputs (`crate::render_pass`).
++//! of the colours it renders as their own inputs (`crate::render_pass`). A set taken again holds
++//! the views its last write named, an earlier command buffer's, which that one kept and this one
++//! does not, and whose textures may be gone. Its bindings are partially bound, so Vulkan asks
++//! nothing of one no draw reads; but a draw's fragment function may name the binding and choose at
++//! run time not to read it (`crate::render_encoder`'s `inputs_written`), and a driver that reads
++//! what the function names then reads an image that is freed. Vulkan takes no null handle for an
++//! input attachment (`VUID-VkWriteDescriptorSet-descriptorType-07683`), so the device keeps a
++//! stand-in for them, a view of one texel of its own ([`StandIn`]): each binding of a new pool's
++//! sets names it, set 3 keeps the bindings its last write named a view at as set 0 keeps its
++//! buffers', and a write gives those of them it does not write the stand-in again, after its
++//! views. So a set a command buffer binds names a view only where that command buffer keeps it,
++//! and the stand-in elsewhere.
+ //!
+ //! The device's one lock over its pools ([`SetPools`]) orders what Vulkan synchronizes on a pool:
+ //! a pool's making and its sets' allocation, a run's take and give-back, and a pool's destruction,
+@@ -74,7 +85,7 @@
+ use crate::counters::{Counters, Gauge};
+ use crate::device::{lock, Core};
+ use crate::error::Error;
+-use ash::vk;
++use ash::vk::{self, Handle};
+ use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
+ use metal2vulkan::pipeline::IN_PLACE_COLORS;
+ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+@@ -160,6 +171,9 @@ struct Pool {
+ pub(crate) struct SetPools {
+     kind: Kind,
+     pools: Mutex<Pools>,
++    /// The raw handle of [`Pools::stand_in`]'s view, 0 where there is none, read without the lock
++    /// ([`SetPools::stand_in`]).
++    stand_in: AtomicU64,
+     /// For the device tests: each call [`Held::bind`] made to write a set of these pools, the set
+     /// and each element it writes in the call's order ([`SetPools::calls`]).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -184,6 +198,117 @@ struct Pools {
+     out: Vec<Pool>,
+     /// The pools no command buffer holds a set of: at most [`FREE_POOLS`].
+     free: Vec<Pool>,
++    /// Set 3's stand-in, made before its first pool and kept until the device's teardown; none
++    /// for set 0's pools, and where the device made none.
++    stand_in: Option<StandIn>,
++}
++
++/// What a binding of set 3 names where the command buffer that holds its set keeps no view for
++/// it: a view of an image of one texel, the device's own, in memory of its own, which no command
++/// writes or moves from the undefined layout. No draw reads it: a draw reads a binding only
++/// where its pass wrote a view of its own there.
++#[derive(Clone, Copy)]
++struct StandIn {
++    image: vk::Image,
++    memory: vk::DeviceMemory,
++    view: vk::ImageView,
++}
++
++impl StandIn {
++    /// Err: [`Error::Vulkan`] where the device makes none; nothing is left made.
++    fn new(core: &Core) -> Result<StandIn, Error> {
++        let device = &core.device;
++        let format = vk::Format::R8G8B8A8_UNORM;
++        let info = vk::ImageCreateInfo::default()
++            .image_type(vk::ImageType::TYPE_2D)
++            .format(format)
++            .extent(vk::Extent3D {
++                width: 1,
++                height: 1,
++                depth: 1,
++            })
++            .mip_levels(1)
++            .array_layers(1)
++            .samples(vk::SampleCountFlags::TYPE_1)
++            .tiling(vk::ImageTiling::OPTIMAL)
++            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::INPUT_ATTACHMENT)
++            .sharing_mode(vk::SharingMode::EXCLUSIVE)
++            .initial_layout(vk::ImageLayout::UNDEFINED);
++        // SAFETY: the device is live, and makes such an image, as it makes a render target's.
++        let image =
++            unsafe { device.create_image(&info, None) }.map_err(Error::vulkan("vkCreateImage"))?;
++        // SAFETY: the image is the device's.
++        let needs = unsafe { device.get_image_memory_requirements(image) };
++        let private = core.memory_type(crate::memory::MemoryClass::Private);
++        let memory_type = match needs.memory_type_bits & (1 << private) {
++            0 => needs.memory_type_bits.trailing_zeros(),
++            _ => private,
++        };
++        let allocate = vk::MemoryAllocateInfo::default()
++            .allocation_size(needs.size)
++            .memory_type_index(memory_type);
++        // SAFETY: the type is one the image's requirements allow.
++        let memory = match unsafe { device.allocate_memory(&allocate, None) } {
++            Ok(memory) => memory,
++            Err(result) => {
++                // SAFETY: nothing uses the image.
++                unsafe { device.destroy_image(image, None) };
++                return Err(Error::Vulkan {
++                    call: "vkAllocateMemory",
++                    result,
++                });
++            }
++        };
++        let range = vk::ImageSubresourceRange {
++            aspect_mask: vk::ImageAspectFlags::COLOR,
++            base_mip_level: 0,
++            level_count: 1,
++            base_array_layer: 0,
++            layer_count: 1,
++        };
++        let view = vk::ImageViewCreateInfo::default()
++            .image(image)
++            .view_type(vk::ImageViewType::TYPE_2D)
++            .format(format)
++            .subresource_range(range);
++        // SAFETY: the memory holds the image's size, in a type its requirements allow; the view
++        // is of the bound image's one level and layer.
++        let made = unsafe {
++            (device.bind_image_memory(image, memory, 0))
++                .map_err(Error::vulkan("vkBindImageMemory"))
++                .and_then(|()| {
++                    (device.create_image_view(&view, None))
++                        .map_err(Error::vulkan("vkCreateImageView"))
++                })
++        };
++        match made {
++            Ok(view) => Ok(StandIn {
++                image,
++                memory,
++                view,
++            }),
++            Err(error) => {
++                // SAFETY: nothing uses the image or its memory.
++                unsafe {
++                    device.destroy_image(image, None);
++                    device.free_memory(memory, None);
++                }
++                Err(error)
++            }
++        }
++    }
++
++    /// # Safety
++    ///
++    /// No set that names its view is used again.
++    unsafe fn destroy(self, device: &ash::Device) {
++        // SAFETY: the caller's contract.
++        unsafe {
++            device.destroy_image_view(self.view, None);
++            device.destroy_image(self.image, None);
++            device.free_memory(self.memory, None);
++        }
++    }
+ }
+ 
+ /// Sets of one pool a command buffer took: the pool's sets, and how many of them.
+@@ -194,8 +319,9 @@ struct Taken {
+ 
+ /// One set of a pool, and the bindings of set 0 its last write left naming a buffer
+ /// ([`Held::bind`]), bit `b` for binding `b`: the next write of the set nulls each of them it does
+-/// not write. A set of set 3 keeps 0: its bindings are partially bound, so a descriptor its draws
+-/// do not read names nothing they use, and its writes leave the others as they are. Only the
++/// not write. A set of set 3 keeps those its last write named a view at, bit `c` for colour `c`:
++/// the next write of the set gives each of them it does not write the stand-in ([`StandIn`],
++/// `crate::render_encoder`'s `inputs_written`). Only the
+ /// command buffer that holds the set reads or writes the bindings, and a set passes from one
+ /// command buffer to the next under the pools' lock, so a relaxed access sees the last holder's.
+ struct Pooled {
+@@ -225,18 +351,34 @@ impl SetPools {
+         SetPools {
+             kind,
+             pools: Mutex::new(Pools::default()),
++            stand_in: AtomicU64::new(0),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             calls: Mutex::new(Vec::new()),
+         }
+     }
+ 
+     /// For the device tests: each call [`Held::bind`] made to write a set of these pools, the set
+-    /// and each element it writes in the call's order.
++    /// and each element it writes in the call's order; for set 3's pools, each write of a pass's
++    /// set ([`SetPools::wrote_inputs`]).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fn calls(&self) -> Vec<Call> {
+         lock(&self.calls).clone()
+     }
+ 
++    /// For the device tests: a pass wrote `set` of these pools, set 3's, a view of its own at each
++    /// binding of `views` and then the stand-in at each of `nulls`, one bit a binding, which the
++    /// call's elements name as a null ([`Written`]); a write of neither is recorded too.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn wrote_inputs(&self, set: vk::DescriptorSet, views: u8, nulls: u8) {
++        let written = |bits: u8, null: bool| {
++            (0..u8::BITS)
++                .filter(move |binding| bits & 1 << binding != 0)
++                .map(move |binding| (binding, false, null))
++        };
++        let call = written(views, false).chain(written(nulls, true)).collect();
++        lock(&self.calls).push((set, call));
++    }
++
+     /// A run of at most `want` sets, from the pool the device hands out from: its sets from
+     /// `.1` on, `.2` of them, at least one. Where that pool's every set is handed out, the next
+     /// is a free one, else a new one.
+@@ -252,7 +394,20 @@ impl SetPools {
+         {
+             let next = match pools.free.pop() {
+                 Some(pool) => pool,
+-                None => make(core, self.kind)?,
++                None => {
++                    // Set 3's stand-in, before its first pool. Where the device makes none, its
++                    // sets' bindings stay as their last writes left them.
++                    if matches!(self.kind, Kind::Inputs) && pools.stand_in.is_none() {
++                        pools.stand_in = StandIn::new(core).ok();
++                        let view = pools.stand_in.map_or(0, |stand_in| stand_in.view.as_raw());
++                        self.stand_in.store(view, Relaxed);
++                    }
++                    make(
++                        core,
++                        self.kind,
++                        pools.stand_in.map(|stand_in| stand_in.view),
++                    )?
++                }
+             };
+             // A pool whose every set is handed out has some held: one whose last set came back
+             // started again at its first.
+@@ -313,7 +468,7 @@ impl SetPools {
+         }
+     }
+ 
+-    /// At the device's teardown, once it is idle: destroys every pool.
++    /// At the device's teardown, once it is idle: destroys every pool, and then set 3's stand-in.
+     pub(crate) fn destroy(&mut self, device: &ash::Device, counters: &Counters) {
+         let pools = self.pools.get_mut().unwrap_or_else(PoisonError::into_inner);
+         let all = (pools.current.take().into_iter())
+@@ -324,13 +479,26 @@ impl SetPools {
+             unsafe { device.destroy_descriptor_pool(pool.pool, None) };
+             counters.fall(self.kind.gauge());
+         }
++        self.stand_in.store(0, Relaxed);
++        if let Some(stand_in) = pools.stand_in.take() {
++            // SAFETY: the device is idle, and every set that named the view went with its pool.
++            unsafe { stand_in.destroy(device) };
++        }
++    }
++
++    /// Set 3's stand-in view ([`StandIn`]), which a write gives each binding its set's last write
++    /// named a view at and it does not write; the null handle before the kind's first pool, for
++    /// set 0's pools, and where the device made none.
++    pub(crate) fn stand_in(&self) -> vk::ImageView {
++        vk::ImageView::from_raw(self.stand_in.load(Relaxed))
+     }
+ }
+ 
+-/// A new pool of `kind`, its [`POOL_SETS`] sets allocated, none handed out.
++/// A new pool of `kind`, its [`POOL_SETS`] sets allocated, none handed out; each binding of each
++/// set names `stand_in`, where there is one (set 3's, [`StandIn`]).
+ ///
+ /// Err: [`Error::Vulkan`] where the device makes none.
+-fn make(core: &Core, kind: Kind) -> Result<Pool, Error> {
++fn make(core: &Core, kind: Kind, stand_in: Option<vk::ImageView>) -> Result<Pool, Error> {
+     let (types, count, layout) = kind.of(core);
+     let mut sizes = [vk::DescriptorPoolSize::default(); 2];
+     for (size, &ty) in sizes.iter_mut().zip(types) {
+@@ -353,6 +521,24 @@ fn make(core: &Core, kind: Kind) -> Result<Pool, Error> {
+     match unsafe { core.device.allocate_descriptor_sets(&info) } {
+         Ok(sets) => {
+             core.counters.rise(kind.gauge());
++            if let Some(view) = stand_in {
++                let info = [vk::DescriptorImageInfo::default()
++                    .image_view(view)
++                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
++                let writes: Vec<_> = (sets.iter())
++                    .flat_map(|&set| (0..count).map(move |binding| (set, binding)))
++                    .map(|(set, binding)| {
++                        vk::WriteDescriptorSet::default()
++                            .dst_set(set)
++                            .dst_binding(binding)
++                            .descriptor_type(types[0])
++                            .image_info(&info)
++                    })
++                    .collect();
++                // SAFETY: the sets are new, under the pools' lock, each of `count` bindings of
++                // the kind's one type; the view lives until the pools' teardown.
++                unsafe { core.device.update_descriptor_sets(&writes, &[]) };
++            }
+             let sets = sets.into_iter().map(|set| Pooled {
+                 set,
+                 named: AtomicU64::new(0),
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 86ffa014fe30070d63060be0ee20f3265631e42e..e052cf3e80c3079fc8add8e6f324f86c2a7ebb86 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -2422,12 +2422,16 @@ impl Building {
+ 
+     /// The next set of set 3, the input attachments, of the command buffer's runs from the
+     /// device's pools (`crate::bound`), which it keeps until it retires: no pending work names it.
+-    /// Its bindings are partially bound, so those its pass does not write name nothing its draws
+-    /// use, and no binding of it is nulled.
++    /// With it, the bindings its last write, an earlier command buffer's, left naming a view, one
++    /// bit a colour (`crate::bound`'s `Pooled::named`): its pass's write gives those of them it
++    /// does not write the device's stand-in, and leaves there the bindings it names a view at.
+     ///
+     /// Err: [`Error::Vulkan`] where the device makes no pool.
+-    pub(crate) fn input_set(&mut self, core: &Core) -> Result<vk::DescriptorSet, Error> {
+-        (self.gpu.input_sets.take(core, &core.input_sets)).map(|(set, _)| set)
++    pub(crate) fn input_set(
++        &mut self,
++        core: &Core,
++    ) -> Result<(vk::DescriptorSet, &std::sync::atomic::AtomicU64), Error> {
++        self.gpu.input_sets.take(core, &core.input_sets)
+     }
+ 
+     /// Takes recycled render binding tables if a prior render pass returned them, else allocates
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index a00bf1d538670531ee82e478055cc11d67290dcb..c14b5f9f53f87e7807c54316d158c11715e68e18 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3709,6 +3709,14 @@ impl RenderCommandEncoder {
+     /// (`crate::transient`). A draw that reads a colour the set lacks takes a new set, as the
+     /// command buffer may have bound this one.
+     ///
++    /// A set taken again still names, at the bindings this write leaves, the views an earlier
++    /// command buffer wrote there, of textures that one kept and that may be freed since. A draw
++    /// whose function names such a binding and reads another texture (its pushed word's bit 31
++    /// clear, `metal2vulkan::pipeline::IN_PLACE`) binds the set all the same, and whether the GPU
++    /// then touches the binding is the driver's: so the write gives each of them the device's
++    /// stand-in, after its views (`crate::bound`'s `StandIn`, `Pooled::named`), which is in
++    /// ordinary memory and commits none of a target.
++    ///
+     /// Err: [`Error::Vulkan`] where the device makes no pool for set 3.
+     fn inputs_written(&mut self, read: u8) -> Result<(), Error> {
+         let core = &*self.core;
+@@ -3718,7 +3726,6 @@ impl RenderCommandEncoder {
+         }
+         let building = (self.building.as_deref_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+-        let set = building.input_set(core)?;
+         let wanted = written | read;
+         // Binding `c` the view of colour `c` (including second planes below `IN_PLACE_COLORS`)
+         // where the pass renders it as its own input, in the layout it renders it in; the
+@@ -3735,8 +3742,23 @@ impl RenderCommandEncoder {
+                     ))
+                 })
+         };
++        // The bindings this write names a view at, which the set keeps for its next write; and
++        // those its last write named one at and this one does not.
++        let naming = inputs().fold(0u8, |bits, (color, _)| bits | 1 << color);
++        let (set, left) = {
++            let (set, named) = building.input_set(core)?;
++            let before = named.swap(u64::from(naming), Relaxed) as u8;
++            (set, before & !naming)
++        };
++        let stand_in = core.input_sets.stand_in();
++        let left = match stand_in == vk::ImageView::null() {
++            true => 0,
++            false => left,
++        };
++        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++        core.input_sets.wrote_inputs(set, naming, left);
+         let views = inputs().map(|(color, t)| (color, t.attachment.view, t.layout));
+-        with_input_writes(set, views, |writes| {
++        with_input_writes(set, views, (left, stand_in), |writes| {
+             let images = inputs().filter_map(|(_, t)| t.texture.uncommitted());
+             crate::texture::committing(images, || {
+                 // SAFETY: the set is the command buffer's, which no pending work names and nothing
+@@ -8307,19 +8329,22 @@ mod offset_tests;
+ mod input_write_tests;
+ 
+ /// The single set-3 update of a pass: at most the ABI's input colour slots, with holes left
+-/// unwritten. Both descriptor arrays live through `write`, without temporary heap storage.
++/// unwritten, and after the views the stand-in `left.1` at each binding of `left.0`, one bit a
++/// binding, none of them one of `views`' (`crate::bound`'s `StandIn`). Both descriptor arrays
++/// live through `write`, without temporary heap storage.
+ fn with_input_writes(
+     set: vk::DescriptorSet,
+-    mut views: impl Iterator<Item = (u32, vk::ImageView, vk::ImageLayout)>,
++    views: impl Iterator<Item = (u32, vk::ImageView, vk::ImageLayout)>,
++    left: (u8, vk::ImageView),
+     write: impl FnOnce(&[vk::WriteDescriptorSet<'_>]),
+ ) {
+-    let Some(first) = views.next() else {
+-        write(&[]);
+-        return;
+-    };
++    // No draw reads the stand-in, so nothing reads its layout: one an input attachment takes.
++    let nulls = (0..IN_PLACE_COLORS)
++        .filter(|color| left.0 & 1 << color != 0)
++        .map(|color| (color, left.1, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
+     let mut infos = [(0, [vk::DescriptorImageInfo::default()]); IN_PLACE_COLORS as usize];
+     let mut count = 0;
+-    for (at, (color, view, layout)) in std::iter::once(first).chain(views).enumerate() {
++    for (at, (color, view, layout)) in (views.chain(nulls).enumerate()).take(infos.len()) {
+         infos[at] = (
+             color,
+             [vk::DescriptorImageInfo::default()
+diff --git a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+index fdd73c56da0a7675e5a813f6288fc71a6a3f3774..b3a23f2995cdebe3054c22235b25c9e083c4b132 100644
+--- a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
++++ b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+@@ -218,6 +218,121 @@ mod on_device {
+         });
+     }
+ 
++    /// A set of set 3 a command buffer takes again names no texture of the one that held it
++    /// before. The first command buffer's pass reads its target in place, so its second set names
++    /// the target's view at binding 0; it retires, and the target goes. The second command buffer
++    /// takes the same two sets for two passes whose draws name the binding and read another
++    /// texture: the write of the set that named the target gives binding 0 the device's stand-in
++    /// (`crate::bound`), and names nothing else; the set that named nothing is written nothing.
++    /// So no draw binds a set that names a view its command buffer does not keep, whichever
++    /// bindings the driver reads of those a function names. Each such pass's texels are the other
++    /// texture's blue. Without set 3 (a device with the feedback loop) nothing is written at all.
++    #[test]
++    fn every_device_takes_the_input_an_earlier_command_buffer_left_out_of_its_set() {
++        let Some(library) = examples() else {
++            return;
++        };
++        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
++        let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
++        each_device(Label::InputsNulled, |name, _, device| {
++            (device.grant_indices(IndexClass::Texture, 4096, 4))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let plain = state(name, &device, &plain);
++            let reading = state(name, &device, &own);
++            let mut buffers = Buffers::new(&device);
++            let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
++            let positions = buffers.of(&device, &floats(&[whole; 3].concat()));
++            let colors: Vec<f32> = [[0.0; 4], BLUE, [0.0, 1.0, 0.0, 0.0]]
++                .iter()
++                .flat_map(|c| [*c; 3].concat())
++                .collect();
++            let colors = buffers.of(&device, &floats(&colors));
++            let queue = device.new_command_queue(4).expect("a queue");
++            let other = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
++            let first = readable(&device, PixelFormat::RGBA8Unorm, 1, 4097);
++            let later =
++                [4098, 4099].map(|index| readable(&device, PixelFormat::RGBA8Unorm, 1, index));
++            let reads = device.core().render_pass_inputs && first.takes_input();
++            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
++            let mut pass = RenderPassDescriptor::default();
++            let c = &mut pass.color_attachments[0];
++            c.load_action = LoadAction::Clear;
++            c.store_action = StoreAction::Store;
++            // The other texture's blue, then the first target: the other's blue plus none, read
++            // through a set that names nothing, then each pixel read in place plus green, through
++            // a second set, which names the target.
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            pass.color_attachments[0].texture = Some(other.clone());
++            let mut encoder = (command_buffer.render_command_encoder(&pass))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
++            draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
++            draw(encoder.set_render_pipeline_state(&plain));
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++            encoder.end_encoding();
++            pass.color_attachments[0].texture = Some(first.clone());
++            let mut encoder = (command_buffer.render_command_encoder(&pass))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
++            draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
++            draw(encoder.set_render_pipeline_state(&reading));
++            draw(encoder.set_fragment_texture(Some(&other), 0));
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++            draw(encoder.set_fragment_texture(Some(&first), 0));
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
++            encoder.end_encoding();
++            run(name, &command_buffer);
++            let texels = READ_PLUS_GREEN.repeat((SIDE * SIDE) as usize);
++            assert_eq!(read(&first, 4), texels, "{name}: the first target");
++            // The first target goes: what its command buffer's sets name of it is of no texture.
++            drop((command_buffer, first));
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            for target in &later {
++                pass.color_attachments[0].texture = Some(target.clone());
++                let mut encoder = (command_buffer.render_command_encoder(&pass))
++                    .unwrap_or_else(|error| panic!("{name}: {error}"));
++                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
++                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
++                draw(encoder.set_render_pipeline_state(&reading));
++                draw(encoder.set_fragment_texture(Some(&other), 0));
++                draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                assert_eq!(
++                    encoder.inputs_written_for_test(),
++                    0,
++                    "{name}: reads another"
++                );
++                encoder.end_encoding();
++            }
++            run(name, &command_buffer);
++            let blue = [0, 0, 255, 255].repeat((SIDE * SIDE) as usize);
++            for target in &later {
++                assert_eq!(read(target, 4), blue, "{name}: a later target");
++            }
++            // Each write of a set 3: its set, and each binding it writes, a view of the pass's
++            // or the stand-in, which the record names as a null.
++            let calls = device.core().input_sets.calls();
++            let written: Vec<_> = calls.iter().map(|(_, written)| written.clone()).collect();
++            match reads {
++                true => {
++                    let named = vec![(0, false, false)];
++                    let stand_in = device.core().input_sets.stand_in();
++                    assert_ne!(stand_in, ash::vk::ImageView::null(), "{name}: a stand-in");
++                    let nulled = vec![(0, false, true)];
++                    assert_eq!(
++                        written,
++                        [vec![], named, vec![], nulled],
++                        "{name}: the writes of the two sets, by each command buffer"
++                    );
++                    let sets: Vec<_> = calls.iter().map(|(set, _)| *set).collect();
++                    assert_ne!(sets[0], sets[1], "{name}: two sets");
++                    assert_eq!(sets[..2], sets[2..], "{name}: the same sets again");
++                }
++                false => assert!(written.is_empty(), "{name}: no set 3"),
++            }
++            println!("inputs_nulled: {name}: set 3 {reads}");
++        });
++    }
++
+     /// A pass of two `RGBA8Unorm` colours of one sample: colour 0 a render target whose image
+     /// takes the input attachment usage where the device's query gives it, colour 1 a texture over
+     /// a Shared buffer laid in place as a linear image whose linear query refuses that usage (the
+diff --git a/crates/metal2vulkan-runtime/src/tests/input_writes.rs b/crates/metal2vulkan-runtime/src/tests/input_writes.rs
+index 889a89eecf9b4d4798759ae0d4d7930cee65b4f3..8cb190904c8342cf18c871194a3f46718a0846f2 100644
+--- a/crates/metal2vulkan-runtime/src/tests/input_writes.rs
++++ b/crates/metal2vulkan-runtime/src/tests/input_writes.rs
+@@ -26,7 +26,7 @@ fn input_updates_keep_sparse_bindings_and_live_image_infos() {
+                 )
+             });
+         let mut calls = 0;
+-        with_input_writes(set, views, |writes| {
++        with_input_writes(set, views, (0, vk::ImageView::null()), |writes| {
+             calls += 1;
+             assert_eq!(writes.len(), mask.count_ones() as usize);
+             let mut found = 0;
+@@ -58,3 +58,54 @@ fn input_updates_keep_sparse_bindings_and_live_image_infos() {
+         assert_eq!(calls, 1);
+     }
+ }
++
++#[test]
++fn input_updates_give_the_bindings_left_the_stand_in_after_their_views() {
++    let set = vk::DescriptorSet::from_raw(71);
++    let stand_in = vk::ImageView::from_raw(7);
++    let all = (1u8 << IN_PLACE_COLORS) - 1;
++    // Each pair of bindings a write names a view at and bindings the set's last write left: the
++    // views go first, each in its binding's order, then the stand-in at each binding left.
++    for mask in 0..=all {
++        for left in (0..=all).filter(|left| left & mask == 0) {
++            let views = (0..IN_PLACE_COLORS)
++                .filter(|color| mask & (1 << color) != 0)
++                .map(|color| {
++                    let view = vk::ImageView::from_raw(100 + u64::from(color));
++                    (color, view, vk::ImageLayout::GENERAL)
++                });
++            let mut calls = 0;
++            with_input_writes(set, views, (left, stand_in), |writes| {
++                calls += 1;
++                let named = mask.count_ones() as usize;
++                assert_eq!(writes.len(), named + left.count_ones() as usize);
++                let (mut viewed, mut nulled) = (0u8, 0u8);
++                for (at, write) in writes.iter().enumerate() {
++                    assert_eq!(write.dst_set, set);
++                    assert_eq!(write.descriptor_count, 1);
++                    assert_eq!(
++                        write.descriptor_type.as_raw(),
++                        vk::DescriptorType::INPUT_ATTACHMENT.as_raw()
++                    );
++                    let color = write.dst_binding;
++                    assert!(color < IN_PLACE_COLORS);
++                    // SAFETY: as above: each write's image info lives until this returns.
++                    let info = unsafe { &*write.p_image_info };
++                    if at < named {
++                        assert_eq!(info.image_view.as_raw(), 100 + u64::from(color));
++                        viewed |= 1 << color;
++                    } else {
++                        assert_eq!(info.image_view, stand_in);
++                        assert_eq!(
++                            info.image_layout.as_raw(),
++                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw()
++                        );
++                        nulled |= 1 << color;
++                    }
++                }
++                assert_eq!((viewed, nulled), (mask, left));
++            });
++            assert_eq!(calls, 1);
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index c2dfb4c2c9158f52e761b4cbed70e6e128ab16f2..adbebfc0ea24819e336be4e1cc3477fa173c0d8f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -708,6 +708,7 @@ labels! {
+     InputsAsTheyAre = "inputs_as_they_are",
+     InputsAtOffset = "inputs_at_offset",
+     InputsWritten = "inputs_written",
++    InputsNulled = "inputs_nulled",
+     InPlaceReadsBlended = "in_place_reads_blended",
+     InPlaceReadsBeyond = "in_place_reads_beyond",
+     InPlaceViews = "in_place_views",

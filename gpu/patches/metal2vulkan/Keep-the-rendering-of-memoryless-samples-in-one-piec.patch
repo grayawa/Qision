@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:39:01 +0800
+Subject: [PATCH] Keep the rendering of memoryless samples in one piece
+
+A pass's first barrier leaves its vertex stages out where only textures were
+written before it, no image of it moves and it counts no visibility result.
+A draw whose vertex stages may read what was written then ends the rendering
+for a barrier of its own. In a pass that resolves out of Memoryless samples
+that stores every sample and loads it again, and gives the attachments real
+memory: on an Adreno 840 a pass of two layers of 2016 x 1712 at 4 samples
+with a depth takes 8.5 ms instead of 3.0.
+
+Such a pass now gives its first barrier to every stage, as one with an image
+to move does. Its vertex work waits for the commands before the pass, which
+costs little beside that.
+
+It showed when a pass stopped resolving its depth: the depth's resolve
+texture always moved, so the barrier had reached every stage.
+
+The test draws in a pass after one its vertex function reads, out of
+Memoryless and out of Private samples, and counts the renderings ended.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     | 12 ++-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
+ .../src/tests/vertex_waits.rs                 | 80 +++++++++++++++++++
+ 3 files changed, 90 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 2b436a0cec722690e6a4f3d5355ae54411278c3f..a54ae5d8e272bc8110751d7bea37106d023ea9a2 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -20,7 +20,8 @@
+ //! layout renders in it. It pays the barrier an earlier encoder owed, and the hazard sets start
+ //! again. Where no image moves and the earlier commands wrote textures alone, it reaches the pass's
+ //! fragments alone, so its vertex work runs while theirs does, and a draw whose vertex stages read
+-//! one of those textures records one that reaches them (`crate::unseen`). A pass that opens its
++//! one of those textures records one that reaches them (`crate::unseen`), but in a pass that resolves
++//! out of samples no memory holds: ending its rendering would store them all. A pass that opens its
+ //! segment's command buffer with no attachment to move records none: every earlier command is in a
+ //! command buffer whose end barrier orders it before every later command (`record::end`). Its
+ //! second, after `vkCmdEndRendering`, moves those attachments home and makes the pass's writes
+@@ -1784,8 +1785,13 @@ fn begin(
+     // Its first barrier may reach its fragments alone (`crate::unseen`), but where it moves an
+     // image or a load of its own draws before them, or where it counts visibility results: a draw
+     // whose vertex stages read what such a barrier left out ends the rendering, which no query
+-    // crosses.
+-    let narrow = away.is_empty() && !planes_in && visibility.is_none();
++    // crosses. Nor where it resolves out of `Memoryless` samples it may leave out of memory
++    // (`crate::pass::discardable`): such a draw would have every sample stored and loaded again, which
++    // costs more than the vertex stages' wait.
++    let narrow = away.is_empty()
++        && !planes_in
++        && visibility.is_none()
++        && (!pass.resolving || pass.discard.is_empty());
+     let (command, reach) = building.pass_command(narrow)?;
+     // Set 2, which the load reads, bound before anything is marked or moved: nothing after fails.
+     if planes_in {
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 46627aaeaf4248267e3917df7471af5575846047..d169a53b697efee59e338653605064aa5d440089 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -1219,6 +1219,7 @@ labels! {
+     VertexWaitsHeap = "vertex_waits_heap",
+     VertexWaitsPlanes = "vertex_waits_planes",
+     VertexWaitsResolve = "vertex_waits_resolve",
++    VertexWaitsSamples = "vertex_waits_samples",
+     ViewLoopReads = "view_loop_reads",
+     ViewRetention = "view_retention",
+     ViewStorage = "view_storage",
+diff --git a/crates/metal2vulkan-runtime/src/tests/vertex_waits.rs b/crates/metal2vulkan-runtime/src/tests/vertex_waits.rs
+index e38c208df7d8512978faa0e97b734b9c742b3f00..2ad4d29cf7d7b744b6de44d2f1f8e60ffadb4b5d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/vertex_waits.rs
++++ b/crates/metal2vulkan-runtime/src/tests/vertex_waits.rs
+@@ -5,6 +5,9 @@
+ //! renderings, and the draw reads what the pass rendered; a draw that reads no such texture has
+ //! none.
+ //!
++//! A pass that resolves out of `Memoryless` samples has the barrier at its start instead: its
++//! rendering ended in the middle would store every sample and load it again.
++//!
+ //! A texture placed in a heap is known by name as another is, and a draw whose vertex function
+ //! reads a placement that shares its memory with another waits too.
+ //!
+@@ -419,3 +422,80 @@ fn every_device_orders_a_resolve_s_copy_into_a_buffer_before_a_vertex_function()
+         }
+     });
+ }
++
++/// A pass of 4 samples whose second draw reads through its vertex function what the pass before it
++/// rendered: out of `Memoryless` samples in one rendering, so the samples are not stored, and out of
++/// `Private` ones, stored in any case, with the rendering ended for the second draw where the passes
++/// render at home. Both draw the same.
++#[test]
++fn every_device_ends_no_rendering_of_memoryless_samples_for_a_vertex_function() {
++    let Some(library) = library(&fixtures_dir().join("examples/icb_direct_arguments.ll")) else {
++        return;
++    };
++    let function = |name| {
++        StageSource::Function(FunctionDescriptor::new(
++            library.function(name).expect("the function"),
++        ))
++    };
++    let format = PixelFormat::RGBA8Unorm;
++    let mut d = RenderPipelineDescriptor::new(function("texture_vertex"));
++    d.fragment = Some(function("plain_fragment"));
++    d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
++    d.raster_sample_count = 4;
++    each_device(Label::VertexWaitsSamples, |name, _, device| {
++        (device.grant_indices(IndexClass::Texture, 4096, 8))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++        let reading = state(name, &device, &d);
++        let [first, other, target] = [0, 1, 2].map(|i| readable(&device, format, 1, 4096 + i));
++        let queue = device.new_command_queue(4).expect("a queue");
++        let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
++        let clear = |command_buffer: &CommandBuffer, texture: &Texture, red: f64| {
++            let mut cleared = pass(texture, None);
++            cleared.color_attachments[0].clear_color = ClearColor::new(red, 0.0, 0.0, 1.0);
++            (command_buffer.render_command_encoder(&cleared))
++                .unwrap_or_else(|error| panic!("{name}: {error}"))
++                .end_encoding();
++        };
++        // In a command buffer apart: nothing waits for it later, and every texture is at home.
++        let apart = queue.command_buffer().expect("a command buffer");
++        clear(&apart, &other, 0.0);
++        clear(&apart, &target, 0.0);
++        run(name, &apart);
++        let counters = device.counters();
++        for storage in [StorageMode::Memoryless, StorageMode::Private] {
++            let mut samples =
++                TextureDescriptor::new(TextureType::Type2DMultisample, format, SIDE, SIDE);
++            samples.sample_count = 4;
++            samples.usage = TextureUsage::RENDER_TARGET;
++            samples.storage_mode = storage;
++            let samples = (device.new_texture_for_views(&samples))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            settled(&device);
++            let before = counters.metrics();
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            clear(&command_buffer, &first, 1.0);
++            let mut resolving = pass(&samples, None);
++            let color = &mut resolving.color_attachments[0];
++            color.store_action = StoreAction::MultisampleResolve;
++            color.resolve_texture = Some(target.clone());
++            let mut encoder = (command_buffer.render_command_encoder(&resolving))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            ok(encoder.set_render_pipeline_state(&reading));
++            for source in [&other, &first] {
++                ok(encoder.set_vertex_texture(Some(source), 0));
++                ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++            }
++            encoder.end_encoding();
++            run(name, &command_buffer);
++            let after = counters.metrics();
++            let red = [255u8, 0, 0, 255].repeat((SIDE * SIDE) as usize);
++            assert!(read(&target, 4) == red, "{name}: {storage:?}: the texels");
++            let ends = storage == StorageMode::Private && target.renders_at_home();
++            assert_eq!(
++                after.rendering_interrupts - before.rendering_interrupts,
++                u64::from(ends),
++                "{name}: {storage:?}: renderings ended for the second draw"
++            );
++        }
++    });
++}

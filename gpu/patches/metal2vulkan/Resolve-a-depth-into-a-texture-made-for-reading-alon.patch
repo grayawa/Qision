@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:28:59 +0800
+Subject: [PATCH] Resolve a depth into a texture made for reading alone
+
+Metal resolves into a texture of any usage. A one-sample colour texture took
+the attachment usage for that, a depth or stencil one did not, so a pass that
+resolves its depth into a texture of ShaderRead and ShaderWrite usage was
+refused whole (RenderPassKind::ResolveUsage). visionOS makes one so while an
+environment is open: a 4-sample Depth16Unorm into a one-slice array. Such a
+texture's image takes the depth and stencil attachment usage now, where its
+format and the device's image query hold it.
+
+Metal on an M6 resolves a 4-sample Depth32Float and Depth16Unorm into
+textures of both usages; the test resolves the same.
+
+Upstream-Status: Pending
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         | 11 ++--
+ crates/metal2vulkan-runtime/src/error.rs      |  7 ++-
+ crates/metal2vulkan-runtime/src/pass.rs       |  2 +-
+ .../metal2vulkan-runtime/src/tests/resolve.rs | 63 +++++++++++--------
+ crates/metal2vulkan-runtime/src/texture.rs    | 41 +++++++-----
+ 5 files changed, 73 insertions(+), 51 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index c64d56e889f9af50d3151143e5f49b2423ca8939..263eaa3ebb556559539b50c9b4dde1ce9cbc1e17 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7152,7 +7152,7 @@ cache is answered compile-required on both.
+   attachment" (Vulkan's multisample resolve operations; measured on every venue counted where a
+   buffer ends at the texture's last texel and its rows are padded). A resolve into a texture made
+   without `RenderTarget` usage whose image has no attachment usage and that has no resolve image
+-  is a known gap (`RenderPassKind::ResolveUsage`): a depth or stencil texture, a colour texture of
++  is a known gap (`RenderPassKind::ResolveUsage`): a texture of
+   another type or of a format the device's optimal image does not render, a texture in place over
+   a dma-buf's import, and a view whose format is unavailable for rendering into the resolve
+   image. Refused as Metal refuses it: a resolving action with no resolve texture (`Refusal::ResolveTexture`, also
+@@ -8061,12 +8061,13 @@ cache is answered compile-required on both.
+   image Vulkan's average would read in its own encoding; or of a depth and a stencil attachment into two views), a resolve into a texture made
+   without `RenderTarget` usage whose image has no attachment usage (`ResolveUsage`: Metal
+   resolves into a texture of any usage; Vulkan only into a view with the attachment usage,
+-  `VUID-VkRenderingInfo-colorAttachmentCount-09476`, which a one-sample colour texture of an
+-  optimal image takes where its format renders, and a texture's linear image in place over a
++  `VUID-VkRenderingInfo-colorAttachmentCount-09476`, which a one-sample texture of an
++  optimal image takes where its format renders (a depth or stencil one its depth and stencil
++  usage), and a texture's linear image in place over a
+   buffer of the runtime's own memory where the device's linear tiling renders its format (where
+   it does not, or where its backing reaches past its own rows or its buffer, the pass resolves
+-  into the texture's resolve image and copies it into the buffer, above), and a depth or stencil
+-  texture does not, nor a texture in place over a dma-buf's import, nor a view whose format
++  into the texture's resolve image and copies it into the buffer, above), and a texture in place
++  over a dma-buf's import does not, nor a view whose format
+   cannot render into the resolve image. The usage grows a 1920 x 1080 `RGBA8Unorm`
+   optimal image of one level 1.0056 times on the Radeon 780M and changes no linear image's layout,
+   `RenderPassKind::ResolveUsage` has the measures),
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index b0292d6f71441e2fd76219aa30a82c6e50a339a8..f1c409f5579b25207c7d7217a67e5ef9a5907129 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -2522,7 +2522,7 @@ pub enum RenderPassKind {
+     /// over a Shared buffer, its rows 2,400 and 2,560 bytes apart, whose buffer then read the
+     /// resolved texels and kept every byte past them. Vulkan resolves only into a view with the
+     /// attachment usage (VUID-VkRenderingInfo-colorAttachmentCount-09476), so every one-sample
+-    /// colour texture of an optimal image, 2D, a 2D array, a cube or a cube array, takes that usage
++    /// texture of an optimal image, 2D, a 2D array, a cube or a cube array, takes that usage
+     /// on every device where its format renders, whatever Metal's usage. It grows memory on RADV:
+     /// of optimal `RGBA8Unorm`, `BGRA8Unorm_sRGB`, `RGBA16Float`, `R32Float` and `RG11B10Float`
+     /// images of 256 x 256 and 1920 x 1080, one level and a full chain, with `ShaderRead` and
+@@ -2538,8 +2538,9 @@ pub enum RenderPassKind {
+     /// 550, the RX 7900 XTX, the Iris Xe, the RTX 3090 (where its query makes the image) and
+     /// llvmpipe, so no texture leaves its place for it; the linear tiling features of the RTX 3090
+     /// and of KosmicKrisp hold the attachment for none of them, so there no such texture takes it.
+-    /// No depth format was measured, so a depth or stencil texture takes no attachment usage for a
+-    /// resolve alone.
++    /// A one-sample depth or stencil texture takes the depth and stencil attachment usage so: Metal
++    /// resolves a 4-sample `Depth32Float` and `Depth16Unorm` into slice 1 of an array of either
++    /// usage (an M6, macOS 27.2). What the usage adds to the size of its image is not measured.
+     ResolveUsage,
+     /// A depth or stencil resolve the device's resolve modes do not offer
+     /// (`VkPhysicalDeviceDepthStencilResolveProperties`): a depth attachment's `Min` or `Max`
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index a40e2156637994b7cfc95af83ee9a180cf7cd097..83d69b91db14c0d7f34c704212488635feaf43d5 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -272,7 +272,7 @@ pub struct RenderPassColorAttachmentDescriptor {
+     /// default, and read only where the store action resolves, as Metal reads it. It takes the
+     /// attachment's pixel format and one sample, and its level the attachment level's width and
+     /// height; another is [`Gap::RenderPass`] of [`RenderPassKind::Resolve`]. Metal resolves into
+-    /// a texture of any usage, and so does the runtime into a colour texture whose format the
++    /// a texture of any usage, and so does the runtime into a texture whose format the
+     /// device's optimal image renders, into one in place over a buffer whose format the device's
+     /// linear tiling renders, and into one in place over a buffer of the runtime's own memory
+     /// whose linear image does not render, through the texture's resolve image, which the pass's
+diff --git a/crates/metal2vulkan-runtime/src/tests/resolve.rs b/crates/metal2vulkan-runtime/src/tests/resolve.rs
+index 9d2b6c02c2f0ee3ddce8139011b4065a3a977814..202d04d65e26e879d03579f241f602ce70d3c414 100644
+--- a/crates/metal2vulkan-runtime/src/tests/resolve.rs
++++ b/crates/metal2vulkan-runtime/src/tests/resolve.rs
+@@ -34,8 +34,9 @@
+ //!   keeps the bytes past each row's texels; a pass after it in the same command buffer reads the
+ //!   clear through the texture; a second resolve into it makes no image and no allocation; a pass
+ //!   of a smaller area copies its render area alone, the texels past it untouched; in place, a view
+-//!   of the texture of its format resolves as the texture does. A depth
+-//!   resolve into a `Depth32Float` texture of `ShaderRead` usage is the gap `ResolveUsage`.
++//!   of the texture of its format resolves as the texture does. A
++//!   4-sample `Depth32Float` and `Depth16Unorm` cleared to 0.2 resolves into an array
++//!   of `ShaderRead` usage, and of `ShaderRead | ShaderWrite`, as on Metal.
+ //! - Under a device cfg, on every device of the cfg's kind, whether it has
+ //!   `shaderStorageImageMultisample` or not: a 4-sample `RGBA8Unorm` texture made for shader
+ //!   reads, shader writes and rendering, as Metal makes one, has no storage usage in its image and
+@@ -733,8 +734,8 @@ mod on_device {
+     /// Probe `resolve_texture_usage.m`'s case, which Metal resolves: a 4-sample
+     /// `BGRA8Unorm_sRGB` attachment cleared to (0.25, 0.5, 0.75, 1) resolves into a one-sample
+     /// Shared texture of `ShaderRead` usage, and of `ShaderRead | ShaderWrite`, whose image took
+-    /// the attachment usage. And the resolve the runtime does not build into a texture of no
+-    /// `RenderTarget` usage: a depth one.
++    /// the attachment usage. So does a 4-sample `Depth32Float` and `Depth16Unorm` cleared to
++    /// 0.2, into an array of the same usages.
+     #[test]
+     fn every_device_resolves_into_a_texture_of_shader_read_usage() {
+         each_device(Label::ResolveUsage, |name, _, device| {
+@@ -771,31 +772,43 @@ mod on_device {
+                 println!("{name}: resolved into a texture of {usage:?}");
+             }
+ 
+-            // A depth resolve into a texture of no `RenderTarget` usage.
++            // A depth into an array of no `RenderTarget` usage: into slice 0, as llvmpipe resolves
++            // a depth into layer 0 whichever layer the resolve attachment's view begins at.
+             let color = four(name, &device, PixelFormat::RGBA8Unorm)
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+-            let depth = four(name, &device, PixelFormat::Depth32Float)
+-                .unwrap_or_else(|error| panic!("{name}: Vulkan requires 4 samples: {error}"));
+-            let into = one(
+-                name,
+-                &device,
+-                PixelFormat::Depth32Float,
++            let usages = [
+                 TextureUsage::SHADER_READ,
+-                StorageMode::Private,
+-                SIDE,
+-            );
+-            let mut p = pass(&color, None);
+-            let z = &mut p.depth_attachment;
+-            z.texture = Some(depth.clone());
+-            z.store_action = StoreAction::MultisampleResolve;
+-            z.resolve_texture = Some(into);
+-            assert_eq!(
+-                refused(&device, &p).map(|e| e.to_string()),
+-                Some(gap(RenderPassKind::ResolveUsage).to_string()),
+-                "{name}: a depth resolve into a ShaderRead texture"
+-            );
++                TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE,
++            ];
++            for (format, fifth) in [
++                (PixelFormat::Depth32Float, 0.2f32.to_le_bytes().to_vec()),
++                (PixelFormat::Depth16Unorm, 13107u16.to_le_bytes().to_vec()),
++            ] {
++                let depth = four(name, &device, format)
++                    .unwrap_or_else(|error| panic!("{name}: Vulkan requires 4 samples: {error}"));
++                for usage in usages {
++                    let ty = TextureType::Type2DArray;
++                    let mut td = TextureDescriptor::new(ty, format, SIDE, SIDE);
++                    td.array_length = 2;
++                    td.usage = usage;
++                    td.storage_mode = StorageMode::Shared;
++                    let into = (device.new_texture_for_views(&td))
++                        .unwrap_or_else(|error| panic!("{name}: {error}"));
++                    let mut p = pass(&color, None);
++                    let z = &mut p.depth_attachment;
++                    z.texture = Some(depth.clone());
++                    z.clear_depth = 0.2;
++                    z.store_action = StoreAction::MultisampleResolve;
++                    z.resolve_texture = Some(into.clone());
++                    passes(name, &device, &[&p]);
++                    let got = read_at(&into, SIDE, fifth.len(), 0, 0);
++                    let want = fifth.repeat((SIDE * SIDE) as usize);
++                    assert_eq!(got, want, "{name}: {format:?} of {usage:?}");
++                    println!("{name}: resolved a {format:?} into a texture of {usage:?}");
++                }
++            }
+ 
+-            drop((samples, color, depth));
++            drop((samples, color));
+         });
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index dea676571692e361ef549af03bdb8a41279b2a4b..7acb06052da22adf18ae88891c77d7ff3a152e82 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3468,9 +3468,10 @@ pub(crate) struct Plan {
+     /// multisample, which `VUID-VkImageCreateInfo-samples-02257` bars. A cube's own image is
+     /// cube-compatible through its shape's flags.
+     cube: bool,
+-    /// The optimal image takes the colour attachment usage beside `usage`, so that a pass resolves
+-    /// into it as Metal resolves into a texture of any usage ([`RenderPassKind::ResolveUsage`]): a
+-    /// one-sample colour texture, 2D, a 2D array, a cube or a cube array, made without
++    /// The optimal image takes its attachment usage beside `usage` (`Plan::resolve_usage`: a
++    /// depth or stencil format's is the depth and stencil one), so that a pass resolves into it as
++    /// Metal resolves into a texture of any usage ([`RenderPassKind::ResolveUsage`]): a
++    /// one-sample texture, 2D, a 2D array, a cube or a cube array, made without
+     /// `RenderTarget` usage, where the format's features hold the attachment and the device's image
+     /// format query makes the image with it at the texture's extent ([`plan`]). A linear image in
+     /// place over a buffer takes it on its own terms (`linear_resolves`).
+@@ -3515,15 +3516,23 @@ pub(crate) struct Plan {
+ }
+ 
+ impl Plan {
+-    /// The usage of the plan's optimal image: its uses', and the colour attachment usage where
+-    /// it resolves (`resolves`).
++    /// The usage of the plan's optimal image: its uses', and its attachment usage where it
++    /// resolves (`resolves`).
+     fn image_usage(&self) -> vk::ImageUsageFlags {
+         match self.resolves {
+-            true => self.usage | vk::ImageUsageFlags::COLOR_ATTACHMENT,
++            true => self.usage | self.resolve_usage(),
+             false => self.usage,
+         }
+     }
+ 
++    /// The attachment usage a pass resolves into an image of its aspects with.
++    fn resolve_usage(&self) -> vk::ImageUsageFlags {
++        match self.aspects == vk::ImageAspectFlags::COLOR {
++            true => vk::ImageUsageFlags::COLOR_ATTACHMENT,
++            false => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
++        }
++    }
++
+     /// The usage of a linear image of the plan, over a buffer in place: without the feedback
+     /// usage, and without the sampled usage where shaders do not read the texture, as a colour
+     /// render target takes it for attachment reads alone, but where a draw reads it through the
+@@ -4932,15 +4941,13 @@ fn planned(
+     if looped {
+         image_usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+     }
+-    // A one-sample colour texture that Metal does not render into takes the attachment usage
+-    // too, where its format's features hold it, so that a pass resolves into it
++    // A one-sample texture that Metal does not render into takes the attachment usage of its
++    // aspects too, where its format's features hold it, so that a pass resolves into it
+     // (`Plan::resolves`). It is no render target: it reads no attachment of its own pass.
++    let attached = plan.resolve_usage();
+     let mut resolves = plan.samples == vk::SampleCountFlags::TYPE_1
+-        && plan.aspects == vk::ImageAspectFlags::COLOR
+-        && !image_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+-        && plan
+-            .supported
+-            .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
++        && !image_usage.contains(attached)
++        && plan.supported.contains(attached)
+         && matches!(
+             d.texture_type,
+             TextureType::Type2D
+@@ -4949,7 +4956,7 @@ fn planned(
+                 | TextureType::CubeArray
+         );
+     let resolve_usage = match resolves {
+-        true => vk::ImageUsageFlags::COLOR_ATTACHMENT,
++        true => attached,
+         false => vk::ImageUsageFlags::empty(),
+     };
+     let ask =
+@@ -9666,7 +9673,7 @@ pub(crate) trait TextureObject {
+     /// `level` and the `layers` slices from `slice` of the texture as a pass's resolve
+     /// attachment, as [`attachment`]
+     /// views them, of any usage, as Metal resolves into a texture of any usage: where its image
+-    /// has an attachment usage, which `RenderTarget` usage gives it and a one-sample colour
++    /// has an attachment usage, which `RenderTarget` usage gives it and a one-sample
+     /// texture takes where its format renders (`Plan::resolves`), its linear image in place over
+     /// a buffer of the runtime's own memory included (`Plan::linear_resolves`). A texture in place
+     /// over a buffer of the runtime's own memory whose linear image takes none (its linear tiling
+@@ -9676,8 +9683,8 @@ pub(crate) trait TextureObject {
+     /// makes of it into the buffer's bytes, a copy Metal does not make.
+     ///
+     /// Err: [`Gap::RenderPass`] of [`RenderPassKind::ResolveUsage`] for a texture whose image has
+-    /// none and that has no resolve image: a depth or stencil texture made without `RenderTarget`
+-    /// usage, a colour texture of a type but 2D, a 2D array, a cube or a cube array or whose format
++    /// none and that has no resolve image: a texture made without `RenderTarget`
++    /// usage of a type but 2D, a 2D array, a cube or a cube array or whose format
+     /// the device's optimal image does not render, a texture in place over a dma-buf's import, and
+     /// a view whose format cannot render into the resolve image;
+     /// [`Refusal::AttachmentPlace`] past a texture over a buffer's one level and slice;

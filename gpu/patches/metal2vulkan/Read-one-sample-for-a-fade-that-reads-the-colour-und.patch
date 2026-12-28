@@ -1,0 +1,928 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:36:05 +0800
+Subject: [PATCH] Read one sample for a fade that reads the colour under it
+
+visionOS's immersion mask lies over the whole eye. It returns one number in
+every channel, the factor by which the attachment's blend fades the scene,
+and reads the colour under it to choose that number. A function that reads
+a colour of a multisampled pass runs once per covered sample, so this one
+ran four times for every pixel of the eye. On an Adreno 840 a program of our
+own with a mask of that kind took 1.18 ms, and 0.47 ms with one run a pixel.
+
+The translator now finds such a function: one colour input, one output to the
+same attachment, which blends, the same number in every channel, and nothing
+that differs per sample. It reads sample 0 and runs once per pixel.
+
+What differs is the factor of a pixel whose samples hold different colours,
+where the factor depends on the colour. A runtime test draws a fade over
+a scene of small triangles both ways and requires equal bits at every other
+pixel.
+
+The kept translations of older builds are not read (SEMANTICS_VERSION 2523,
+ARTIFACT_FORMAT_VERSION 645).
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     |  12 +
+ crates/metal2vulkan-runtime/src/render.rs     |  26 +-
+ .../src/tests/fetch_blend.rs                  |   4 +-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   3 +
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
+ .../src/tests/shader_runs.rs                  | 370 ++++++++++++++++++
+ crates/metal2vulkan/src/cache/mod.rs          |  10 +-
+ .../metal2vulkan/src/lower/fragment/fetch.rs  |  20 +-
+ crates/metal2vulkan/src/lower/fragment/mod.rs |   3 +
+ crates/metal2vulkan/src/lower/texture/mod.rs  |   7 +-
+ crates/metal2vulkan/src/pipeline/api_tests.rs |   2 +
+ crates/metal2vulkan/src/pipeline/compile.rs   |   9 +-
+ .../metal2vulkan/src/pipeline/compile/key.rs  |   3 +
+ .../src/pipeline/compile/tests.rs             |   1 +
+ .../metal2vulkan/src/pipeline/fade_fetch.rs   | 119 ++++++
+ .../metal2vulkan/src/pipeline/fetch_blend.rs  |   4 +-
+ .../metal2vulkan/src/pipeline/lower_inputs.rs |   6 +
+ crates/metal2vulkan/src/pipeline/mod.rs       |   1 +
+ 18 files changed, 582 insertions(+), 19 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/shader_runs.rs
+ create mode 100644 crates/metal2vulkan/src/pipeline/fade_fetch.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index a008e386637597ad1ce2e6827da95a6c530145ac..8d12bc7f3c3c61577afcb2c14800d49c734b9cd4 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -333,6 +333,10 @@ pub(crate) struct Core {
+     /// Whether the device's blend stands for a fragment function's read of a colour it only blends
+     /// over ([`fetch_blends`](Self::fetch_blends)).
+     pub(crate) blends_fetches: AtomicBool,
++    /// Whether a fragment function of a multisampled pass that reads a colour only to choose the
++    /// factor it fades by reads one sample, once per pixel
++    /// ([`one_sample_fetches`](Self::one_sample_fetches)).
++    pub(crate) fades_by_a_sample: AtomicBool,
+     /// Device creation enabled the pipeline statistics the pass trace counts shader runs with
+     /// (`crate::pass_trace::counts_runs`).
+     pub(crate) statistics: bool,
+@@ -1440,6 +1444,7 @@ impl Device {
+             color_writes,
+             tile_image_color_read: capabilities.tile_image_color_read,
+             blends_fetches: AtomicBool::new(true),
++            fades_by_a_sample: AtomicBool::new(true),
+             statistics: capabilities.features.core.pipeline_statistics_query == vk::TRUE,
+             avoid_multisample_tile_read,
+             secondary_in_dynamic_rendering: !(capabilities.driver_bugs)
+@@ -2548,6 +2553,13 @@ impl Core {
+         self.blends_fetches.load(Ordering::Relaxed)
+     }
+ 
++    /// Whether a fragment function of a multisampled pass that reads a colour only to choose the
++    /// factor it fades by reads sample 0 and runs once per pixel
++    /// (`VariantKey::one_sample_fetches`): always, but where a test compares the two.
++    pub(crate) fn one_sample_fetches(&self) -> bool {
++        self.fades_by_a_sample.load(Ordering::Relaxed)
++    }
++
+     /// Lowering and attachment tracking must choose the same source for a colour.
+     pub(crate) fn tile_reads(&self, samples: u32) -> bool {
+         self.tile_image_color_read && (samples == 1 || !self.avoid_multisample_tile_read)
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index d152cf6f12740b11ffa68f215bd1fdeb36f00120..5785aea99210ae8132aceb74dd5f8741872fe978 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1898,18 +1898,31 @@ impl crate::Device {
+                         digest
+                     };
+                     // One device's cache may hold contents made with and without the device's
+-                    // blend for a fetch (`Core::fetch_blends`).
+-                    let kept: Hash256;
+-                    let content = if core.fetch_blends() {
++                    // blend for a fetch (`Core::fetch_blends`), and one sample for a
++                    // fade (`Core::one_sample_fetches`).
++                    let kept: [&[u8]; 2] = [
++                        if core.fetch_blends() {
++                            b""
++                        } else {
++                            b"kept-fetches"
++                        },
++                        if core.one_sample_fetches() {
++                            b""
++                        } else {
++                            b"kept-samples"
++                        },
++                    ];
++                    let apart: Hash256;
++                    let content = if kept.concat().is_empty() {
+                         content
+                     } else {
+                         use sha2::{Digest, Sha256};
+-                        kept = Sha256::new()
+-                            .chain_update(b"kept-fetches")
++                        apart = Sha256::new()
++                            .chain_update(kept.concat())
+                             .chain_update(content)
+                             .finalize()
+                             .into();
+-                        &kept
++                        &apart
+                     };
+                     // A content for a pass's 2D arrays or for its draws' bindings has no record of
+                     // its own, nor has one that writes zero to a colour, which is lowered beside
+@@ -2980,6 +2993,7 @@ fn lowered_content(
+     variant.input_attachments = inputs && core.use_inputs(descriptor.raster_sample_count);
+     variant.tile_image_attachments = core.tile_reads(descriptor.raster_sample_count);
+     variant.fetch_blends = core.fetch_blends();
++    variant.one_sample_fetches = core.one_sample_fetches();
+     // The translator zeroes a colour its pipeline lacks, and links the function with it attached.
+     let mut own = std::borrow::Cow::Borrowed(descriptor);
+     let mut lacking = own.clone();
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch_blend.rs b/crates/metal2vulkan-runtime/src/tests/fetch_blend.rs
+index 09891880da2183457dfdcee9ed5f0ab5e693b5e7..16cb72d281c1cd80c2a504318746dc406add24f8 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch_blend.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch_blend.rs
+@@ -20,7 +20,7 @@ pub(crate) mod on_device {
+ 
+     /// What a fragment function does beside returning `factor * dst + own`.
+     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-    enum Beside {
++    pub(crate) enum Beside {
+         /// Nothing: where `own` is above 8 it returns `dst`, and where it is above 4 a colour of
+         /// its own without `dst`.
+         Nothing,
+@@ -51,7 +51,7 @@ pub(crate) mod on_device {
+ 
+     /// The library of the vertex function `vs`, three `float4`s a vertex: its position, `own` and
+     /// `factor`; and of the fragment function `fs`. `None` where `llvm-as` is missing.
+-    fn library(beside: Beside) -> Option<Library> {
++    pub(crate) fn library(beside: Beside) -> Option<Library> {
+         use Beside as B;
+         let pick = |of: Beside, text: &'static str| if of == beside { text } else { "" };
+         let second = beside == B::WritesSecond;
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 2649268e28efda05a51426d551ba62f8edc84d6d..fc2fd70221931743203fa724300423cd9f448f90 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -503,6 +503,9 @@ labels! {
+     ExtendedRangeShaderBlendTransient = "extended_range_shader_blend_transient",
+     ExtendedRangeSrgbTwins = "extended_range_srgb_twins",
+     ExtendedRangeTargets = "extended_range_targets",
++    Fade = "fade",
++    FadeKept = "fade_kept",
++    FadeRefused = "fade_refused",
+     FailedIdleWait = "failed_idle_wait",
+     FailedRecordMaking = "failed_record_making",
+     FailedRecordMakingBeginTwice = "failed_record_making_begin_twice",
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index 83ca98465d314b22f0c2e43b4e3d32af407bcbf5..a0dcfff0fbf673ab1f8cc1576f4494f7020b2825 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -230,6 +230,7 @@ mod sampler_writes;
+ mod sampling;
+ mod set_pools;
+ mod set_reuse;
++mod shader_runs;
+ mod shadow;
+ mod shadow_clear_twin;
+ mod signed_zeros;
+diff --git a/crates/metal2vulkan-runtime/src/tests/shader_runs.rs b/crates/metal2vulkan-runtime/src/tests/shader_runs.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f63de7d0ff024758cd6ee786dc11dbfc8529896
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/shader_runs.rs
+@@ -0,0 +1,370 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! What a fragment function of a multisampled pass runs once per sample for, and what it does not
++//! (`metal2vulkan::pipeline`'s `fade_fetch`): one that reads the colour under it only to choose the
++//! factor it fades by reads the pixel's first sample.
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++pub(crate) mod on_device {
++    use crate::tests::command::on_device::each_device;
++    use crate::tests::draw::on_device::{floats, run, state, Buffers, SIDE};
++    use crate::tests::fetch_blend::on_device::{library as vertices, Beside};
++    use crate::tests::labels::Label;
++    use crate::{
++        Buffer, ClearColor, ColorAttachmentDescriptor, Device, FragmentFacts, FunctionDescriptor,
++        IndexClass, Library, LoadAction, PixelFormat, PrimitiveType, Region, RenderPassDescriptor,
++        RenderPipelineDescriptor, StageSource, StorageMode, StoreAction, TextureDescriptor,
++        TextureType, TextureUsage,
++    };
++    use metal2vulkan::metal::BlendFactor;
++    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
++    use std::collections::BTreeSet;
++    use std::sync::atomic::Ordering::Relaxed;
++
++    /// What the function `fade` does beside returning its factor in every channel.
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    enum With {
++        Nothing,
++        /// One channel holds another number.
++        Tint,
++        /// It ends its invocation where `own` is above 100.
++        Discard,
++        /// It takes its sample's index.
++        Sample,
++        /// An input is taken at its sample.
++        AtSample,
++    }
++
++    /// The library of `plain`, which returns `own`, and of `fade`, which returns one factor in every
++    /// channel: `own.x` where `own.y` is 0, three quarters where `own.y` is above 0.75, and between
++    /// them, its border, `own.x` or a half of it by whether the colour under it is dark. `None`
++    /// where `llvm-as` is missing.
++    fn library(with: With) -> Option<Library> {
++        let sample = with == With::Sample;
++        let text = format!(
++            r#"target datalayout = "e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++declare void @air.discard_fragment()
++
++define <{{ <4 x half> }}> @plain(<4 x float> %own, <4 x float> %factor) {{
++  %h = fptrunc <4 x float> %own to <4 x half>
++  %whole = insertvalue <{{ <4 x half> }}> undef, <4 x half> %h, 0
++  ret <{{ <4 x half> }}> %whole
++}}
++
++define <{{ <4 x half> }}> @fade(<4 x float> %own, <4 x float> %factor, <4 x half> %dst{params}) {{
++entry:
++  %h = fptrunc <4 x float> %own to <4 x half>
++  %x = extractelement <4 x half> %h, i64 0
++  %y = extractelement <4 x half> %h, i64 1
++  %covered = fcmp ogt half %y, 0xH3A00
++  br i1 %covered, label %done, label %open
++
++open:
++{body}
++  %border = fcmp ogt half %y, 0xH0000
++  br i1 %border, label %reads, label %inside
++
++reads:
++  %red = extractelement <4 x half> %dst, i64 0
++  %dark = fcmp olt half %red, 0xH3800
++  %less = fmul half %x, {by}
++  %chosen = select i1 %dark, half %less, half %x
++  br label %inside
++
++inside:
++  %f = phi half [ %x, %open ], [ %chosen, %reads ]
++  %one = insertelement <4 x half> undef, half %f, i64 0
++  %all = shufflevector <4 x half> %one, <4 x half> undef, <4 x i32> {mask}
++  br label %done
++
++done:
++  %color = phi <4 x half> [ <half 0xH3A00, half 0xH3A00, half 0xH3A00, half 0xH3A00>, %entry ], [ %all, %inside ]
++  %whole = insertvalue <{{ <4 x half> }}> undef, <4 x half> %color, 0
++  ret <{{ <4 x half> }}> %whole
++}}
++
++!air.fragment = !{{!0, !10}}
++!air.version = !{{!30}}
++!air.language_version = !{{!31}}
++!air.compile_options = !{{!32, !33}}
++!0 = !{{ptr @plain, !1, !3}}
++!1 = !{{!2}}
++!2 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"half4", !"air.arg_name", !"color"}}
++!3 = !{{!14, !15}}
++!10 = !{{ptr @fade, !1, !13}}
++!13 = !{{!{own}, !15, !16{inputs}}}
++!14 = !{{i32 0, !"air.fragment_input", !"user(own)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"own"}}
++!15 = !{{i32 1, !"air.fragment_input", !"user(factor)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"factor"}}
++!16 = !{{i32 2, !"air.render_target", i32 0, !"air.arg_type_name", !"half4", !"air.arg_name", !"dst"}}
++!17 = !{{i32 3, !"air.sample_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"sample"}}
++!18 = !{{i32 0, !"air.fragment_input", !"user(own)", !"air.sample", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"own"}}
++!30 = !{{i32 2, i32 8, i32 0}}
++!31 = !{{!"Metal", i32 4, i32 0, i32 0}}
++!32 = !{{!"air.compile.framebuffer_fetch_enable"}}
++!33 = !{{!"air.compile.fast_math_enable"}}
++"#,
++            params = if sample { ", i32 %sample" } else { "" },
++            inputs = if sample { ", !17" } else { "" },
++            own = if with == With::AtSample { 18 } else { 14 },
++            mask = match with {
++                With::Tint => "<i32 0, i32 0, i32 0, i32 5>",
++                _ => "zeroinitializer",
++            },
++            by = if sample { "%index" } else { "0xH3800" },
++            body = match with {
++                With::Sample => "  %index = uitofp i32 %sample to half",
++                With::Discard =>
++                    "  %ends = fcmp ogt half %x, 0xH5640\n  br i1 %ends, label %gone, label %stays\n\
++                     gone:\n  call void @air.discard_fragment()\n  br label %stays\nstays:",
++                _ => "",
++            },
++        );
++        let text = match with {
++            With::Discard => text.replace("[ %x, %open ]", "[ %x, %stays ]"),
++            // The lane of the second vector, which is then no `undef`.
++            With::Tint => text.replace(
++                "<4 x half> %one, <4 x half> undef,",
++                "<4 x half> %one, <4 x half> %h,",
++            ),
++            _ => text,
++        };
++        match llvm_assemble_text(&text) {
++            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
++            Err(AssembleError::Missing(why)) => {
++                eprintln!("SKIPPED: {why}");
++                None
++            }
++            Err(error) => panic!("{with:?}: {error:?}"),
++        }
++    }
++
++    /// The function `name` of `library` after the vertex function of `vertices`, into a colour at
++    /// `samples` a pixel; `fades`: what it returns is the factor of what is there.
++    fn pipeline(
++        (vertices, library): (&Library, &Library),
++        name: &str,
++        samples: u32,
++        fades: bool,
++    ) -> RenderPipelineDescriptor {
++        let function = |library: &Library, name| {
++            StageSource::Function(FunctionDescriptor::new(
++                library.function(name).expect("the function"),
++            ))
++        };
++        let mut d = RenderPipelineDescriptor::new(function(vertices, "vs"));
++        d.fragment = Some(function(library, name));
++        d.raster_sample_count = samples;
++        let mut color = ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm);
++        if fades {
++            color.blending_enabled = true;
++            color.source_rgb_blend_factor = BlendFactor::Zero;
++            color.source_alpha_blend_factor = BlendFactor::Zero;
++            color.destination_rgb_blend_factor = BlendFactor::SourceColor;
++            color.destination_alpha_blend_factor = BlendFactor::SourceAlpha;
++        }
++        d.color_attachments[0] = Some(color);
++        d
++    }
++
++    /// The texels that draws of `parts`, each a state and its triangles, leave of a cleared
++    /// target of 4 samples a pixel.
++    fn drawn(
++        (name, device, indices): (&str, &Device, &mut dyn Iterator<Item = u32>),
++        parts: &[(&RenderPipelineDescriptor, &[f32])],
++    ) -> (Vec<[u8; 4]>, Vec<FragmentFacts>) {
++        let mut target = |samples: u32| {
++            let (ty, storage) = match samples {
++                1 => (TextureType::Type2D, StorageMode::Shared),
++                _ => (TextureType::Type2DMultisample, StorageMode::Memoryless),
++            };
++            let mut t = TextureDescriptor::new(ty, PixelFormat::RGBA8Unorm, SIDE, SIDE);
++            t.sample_count = samples;
++            t.usage = TextureUsage::RENDER_TARGET;
++            t.storage_mode = storage;
++            (device.new_texture(&t, indices.next())).unwrap_or_else(|e| panic!("{name}: {e}"))
++        };
++        let shown = target(1);
++        let mut pass = RenderPassDescriptor::default();
++        let c = &mut pass.color_attachments[0];
++        c.load_action = LoadAction::Clear;
++        c.clear_color = ClearColor {
++            red: 1.0,
++            green: 0.8,
++            blue: 0.6,
++            alpha: 1.0,
++        };
++        c.texture = Some(target(4));
++        c.resolve_texture = Some(shown.clone());
++        c.store_action = StoreAction::MultisampleResolve;
++        let states: Vec<_> = (parts.iter())
++            .map(|(d, _)| state(name, device, d))
++            .collect();
++        let mut buffers = Buffers::new(device);
++        let tables: Vec<Buffer> = (parts.iter())
++            .map(|(_, table)| buffers.of(device, &floats(table)))
++            .collect();
++        let queue = device.new_command_queue(1).expect("a queue");
++        let command = queue.command_buffer().expect("a command buffer");
++        let mut e = command.render_command_encoder(&pass).expect("an encoder");
++        for ((state, table), (_, floats)) in states.iter().zip(&tables).zip(parts) {
++            e.set_render_pipeline_state(state).expect("the state");
++            e.set_vertex_buffer(Some(table), 0, 0).expect("vertices");
++            let count = (floats.len() / 12) as u32;
++            (e.draw_primitives(PrimitiveType::Triangle, 0, count, 1, 0)).expect("a draw");
++        }
++        e.end_encoding();
++        run(name, &command);
++        let row = SIDE as usize * 4;
++        let mut bytes = vec![0; row * SIDE as usize];
++        let whole = Region {
++            origin: [0; 3],
++            size: [SIDE, SIDE, 1],
++        };
++        let image = bytes.len() as u64;
++        (shown.get_bytes(&mut bytes, row as u64, image, whole, 0, 0)).expect("the texels");
++        let texels = (bytes.chunks_exact(4))
++            .map(|t| [t[0], t[1], t[2], t[3]])
++            .collect();
++        (texels, states.iter().map(|s| s.fragment_facts()).collect())
++    }
++
++    /// Triangles of `count`, turned and small, over the whole target: each of one of `colors`, or
++    /// with none every vertex its own `own`.
++    fn scattered(count: u32, colors: &[[f32; 4]]) -> Vec<f32> {
++        let mut table = Vec::new();
++        for n in 0..count {
++            let n = n as f32;
++            let (x, y) = (
++                (n * 0.6180).fract() * 2.2 - 1.1,
++                (n * 0.7549).fract() * 2.2 - 1.1,
++            );
++            for corner in 0..3 {
++                let turn = n * 0.7 + corner as f32 * 2.1;
++                let w = 1.0 + 0.5 * corner as f32;
++                table.extend([
++                    (x + 0.4 * turn.cos()) * w,
++                    (y + 0.3 * turn.sin()) * w,
++                    0.5 * w,
++                    w,
++                ]);
++                let own = [0.0, 1.0, 2.0, 3.0]
++                    .map(|c: f32| 0.5 + 0.5 * (n * 1.3 + corner as f32 * 2.0 + c).sin());
++                table.extend(match colors.len() {
++                    0 => own,
++                    len => colors[n as usize % len],
++                });
++                table.extend([0.0; 4]);
++            }
++        }
++        table
++    }
++
++    /// The fade over a scene of dark and light triangles: with one sample for its factor it runs
++    /// once per pixel, and leaves the bits it left with each sample's own but at a pixel that is an
++    /// edge of the scene and lies in the fade's border.
++    #[test]
++    fn a_fade_by_one_sample_differs_at_the_scenes_edges_in_its_border_alone() {
++        let (Some(vertices), Some(library)) = (vertices(Beside::Nothing), library(With::Nothing))
++        else {
++            return;
++        };
++        let libraries = (&vertices, &library);
++        let plain = pipeline(libraries, "plain", 4, false);
++        let fade = pipeline(libraries, "fade", 4, true);
++        let colors = [
++            [0.2, 0.4, 0.6, 1.0],
++            [0.8, 0.6, 0.2, 1.0],
++            [0.0, 1.0, 0.4, 1.0],
++        ];
++        let scene = scattered(24, &colors);
++        // One triangle over the target, whose `own.y` grows from left to right: nothing to its
++        // left, the border, and what is covered.
++        let mut mask = Vec::new();
++        for ([x, y], across) in [
++            ([-1.0, -1.0], -0.5),
++            ([3.0, -1.0], 2.5),
++            ([-1.0, 3.0], -0.5),
++        ] {
++            mask.extend([x, y, 0.5, 1.0, 0.9, across, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
++        }
++        let mut kept = std::collections::BTreeMap::new();
++        for (label, once) in [(Label::FadeKept, false), (Label::Fade, true)] {
++            each_device(label, |name, _, device| {
++                device.core().fades_by_a_sample.store(once, Relaxed);
++                (device.grant_indices(IndexClass::Texture, 4096, 512)).expect("indices");
++                let mut indices = 4096u32..;
++                let mut draw = |parts: &[(&RenderPipelineDescriptor, &[f32])]| {
++                    drawn((name, &device, &mut indices), parts)
++                };
++                let (under, _) = draw(&[(&plain, &scene)]);
++                let (faded, facts) = draw(&[(&plain, &scene), (&fade, &mask)]);
++                let facts = facts[1];
++                assert_eq!(
++                    (facts.reads_color, facts.per_sample),
++                    (true, !once),
++                    "{name}"
++                );
++                if !once {
++                    kept.insert(name.to_string(), faded);
++                    return;
++                }
++                let was = kept.get(name).expect("the texels of each sample's own");
++                let codes = |c: [f32; 4]| c.map(|c| (c * 255.0).round() as u8);
++                let whole: BTreeSet<[u8; 4]> = (colors.into_iter())
++                    .chain([[1.0, 0.8, 0.6, 1.0]])
++                    .map(codes)
++                    .collect();
++                let (mut edges, mut apart) = (0, 0);
++                for (at, under) in under.iter().enumerate() {
++                    let x = (at as u32 % SIDE) as f32 + 0.5;
++                    let across = -0.5 + 1.5 * x / SIDE as f32;
++                    let border = across > -0.02 && across < 0.77;
++                    let edge = border && !whole.contains(under);
++                    edges += u32::from(edge);
++                    if was[at] != faded[at] {
++                        apart += 1;
++                        assert!(
++                            edge,
++                            "{name}: texel {at}: {:?} for {:?}",
++                            faded[at], was[at]
++                        );
++                    }
++                }
++                assert!(edges > 10 && apart > 0, "{name}: {apart} of {edges}");
++                eprintln!("{name}: {apart} of {edges} edge texels in the border differ");
++            });
++        }
++    }
++
++    /// A function that returns two numbers, ends invocations or runs once per sample for another
++    /// reason, and an attachment that does not blend, keep each sample's own colour.
++    #[test]
++    fn a_function_that_is_more_than_a_fade_keeps_each_samples_colour() {
++        let Some(vertices) = vertices(Beside::Nothing) else {
++            return;
++        };
++        let with = [
++            (With::Nothing, false),
++            (With::Tint, true),
++            (With::Discard, true),
++            (With::Sample, true),
++            (With::AtSample, true),
++        ];
++        let Some(made) = (with.iter())
++            .map(|&(with, blends)| Some((with, blends, library(with)?)))
++            .collect::<Option<Vec<_>>>()
++        else {
++            return;
++        };
++        each_device(Label::FadeRefused, |name, _, device| {
++            device.core().fades_by_a_sample.store(true, Relaxed);
++            for (with, blends, library) in &made {
++                let d = pipeline((&vertices, library), "fade", 4, *blends);
++                let facts = state(name, &device, &d).fragment_facts();
++                let how = (facts.reads_color, facts.per_sample);
++                assert_eq!(how, (true, true), "{name}: {with:?}");
++            }
++        });
++    }
++}
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 307de96da0b60f169aef47b001a60ea878fb9255..daeba03fd6c354c5986c332a46c7caac1df267c1 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2522;
++pub const SEMANTICS_VERSION: u32 = 2523;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2522;
+ /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
+ /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
+ /// bumps it says what changed; this comment keeps no history.
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 644;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 645;
+ 
+ /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
+ /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
+@@ -287,6 +287,11 @@ pub struct VariantKey {
+     /// then runs once per pixel of a multisampled pass, not once per covered sample.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub fetch_blends: bool,
++    /// A fragment function that reads the color under it only to choose the factor by which it
++    /// fades it reads one sample's color for the whole pixel
++    /// (`LoweringInputs::one_sample_fetches`): it too then runs once per pixel.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub one_sample_fetches: bool,
+ }
+ 
+ impl VariantKey {
+@@ -320,6 +325,7 @@ impl VariantKey {
+             && !self.input_attachments
+             && !self.tile_image_attachments
+             && !self.fetch_blends
++            && !self.one_sample_fetches
+     }
+ 
+     /// The lowering inputs of the function of `stage` under this key: its storage-image choices,
+diff --git a/crates/metal2vulkan/src/lower/fragment/fetch.rs b/crates/metal2vulkan/src/lower/fragment/fetch.rs
+index 52b6fb2f258297fec73798cde6de3c923cccc79a..bf897a962948c79fcaaaff926353a33beb1cc1df 100644
+--- a/crates/metal2vulkan/src/lower/fragment/fetch.rs
++++ b/crates/metal2vulkan/src/lower/fragment/fetch.rs
+@@ -82,8 +82,13 @@ pub(crate) fn half_float_format(pf: crate::metal::PixelFormat) -> bool {
+ /// (`LoweringInputs::multisampled`), which reads each color it fetches, in either form, at its
+ /// `SampleId`: Metal runs a function that reads a color attachment once per covered sample, reading
+ /// its own sample, and a `SampleId` input runs a Vulkan fragment shader once per covered sample.
+-/// Nothing for one sample.
++/// Nothing for one sample, nor for a function that reads sample 0 once per pixel
++/// (`LoweringInputs::one_sample_fetches`).
+ pub(crate) fn plan_sample(cx: &mut SelectCx<'_>) -> Result<(), Error> {
++    if cx.inputs.multisampled && cx.inputs.one_sample_fetches {
++        cx.families.fragment.first_sample = true;
++        return Ok(());
++    }
+     if !cx.inputs.multisampled || cx.families.fragment.fetch_sample.is_some() {
+         return Ok(());
+     }
+@@ -98,10 +103,19 @@ pub(crate) fn plan_sample(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     Ok(())
+ }
+ 
+-/// The invocation's `SampleId`, loaded, for a per-sample function; `None` for one sample.
++/// The sample a fetch reads: the invocation's `SampleId`, loaded, for a per-sample function; 0 for
++/// one that reads the first sample for its pixel; `None` for one sample.
+ pub(super) fn sample(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<Option<SValue>> {
+     let Some(object) = cx.plan.families.fragment.fetch_sample else {
+-        return Ok(None);
++        if !cx.plan.families.fragment.first_sample {
++            return Ok(None);
++        }
++        let u32_ = fb.module().ty(SType::Int {
++            width: 32,
++            signed: false,
++        })?;
++        let first = fb.module().constant(Constant::Null { ty: u32_ })?;
++        return fb.module().const_value(first).map(Some);
+     };
+     let g = stage_io::object_global(cx, object)?;
+     let p = fb.module().global_value(g)?;
+diff --git a/crates/metal2vulkan/src/lower/fragment/mod.rs b/crates/metal2vulkan/src/lower/fragment/mod.rs
+index 8ae2d3daf8000e98e1462e53f91a2ab4141c15ef..02a7bdb056f33e695707a42c1b05be4c4c502372 100644
+--- a/crates/metal2vulkan/src/lower/fragment/mod.rs
++++ b/crates/metal2vulkan/src/lower/fragment/mod.rs
+@@ -214,6 +214,9 @@ pub struct FragmentPlan {
+     /// pipeline (`LoweringInputs::multisampled`) reads each color it fetches: Metal runs such a
+     /// function once per covered sample and reads its own sample.
+     pub fetch_sample: Option<usize>,
++    /// The function reads each color it fetches at sample 0 of a multisampled pipeline, for its
++    /// whole pixel (`LoweringInputs::one_sample_fetches`).
++    pub first_sample: bool,
+     /// The function reads `[[sample_mask]]` and runs once per covered sample on Metal: its loop
+     /// over the covered samples, or why it has none (`coverage`).
+     pub coverage: Option<CoveragePlan>,
+diff --git a/crates/metal2vulkan/src/lower/texture/mod.rs b/crates/metal2vulkan/src/lower/texture/mod.rs
+index 1a7c2aba1fcc00597bc9d33cc206009ead026a19..2502456250c292f0d416aa716eb65fee0cfeb737 100644
+--- a/crates/metal2vulkan/src/lower/texture/mod.rs
++++ b/crates/metal2vulkan/src/lower/texture/mod.rs
+@@ -1001,9 +1001,10 @@ pub fn declare(
+         }
+     }
+     // And each color's input attachment the function reads in place (`fragment::input`), of a
+-    // multisampled pipeline's samples where it reads its colors at its sample.
+-    let inputs = &plan.families.fragment.inputs;
+-    let multisampled = plan.families.fragment.fetch_sample.is_some();
++    // multisampled pipeline's samples where it reads its colors at its sample or at the first one.
++    let fragment = &plan.families.fragment;
++    let inputs = &fragment.inputs;
++    let multisampled = fragment.fetch_sample.is_some() || fragment.first_sample;
+     let tile_image = plan.families.fragment.tile_image_inputs;
+     d.inputs = crate::lower::fragment::input::declare(mb, inputs, multisampled, tile_image)?;
+     // And each class a fetched color attachment is read through (`fragment::color`'s
+diff --git a/crates/metal2vulkan/src/pipeline/api_tests.rs b/crates/metal2vulkan/src/pipeline/api_tests.rs
+index ec8a881e357fadd78845b651b3fac007ca3a475e..12b0c65554641fe0a627875f77f577b0fec9bc54 100644
+--- a/crates/metal2vulkan/src/pipeline/api_tests.rs
++++ b/crates/metal2vulkan/src/pipeline/api_tests.rs
+@@ -122,6 +122,7 @@ mod serde_round_trips {
+             input_attachments: true,
+             tile_image_attachments: true,
+             fetch_blends: true,
++            one_sample_fetches: true,
+         });
+         round_trip(&SpecializationKey {
+             data: vec![1, 0, 0, 0],
+@@ -288,6 +289,7 @@ mod serde_round_trips {
+             tile_image_attachments: true,
+             kept_colors: BTreeSet::from([0]),
+             fetch_blends: BTreeSet::from([0]),
++            one_sample_fetches: true,
+             texture_rows: true,
+         });
+     }
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index 2840a1a3a3412a93c5b37028a86ebd9160d85e94..0d7ebb2a19f6bbe06b093aa03444011f15d8cf06 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -59,9 +59,9 @@ use crate::pipeline::descriptor::{
+     VertexDescriptor,
+ };
+ use crate::pipeline::facts::RuntimeFact;
+-use crate::pipeline::fetch_blend;
+ use crate::pipeline::interface::{SlotInterface, StageInterface};
+ use crate::pipeline::sym::{SlotClass, VaryingKey};
++use crate::pipeline::{fade_fetch, fetch_blend};
+ use crate::reflection;
+ use crate::spirv::ir::TypedModule;
+ 
+@@ -2915,7 +2915,14 @@ fn lower_inputs_with(
+                 ..d
+             };
+             let mut out = fragment_inputs(d, variant, p);
++            let blended = !folded.is_empty();
+             out.fetch_blends = folded;
++            if out.multisampled {
++                out.one_sample_fetches = variant.one_sample_fetches
++                    && !whole
++                    && !blended
++                    && fade_fetch::found(spec, &d, m)?;
++            }
+             out.signed_color_attachments = signed_colors_written(spec, d.color_attachments);
+             (out.signed_color_attachments).extend(signed_colors_fetched(spec, d.color_attachments));
+             out.unattached_colors =
+diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+index 994e4ad4b20f47b31ede5b8d31ca03fe8fe65d5c..71124cbedffbfdda9e3bd23a0fdaecb48a3b3adf 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -489,6 +489,9 @@ pub fn function_key(
+         h.bytes(b"fetch-blends")
+             .bytes(format!("{:?}", inputs.fetch_blends).as_bytes());
+     }
++    if inputs.one_sample_fetches {
++        h.bytes(b"one-sample-fetches");
++    }
+     // Appended only when set: a function compiled without the rows form keeps its key.
+     if inputs.texture_rows {
+         h.bytes(b"texture-rows");
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+index a0af3e51cb3c7970bc98ff1154b2d061fa6d572b..2a10b604f83493ea93d9d02c6d96e4d8b2e6d9de 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -684,6 +684,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
+                 .replace(", input_attachments: {}", "")
+                 .replace(", kept_colors: {}", "")
+                 .replace(", fetch_blends: {}", "")
++                .replace(", one_sample_fetches: false", "")
+                 .replace(", tile_image_attachments: false", "")
+                 .replace(", texture_rows: false", ""),
+             "{derived}"
+diff --git a/crates/metal2vulkan/src/pipeline/fade_fetch.rs b/crates/metal2vulkan/src/pipeline/fade_fetch.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c70d79b5f68c407fa34584c2a28b7c194476ef89
+--- /dev/null
++++ b/crates/metal2vulkan/src/pipeline/fade_fetch.rs
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! What a fragment function of a multisampled pipeline has to run once per covered sample for, and
++//! what it does not.
++//!
++//! **A fetch that only fades** ([`found`]). A fragment function that reads the color under it
++//! (`[[color(n)]]`) of a multisampled pass runs once per covered sample (`lower::fragment::fetch`).
++//! One that returns the same number in every channel, into an attachment that blends, draws no
++//! color of its own: it gives the blend a factor. Where it reads the color to choose that factor,
++//! one sample's color chooses it for the whole pixel under
++//! `LoweringInputs::one_sample_fetches`: the function reads sample 0 and runs once per pixel.
++//!
++//! *What differs*: the factor of a pixel whose samples hold different colors, at an edge of what was
++//! drawn before, and there only where the function's factor depends on the color. A pixel whose
++//! samples are equal and a path that does not use the color give the same bits. Of a pixel its
++//! primitive covers in part the function may read a sample that it does not cover.
++
++use std::collections::BTreeMap;
++
++use crate::air;
++use crate::air::abi::{AbiInt, OutputRole};
++use crate::air::budget::Meter;
++use crate::air::ir::{Body, Const, InstId, InstKind, Module, Type, Value};
++use crate::error::Error;
++use crate::pipeline::compile::FragmentPass;
++use crate::pipeline::fetch_blend::{color_input, pixel_rate};
++
++/// Whether the fragment entry `e`, in a pipeline of state `d`, reads a color only to choose the
++/// factor by which it fades what is under it (module docs).
++pub(crate) fn found(e: &air::Entry, d: &FragmentPass<'_>, m: &mut Meter) -> Result<bool, Error> {
++    let Some((_, n)) = color_input(e) else {
++        return Ok(false);
++    };
++    let blends = (d.color_attachments.get(n as usize))
++        .and_then(Option::as_ref)
++        .is_some_and(|c| c.blending_enabled);
++    let alone = matches!(&e.ep.outputs[..], [o] if matches!(o.role,
++        OutputRole::RenderTarget { attachment: AbiInt::Const(a), index: 0, .. } if a == n));
++    let Some(func) = e.module.func(e.func).filter(|_| blends && alone) else {
++        return Ok(false);
++    };
++    let Some(body) = func.body.as_ref() else {
++        return Ok(false);
++    };
++    if !pixel_rate(e, body, m)? {
++        return Ok(false);
++    }
++    let mut seen = BTreeMap::new();
++    let mut returns = false;
++    for inst in body.insts.values() {
++        m.tick(1)?;
++        if let InstKind::Ret(Some(v)) = &inst.kind {
++            returns = true;
++            if !one_number(&e.module, body, *v, &mut seen, m)? {
++                return Ok(false);
++            }
++        }
++    }
++    Ok(returns)
++}
++
++/// Whether every channel of `v`, a vector or a struct of one, holds one number. A phi met again
++/// around a loop holds what its other values do.
++fn one_number(
++    module: &Module,
++    body: &Body,
++    v: Value,
++    seen: &mut BTreeMap<InstId, bool>,
++    m: &mut Meter,
++) -> Result<bool, Error> {
++    let mut left = vec![v];
++    while let Some(v) = left.pop() {
++        m.tick(1)?;
++        let id = match v {
++            Value::Inst(id) => id,
++            Value::Const(c) => match module.consts().get(c).map(|c| &c.value) {
++                Some(Const::Null) => continue,
++                Some(Const::Aggregate(lanes)) if lanes.windows(2).all(|w| w[0] == w[1]) => {
++                    // A vector's equal lanes, or a struct of one vector.
++                    let lane = lanes.first().and_then(|l| module.consts().get(*l));
++                    match lane.map(|l| &l.value) {
++                        Some(Const::Float(_)) => continue,
++                        Some(Const::Aggregate(_)) => {
++                            left.extend(lanes.first().map(|l| Value::Const(*l)));
++                            continue;
++                        }
++                        _ => return Ok(false),
++                    }
++                }
++                _ => return Ok(false),
++            },
++            _ => return Ok(false),
++        };
++        if seen.insert(id, true).is_some() {
++            continue;
++        }
++        let Some(inst) = body.insts.get(id) else {
++            return Ok(false);
++        };
++        match &inst.kind {
++            InstKind::ShuffleVector { mask, .. } => {
++                let first = mask.first().copied().flatten();
++                if first.is_none() || mask.iter().any(|lane| *lane != first) {
++                    return Ok(false);
++                }
++            }
++            InstKind::Phi { incoming, .. } => left.extend(incoming.iter().map(|(v, _)| *v)),
++            // The one member of the returned struct.
++            InstKind::InsertValue { val, indices, .. }
++                if indices[..] == [0]
++                    && matches!(module.types().get(inst.ty),
++                        Some(Type::Struct { fields, .. }) if fields.len() == 1) =>
++            {
++                left.push(*val);
++            }
++            _ => return Ok(false),
++        }
++    }
++    Ok(true)
++}
+diff --git a/crates/metal2vulkan/src/pipeline/fetch_blend.rs b/crates/metal2vulkan/src/pipeline/fetch_blend.rs
+index f8a4619c2c1180e334f5747c912fe4d60760479c..a7ac44ad3d23428ece6a61c75465b1355db7770e 100644
+--- a/crates/metal2vulkan/src/pipeline/fetch_blend.rs
++++ b/crates/metal2vulkan/src/pipeline/fetch_blend.rs
+@@ -169,7 +169,7 @@ pub(crate) fn found(
+ }
+ 
+ /// The one color input of fragment entry `e`: its parameter and its color index.
+-fn color_input(e: &air::Entry) -> Option<(ArgIdx, u32)> {
++pub(super) fn color_input(e: &air::Entry) -> Option<(ArgIdx, u32)> {
+     if !matches!(e.ep.stage, AbiStage::Fragment { .. }) {
+         return None;
+     }
+@@ -343,7 +343,7 @@ fn split(e: &air::Entry, m: &mut Meter) -> Result<Option<Split>, Error> {
+ 
+ /// Whether entry `e` of body `body` answers the same run once per pixel as run once per covered
+ /// sample, but for the color it reads, and does nothing beside returning its colors.
+-fn pixel_rate(e: &air::Entry, body: &Body, m: &mut Meter) -> Result<bool, Error> {
++pub(super) fn pixel_rate(e: &air::Entry, body: &Body, m: &mut Meter) -> Result<bool, Error> {
+     let mut used: BTreeSet<ArgIdx> = BTreeSet::new();
+     for inst in body.insts.values() {
+         m.tick(1)?;
+diff --git a/crates/metal2vulkan/src/pipeline/lower_inputs.rs b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+index 3e3d2895789f4e9c5b24d9d627eeb1c210ab1092..bdd3afc451400a79fde010368ac40929e2fe15a9 100644
+--- a/crates/metal2vulkan/src/pipeline/lower_inputs.rs
++++ b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+@@ -842,6 +842,12 @@ pub struct LoweringInputs {
+     /// for any other function.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub fetch_blends: BTreeSet<u32>,
++    /// Under `multisampled`, the fragment function reads the color under it at sample 0, once per
++    /// pixel, and not at its `SampleId`: it uses that color only to choose the factor by which it
++    /// fades what is under it (`pipeline::fade_fetch`). `Device::render_variant_key` sets it for a
++    /// `Function` fragment stage under `VariantKey::one_sample_fetches`, where the function is one.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub one_sample_fetches: bool,
+     /// Whether the colours of `input_attachments` are read through their tile images
+     /// (`SPV_EXT_shader_tile_image`): each a `TileImageEXT` variable at `Location(c)` that a
+     /// coherent `OpColorAttachmentReadEXT` reads, where without it each is an input attachment.
+diff --git a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/pipeline/mod.rs
+index 3abee75b1aa7d9ee01e900a8a7d42466831b9c5e..091688646dad052827d33b660b484355372c865b 100644
+--- a/crates/metal2vulkan/src/pipeline/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/mod.rs
+@@ -85,6 +85,7 @@ pub(crate) mod compile;
+ pub(crate) mod descriptor;
+ pub(crate) mod extended_blend;
+ pub(crate) mod facts;
++pub(crate) mod fade_fetch;
+ pub(crate) mod fetch_blend;
+ pub(crate) mod graphics;
+ mod indirect_draws;

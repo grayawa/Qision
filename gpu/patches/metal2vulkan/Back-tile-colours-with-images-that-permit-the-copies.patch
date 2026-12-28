@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 23:06:31 +0800
+Subject: [PATCH] Back tile colours with images that permit the copies
+
+Depth mitigation was refused when the pass used transient colours.
+Use the dispatched tile states to pick ordinary backing for those
+slots before any rendering. Preserve the memoryless load and store
+rules, the indexed fetch path and the final transfer usage check.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       | 18 ++++-
+ .../src/render_encoder.rs                     |  2 +-
+ crates/metal2vulkan-runtime/src/tests/pass.rs |  2 +-
+ .../src/tests/tile_dispatch.rs                | 69 +++++++++++++++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 17 ++---
+ crates/metal2vulkan-runtime/src/tile.rs       |  9 +++
+ 6 files changed, 104 insertions(+), 13 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 7eabc6169ee4a843a96632db6b641c1ae8b32c8b..dd57a592516432858a4c727cf56c11745b2ade39 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -467,6 +467,8 @@ pub struct RenderPassDescriptor {
+     pub tile_width: u32,
+     /// `tileHeight`, as [`tile_width`](Self::tile_width).
+     pub tile_height: u32,
++    /// Union of the dispatched tile pipelines' staged colour slots, known before encoding.
++    pub tile_colors: u8,
+     /// `visibilityResultBuffer`: `None` by default. The command buffer keeps it until it retires.
+     /// The pass writes the 8 bytes at each offset a `Boolean` or `Counting` mode of its encoder
+     /// takes
+@@ -1676,7 +1678,7 @@ impl Pass {
+     ///
+     /// Err: what [`Texture::ycbcr_floats`] answers; [`Error::Vulkan`] where the image's view
+     /// cannot be made.
+-    pub(crate) fn floats(&mut self, device: &crate::Device) -> Result<(), Error> {
++    pub(crate) fn floats(&mut self, device: &crate::Device, tile_colors: u8) -> Result<(), Error> {
+         for t in self.colors.iter_mut().flatten() {
+             let Some(y) = t.ycbcr.as_deref_mut() else {
+                 continue;
+@@ -1713,8 +1715,18 @@ impl Pass {
+             let mut swapped = false;
+             for (i, slot) in self.colors.iter_mut().enumerate() {
+                 let Some(t) = slot else { continue };
+-                if t.texture.needs_transient_fetch()
+-                    && (no_inputs || i >= bound || past.contains(&Some(t.texture.hazard_id())))
++                // A tile dispatch suspends rendering and copies its colours. Select backing
++                // before the first draw, when a memoryless target has no pixels to preserve.
++                let staged = tile_colors & (1 << i) != 0
++                    && self.samples == vk::SampleCountFlags::TYPE_1
++                    && t.texture
++                        .object()
++                        .image_usage()
++                        .contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT);
++                let fetch = t.texture.needs_transient_fetch();
++                if staged
++                    || fetch
++                        && (no_inputs || i >= bound || past.contains(&Some(t.texture.hazard_id())))
+                 {
+                     let fallback = t.texture.transient_fetch_fallback(device)?;
+                     let (lv, ly, lys) =
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e048dfc59206b8dd044bf8722218e5153adddcfe..62a6e66c845d31e30ff92d743aacdf94d51aadcf 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1610,7 +1610,7 @@ fn begin(
+     // Make the image of floats, pipelines and parameter blocks before recording commands.
+     // A pass may mix 4:4:4 and 4:2:0. Each load reads the planes through their index and
+     // each store reads the image through the second element (`crate::pass::YCbCrTarget`).
+-    pass.floats(&building.device)?;
++    pass.floats(&building.device, descriptor.tile_colors)?;
+     let mut planes_in = false;
+     let mut wider_clear = false;
+     let own = |draw| core.own.ycbcr_draw(core, draw);
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass.rs b/crates/metal2vulkan-runtime/src/tests/pass.rs
+index feb169aa54f699032964eb1b2da425e7d8aca065..18fa54397e9c8e9a048b015b6e21b71ea47467d2 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass.rs
+@@ -323,7 +323,7 @@ mod on_device {
+                 }
+                 let mut pass = (Pass::check(device.core(), &d))
+                     .unwrap_or_else(|error| panic!("{name}: {count} attachments: {error}"));
+-                (pass.floats(&device))
++                (pass.floats(&device, 0))
+                     .unwrap_or_else(|error| panic!("{name}: {count} attachments: {error}"));
+                 // ash's vk::Format has no Debug here, so the formats are compared as raw values.
+                 let held: Vec<i32> = pass.formats.as_slice().iter().map(|f| f.as_raw()).collect();
+diff --git a/crates/metal2vulkan-runtime/src/tests/tile_dispatch.rs b/crates/metal2vulkan-runtime/src/tests/tile_dispatch.rs
+index 6fe9672d1d366a14ba003f2d9f6685384757611d..4c8e6f4ff0cc41ff1b7e70abfd55f6466d1ce564 100644
+--- a/crates/metal2vulkan-runtime/src/tests/tile_dispatch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/tile_dispatch.rs
+@@ -569,6 +569,75 @@ fn every_device_keeps_what_tile_functions_store() {
+                 "{what}: the records' count and bytes"
+             );
+             assert_eq!(fnv(&texels), case.texels, "{what}: the attachments");
++
++            // Depth mitigation reads four single-sample colours. The two intermediate
++            // depth values live only for the pass. Compare with ordinary backing.
++            if case.function == "tile_store_four" {
++                let execute = |storage| {
++                    let mut p = pass.clone();
++                    p.render_target_array_length = 0;
++                    p.tile_colors = tile.staged_colors();
++                    assert_eq!(p.tile_colors, 0b1111);
++                    for (i, &format) in case.formats.iter().enumerate() {
++                        let mut d =
++                            TextureDescriptor::new(TextureType::Type2D, format, WIDTH, HEIGHT);
++                        d.usage = TextureUsage::RENDER_TARGET;
++                        d.storage_mode = if i == 1 || i == 3 {
++                            storage
++                        } else {
++                            StorageMode::Shared
++                        };
++                        let color = &mut p.color_attachments[i];
++                        color.texture = Some(device.new_texture_for_views(&d).expect("a target"));
++                        color.load_action = LoadAction::Clear;
++                        color.clear_color.red = 0.5;
++                        color.clear_color.green = 0.25;
++                        if d.storage_mode == StorageMode::Memoryless && !device.core().feedback_loop
++                        {
++                            use crate::texture::TextureObject;
++                            let usage = color.texture.as_ref().unwrap().object().image_usage();
++                            assert!(usage.contains(ash::vk::ImageUsageFlags::TRANSIENT_ATTACHMENT));
++                        }
++                        color.store_action = if i == 1 || i == 3 {
++                            StoreAction::DontCare
++                        } else {
++                            StoreAction::Store
++                        };
++                    }
++                    let command = queue.command_buffer().expect("a command buffer");
++                    let mut e = encoder(&command, &p);
++                    e.set_tile_render_pipeline_state(&tile).unwrap();
++                    e.set_tile_buffer(Some(&records), 0, 0).unwrap();
++                    e.set_tile_bytes(&arguments, 1).unwrap();
++                    e.dispatch_threads_per_tile(threads)
++                        .expect("stage depth colours");
++                    e.end_encoding();
++                    run(name, &command);
++                    let output = p.color_attachments[2].texture.as_ref().unwrap();
++                    let mut pixels = vec![0; (WIDTH * HEIGHT * 8) as usize];
++                    output
++                        .get_bytes(
++                            &mut pixels,
++                            u64::from(WIDTH) * 8,
++                            u64::from(WIDTH * HEIGHT) * 8,
++                            whole(area),
++                            0,
++                            0,
++                        )
++                        .unwrap();
++                    pixels
++                };
++                (device.core().simulate_lazily_allocated)
++                    .store(true, std::sync::atomic::Ordering::Relaxed);
++                let reference = execute(StorageMode::Private);
++                // Some cells keep the clear alpha, others take the depth from slot 3.
++                assert!(reference
++                    .chunks_exact(8)
++                    .any(|p| p[6..8] == 0x3800u16.to_le_bytes()));
++                assert_eq!(execute(StorageMode::Memoryless), reference);
++                (device.core().simulate_lazily_allocated)
++                    .store(false, std::sync::atomic::Ordering::Relaxed);
++            }
+         }
+         println!("{name}: {} passes with tile stores", STORES.len());
+     });
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index b295ba9c03347f7d10fe8f9bd882b07413cf8299..dffedc94ab24d851fd56d805bbe356cd9c6f373e 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2851,7 +2851,7 @@ impl Device {
+             }
+             Reach::Index(index) => (index, None),
+             Reach::Views => (None, None),
+-            Reach::TransientFallback(at) => (None, Some(at)),
++            Reach::TransientFallback(at) => (None, at),
+         };
+         let core = self.core();
+         // A texture of a format with a second plane that shaders read or a pass renders holds the
+@@ -3044,7 +3044,7 @@ impl Device {
+         };
+         let pre_reads = plan.attachment_reads;
+         let mut is_transient = false;
+-        let tr = (placed && answered.is_none() && borrowed_index.is_none())
++        let tr = (placed && answered.is_none() && !matches!(reach, Reach::TransientFallback(_)))
+             .then(|| transient_plan(core, &d, usage, &shape, &plan))
+             .flatten();
+         // Where the linear image with the feedback usage does not lie as the texture's bytes do,
+@@ -6937,8 +6937,8 @@ enum Reach {
+     Index(Option<u32>),
+     /// Through its views alone ([`Device::new_texture_for_views`]): no index of its own.
+     Views,
+-    /// Lazy non-transient fallback borrowing its parent texture's `(index, owner)`.
+-    TransientFallback((u32, Owner)),
++    /// Non-transient backing. Only indexed fetches borrow the parent's second element.
++    TransientFallback(Option<(u32, Owner)>),
+ }
+ 
+ /// What a texture's image is made from.
+@@ -12664,13 +12664,14 @@ impl Texture {
+     }
+ 
+     /// The non-transient Private fallback texture for a standalone transient `Memoryless` colour
+-    /// target, made once and cached on the parent while borrowing its index's second element in
+-    /// set 1.
++    /// target. Cache it on an indexed parent while borrowing its second element in set 1.
++    /// A tile copy without such an index only needs the backing for this pass.
+     pub(crate) fn transient_fetch_fallback(&self, device: &Device) -> Result<Texture, Error> {
+         let (Some(TransientFetch::Parent(slot)), Some(at)) =
+             (&self.inner.transient_fetch, self.inner.index)
+         else {
+-            return Ok(self.clone());
++            let reach = Reach::TransientFallback(None);
++            return device.texture(&self.inner.descriptor, reach, Source::Plain, None);
+         };
+         let mut cached = lock(slot);
+         if let Some(inner) = cached.as_ref() {
+@@ -12679,7 +12680,7 @@ impl Texture {
+                 device: device.clone(),
+             });
+         }
+-        let reach = Reach::TransientFallback(at);
++        let reach = Reach::TransientFallback(Some(at));
+         let fallback = device.texture(&self.inner.descriptor, reach, Source::Plain, None)?;
+         let image = fallback.inner.imaged();
+         if let Some(view) = image.sampled.filter(|_| image.looped()) {
+diff --git a/crates/metal2vulkan-runtime/src/tile.rs b/crates/metal2vulkan-runtime/src/tile.rs
+index 36d5ceb97d9abdca975adb61e194e4c1543e2a88..2fa6e18066267b1898fe477a3b683b723fcd903c 100644
+--- a/crates/metal2vulkan-runtime/src/tile.rs
++++ b/crates/metal2vulkan-runtime/src/tile.rs
+@@ -121,6 +121,15 @@ impl TileRenderPipelineState {
+         self.kernel.set_tag(tag);
+     }
+ 
++    /// Colour slots staged by a dispatch, including those it writes back.
++    pub fn staged_colors(&self) -> u8 {
++        Self::interface(&self.kernel).map_or(0, |tile| {
++            tile.attachments
++                .iter()
++                .fold(0, |mask, a| mask | (1 << a.color))
++        })
++    }
++
+     /// The tag of the tile kernel, for reports of its dispatches.
+     pub fn tag(&self) -> u64 {
+         self.kernel.tag()

@@ -1,0 +1,653 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:04:08 +0800
+Subject: [PATCH] Say whose the live memory is
+
+The gauges say how many bytes the device holds, not for whom, so the
+memory a closed client left behind could not be told from the memory of
+the clients that go on.
+
+A consumer names the memory under a texture, a buffer or a block
+(charge), and Counters::charged lists each live memory named, once: the
+first name, its bytes, its class and how many hold it. It stays listed
+until the last holder goes, also once the object that named it is gone.
+Memory nobody named costs nothing.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/metal2vulkan-runtime/src/block.rs      |  15 ++
+ crates/metal2vulkan-runtime/src/buffer.rs     |  16 ++
+ crates/metal2vulkan-runtime/src/charge.rs     | 152 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/counters.rs   |  14 ++
+ crates/metal2vulkan-runtime/src/lib.rs        |   2 +
+ crates/metal2vulkan-runtime/src/memory.rs     |  19 +++
+ .../metal2vulkan-runtime/src/tests/charge.rs  | 117 ++++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
+ crates/metal2vulkan-runtime/src/texture.rs    |  74 +++++++++
+ 10 files changed, 411 insertions(+)
+ create mode 100644 crates/metal2vulkan-runtime/src/charge.rs
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/charge.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/block.rs b/crates/metal2vulkan-runtime/src/block.rs
+index dc6468219532500b9331681a39f8e88624f3f7cd..a58bd858a8e20df5567017a10a71b4bc7f9a0a82 100644
+--- a/crates/metal2vulkan-runtime/src/block.rs
++++ b/crates/metal2vulkan-runtime/src/block.rs
+@@ -75,6 +75,21 @@ impl Block {
+         })
+     }
+ 
++    /// No Metal counterpart: names the block as `tag`'s, with the consumer's own `note`, in
++    /// [`Counters::charged`](crate::Counters::charged), where nobody named it yet; nothing once
++    /// the device's teardown took it.
++    pub fn charge(&self, tag: u64, note: u8) {
++        if let Some(block) = self.claim.block() {
++            block.charge((tag, note));
++        }
++    }
++
++    /// No Metal counterpart: the block's number while it lives, a
++    /// [`Charge::key`](crate::Charge::key) where it is named.
++    pub fn memory_key(&self) -> Option<usize> {
++        self.claim.block().as_ref().map(crate::charge::key)
++    }
++
+     /// Whether the block is of `core`'s device.
+     pub(crate) fn is_of(&self, core: &Arc<Core>) -> bool {
+         Weak::as_ptr(&self.claim.core) == Arc::as_ptr(core)
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index a8383639dcd81e83530b0a239bbebe9fa8818891..a71ee9b13eef693f412ed91950d2f5c3beed3d4c 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -558,6 +558,22 @@ impl Buffer {
+         self.inner.tag.store(tag, Ordering::Relaxed);
+     }
+ 
++    /// No Metal counterpart: names the buffer's block, and its device copy's, as `tag`'s, with
++    /// the consumer's own `note`, in [`Counters::charged`](crate::Counters::charged). The first
++    /// name of a block stays.
++    pub fn charge(&self, tag: u64, note: u8) {
++        self.inner.block.charge((tag, note));
++        if let Some(copy) = &self.inner.copy {
++            copy.block.charge((tag, note));
++        }
++    }
++
++    /// No Metal counterpart: the number of the buffer's block while it lives, a
++    /// [`Charge::key`](crate::Charge::key) where it is named.
++    pub fn memory_key(&self) -> usize {
++        crate::charge::key(&self.inner.block)
++    }
++
+     /// `gpuAddress`: the block's device address plus the buffer's offset; of a Managed buffer with
+     /// a device copy, the copy block's device address plus the copy's offset. The first call that
+     /// answers an address in an exported block counts in
+diff --git a/crates/metal2vulkan-runtime/src/charge.rs b/crates/metal2vulkan-runtime/src/charge.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b72bc122a189cdc4270657abd7506806c808d8fa
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/charge.rs
+@@ -0,0 +1,152 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++
++//! Whose memory it is: the live memory the consumer named as somebody's
++//! ([`Counters::charged`](crate::Counters::charged)).
++//!
++//! The gauges say how many bytes the device holds, not for whom. A consumer that makes objects for
++//! several clients tells each object whose it is ([`Texture::charge`](crate::Texture::charge),
++//! [`Buffer::charge`](crate::Buffer::charge), [`Block::charge`](crate::Block::charge)): the memory
++//! under the object, its image or its block, is charged to that client, once. The first name
++//! stays, so memory several clients' objects share is counted for one of them, and it stays
++//! charged for as long as anything holds it, also once the object that named it is gone: what a
++//! client left behind is what its charge still lists. An object over memory that has an owner of
++//! its own (a texture in a heap or over a buffer) charges that owner's block.
++//!
++//! The list's lock is a leaf: nothing is called with it held. A charge takes it once for each
++//! memory, and so does that memory's drop; memory nobody named never takes it.
++
++use crate::memory::{self, MemoryClass, Own};
++use crate::texture::Image;
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
++
++/// Which bytes a charge's are.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub enum ChargeClass {
++    /// Private memory of the device's own.
++    Private,
++    /// Shared memory of the device's own.
++    Shared,
++    /// Memory brought from elsewhere, or a second name of an exported surface's: none of the
++    /// pools' bytes.
++    Import,
++}
++
++/// One live memory named as somebody's ([`Counters::charged`](crate::Counters::charged)).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Charge {
++    /// The memory's number while it lives, the same from every object over it
++    /// ([`Texture::memory_key`](crate::Texture::memory_key)).
++    pub key: usize,
++    /// The consumer's name of the object that named it first.
++    pub tag: u64,
++    /// The consumer's own note beside the tag.
++    pub note: u8,
++    /// An image's memory; a block's where not.
++    pub image: bool,
++    /// Which bytes they are.
++    pub class: ChargeClass,
++    /// Its bytes.
++    pub bytes: u64,
++    /// How many hold it: the objects over it, and the work that uses them until it retires.
++    pub holders: usize,
++}
++
++/// What a charge watches, without holding it.
++enum Held {
++    Image(Weak<Image>),
++    Block(Weak<memory::Block>),
++}
++
++struct Entry {
++    tag: u64,
++    note: u8,
++    class: ChargeClass,
++    bytes: u64,
++    held: Held,
++}
++
++/// The device's charges, by their memory's address.
++#[derive(Default)]
++pub(crate) struct Charges(Mutex<HashMap<usize, Entry>>);
++
++/// The number of what `held` points at.
++pub(crate) fn key<T>(held: &Arc<T>) -> usize {
++    Arc::as_ptr(held).cast::<()>() as usize
++}
++
++impl Charges {
++    fn lock(&self) -> MutexGuard<'_, HashMap<usize, Entry>> {
++        self.0.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// Charges `image`, of `bytes`, to `tag`. The caller charges each image once.
++    pub(crate) fn image(
++        &self,
++        image: &Arc<Image>,
++        class: ChargeClass,
++        bytes: u64,
++        (tag, note): (u64, u8),
++    ) {
++        let held = Held::Image(Arc::downgrade(image));
++        self.lock().insert(
++            key(image),
++            Entry {
++                tag,
++                note,
++                class,
++                bytes,
++                held,
++            },
++        );
++    }
++
++    /// Charges `block` to `tag`. The caller charges each block once.
++    pub(crate) fn block(&self, block: &Arc<memory::Block>, (tag, note): (u64, u8)) {
++        let memory = &block.memory;
++        let class = match (memory.own, memory.class) {
++            (None | Some(Own::Export { .. }), MemoryClass::Private) => ChargeClass::Private,
++            (None | Some(Own::Export { .. }), MemoryClass::Shared) => ChargeClass::Shared,
++            _ => ChargeClass::Import,
++        };
++        let held = Held::Block(Arc::downgrade(block));
++        self.lock().insert(
++            key(block),
++            Entry {
++                tag,
++                note,
++                class,
++                bytes: memory.len,
++                held,
++            },
++        );
++    }
++
++    /// The memory of number `key` goes.
++    pub(crate) fn gone(&self, key: usize) {
++        // Its weak hold drops after the lock.
++        let gone = self.lock().remove(&key);
++        drop(gone);
++    }
++
++    /// The live charges, in no order.
++    pub(crate) fn all(&self) -> Vec<Charge> {
++        (self.lock().iter())
++            .map(|(&key, entry)| {
++                let (image, holders) = match &entry.held {
++                    Held::Image(image) => (true, image.strong_count()),
++                    Held::Block(block) => (false, block.strong_count()),
++                };
++                Charge {
++                    key,
++                    tag: entry.tag,
++                    note: entry.note,
++                    image,
++                    class: entry.class,
++                    bytes: entry.bytes,
++                    holders,
++                }
++            })
++            .collect()
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index a159b945d8657d3ec675fce3767fb88f0b54512d..26f2899c845b0f387bbd764768095e343b6649f1 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -1257,6 +1257,8 @@ struct Atomics {
+     /// ([`Counters::copied_over_made`], [`Counters::copied_over_gone`]): one entry for each such
+     /// image the device holds.
+     copied_over_images: Mutex<HashMap<vk::Image, u64>>,
++    /// The live memory the consumer named as somebody's (`crate::charge`).
++    charges: crate::charge::Charges,
+     /// Each [`OverCause`]'s copies of a kind not kept, at its index; their sum is
+     /// [`Metrics::over_copies_unkept_kind`].
+     over_unkept_by_cause: [AtomicU64; OVER_CAUSES],
+@@ -1524,6 +1526,18 @@ impl Counters {
+         }
+     }
+ 
++    /// No Metal counterpart: the live memory the consumer named as somebody's
++    /// ([`Texture::charge`](crate::Texture::charge) and the like), each once, in no order. Memory
++    /// nobody named is not listed: the gauges less these.
++    pub fn charged(&self) -> Vec<crate::Charge> {
++        self.atomics.charges.all()
++    }
++
++    /// The device's charges, for the objects to add theirs and take them off.
++    pub(crate) fn charges(&self) -> &crate::charge::Charges {
++        &self.atomics.charges
++    }
++
+     /// Counts one more of `metric`.
+     pub(crate) fn count(&self, metric: Metric) {
+         self.metric(metric).fetch_add(1, Relaxed);
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index a6b748ad66987161120e4bd3885baada4ae22870..fdddd7ce298c338cc6011ff86ed6a0298ad03ce9 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -17,6 +17,7 @@ mod bound;
+ mod buffer;
+ mod cache;
+ mod capture;
++mod charge;
+ mod coherence;
+ mod command;
+ mod complete;
+@@ -90,6 +91,7 @@ pub use arrays::{IndexClass, IndexGrant, ResourceId};
+ pub use blit::{BlitCommandEncoder, BlitOption, BufferLayout, TexturePlace};
+ pub use block::Block;
+ pub use buffer::{Buffer, MAX_BUFFER_LENGTH};
++pub use charge::{Charge, ChargeClass};
+ pub use command::{CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss};
+ pub use counters::{
+     Counters, Gauges, IdleFrees, LenMakes, Metrics, OverCause, OverCopyKind, PlaneLayoutCause,
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 4ff27d7bd5a1728f878aaf23f367941bb2204c04..297e9c7c970e2676d50150171c63aae02bdcbc7f 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -761,6 +761,8 @@ pub(crate) struct Block {
+     /// Of a Shared block whose host writes the consumer announces
+     /// ([`crate::Block::announce_host_writes`]): set once, from then on.
+     pub(crate) announced: AtomicBool,
++    /// It is somebody's by name (`crate::charge`), which its drop takes off the list.
++    charged: AtomicBool,
+ }
+ 
+ impl Block {
+@@ -779,6 +781,7 @@ impl Block {
+             dma_buf: None,
+             padded_planes: Default::default(),
+             announced: AtomicBool::new(false),
++            charged: AtomicBool::new(false),
+         }
+     }
+ 
+@@ -815,6 +818,7 @@ impl Block {
+             dma_buf: None,
+             padded_planes: Default::default(),
+             announced: AtomicBool::new(false),
++            charged: AtomicBool::new(false),
+         }
+     }
+ 
+@@ -842,6 +846,7 @@ impl Block {
+             dma_buf: None,
+             padded_planes: Default::default(),
+             announced: AtomicBool::new(false),
++            charged: AtomicBool::new(false),
+         }
+     }
+ }
+@@ -864,8 +869,21 @@ fn note(core: &Core, memory: &Memory) {
+     (core.spans).made(memory.buffer, memory.address, memory.len, kind);
+ }
+ 
++impl Block {
++    /// Names it as `to`'s, a tag and a note, where nobody's yet (`crate::charge`).
++    pub(crate) fn charge(self: &Arc<Self>, to: (u64, u8)) {
++        if !self.charged.swap(true, Ordering::Relaxed) {
++            self.core.counters.charges().block(self, to);
++        }
++    }
++}
++
+ impl Drop for Block {
+     fn drop(&mut self) {
++        if *self.charged.get_mut() {
++            let key = std::ptr::from_ref(&*self).cast::<()>() as usize;
++            self.core.counters.charges().gone(key);
++        }
+         if self.memory.own.is_some() {
+             let release = (self.release.get_mut())
+                 .unwrap_or_else(PoisonError::into_inner)
+@@ -4336,6 +4354,7 @@ pub(crate) fn sparse_block(
+         dma_buf: None,
+         padded_planes: Default::default(),
+         announced: AtomicBool::new(false),
++        charged: AtomicBool::new(false),
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/charge.rs b/crates/metal2vulkan-runtime/src/tests/charge.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8f4b49e35c70246a284c5be5e86cee53bfb37edb
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/charge.rs
+@@ -0,0 +1,117 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++
++//! The live memory a consumer names as somebody's (`Counters::charged`): under a device cfg, on
++//! every device of the cfg's kind. A texture and its view are one memory, which the first name
++//! keeps, as do two buffers and a texture placed in one block; a memory stays listed once the
++//! object that named it is gone, until its last holder goes; and nothing is listed for memory
++//! nobody named.
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod on_device {
++    use crate::tests::command::on_device::each_device;
++    use crate::tests::labels::Label;
++    use crate::{
++        ChargeClass, HeapRange, IndexClass, MemoryClass, PixelFormat, StorageMode,
++        TextureDescriptor, TextureType, TextureUsage,
++    };
++
++    /// One texture seen from two sides, and one block with three objects in it.
++    #[test]
++    fn every_device_lists_each_named_memory_once_until_its_last_holder_goes() {
++        each_device(Label::ChargeOnce, |name, _, device| {
++            let first = 5200;
++            let _grant = (device.grant_indices(IndexClass::Texture, first, 3))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let counters = device.counters();
++            assert!(counters.charged().is_empty(), "{name}: before any name");
++            let format = PixelFormat::RGBA8Unorm;
++            let mut d = TextureDescriptor::new(TextureType::Type2D, format, 256, 128);
++            d.usage = TextureUsage::SHADER_READ;
++            d.storage_mode = StorageMode::Private;
++            let texture = (device.new_texture(&d, Some(first)))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let view = (texture.new_texture_view(
++                format,
++                TextureType::Type2D,
++                0..1,
++                0..1,
++                Some(first + 1),
++            ))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++            assert!(counters.charged().is_empty(), "{name}: nobody's yet");
++            assert_eq!(view.memory_key(), texture.memory_key(), "{name}");
++            texture.charge(7, 1);
++            view.charge(8, 2);
++            let all = counters.charged();
++            assert_eq!(all.len(), 1, "{name}: {all:?}");
++            let one = all[0];
++            assert_eq!((one.tag, one.note, one.image), (7, 1, true), "{name}");
++            assert_eq!(one.class, ChargeClass::Private, "{name}");
++            assert!(one.bytes >= 256 * 128 * 4, "{name}: {one:?}");
++            assert_eq!(Some(one.key), texture.memory_key(), "{name}");
++            drop(texture);
++            let all = counters.charged();
++            assert_eq!(all.len(), 1, "{name}: the view holds it: {all:?}");
++            assert_eq!(all[0].tag, 7, "{name}: the first name stays");
++            assert!(all[0].holders <= one.holders, "{name}: {all:?}");
++            drop(view);
++
++            let fit = (device.heap_texture_size_and_align(&d))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let block = (device.take_block(MemoryClass::Private, fit.size.max(1 << 20)))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let heap = HeapRange {
++                block: block.id,
++                offset: 0,
++                len: block.len,
++            };
++            let placed = (device.new_heap_texture(&d, Some(first + 2), heap, 0))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let private = (device.new_buffer(block.id, 0, 4096, None))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            placed.charge(9, 0);
++            private.charge(10, 0);
++            block.charge(11, 0);
++            let shared = (device.take_block(MemoryClass::Shared, 65536))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            shared.charge(12, 3);
++            // The first texture's image, whose last holder may be the upload of its first move,
++            // is gone once that work retired: it is not looked for here.
++            let of = |tag| {
++                let all = counters.charged();
++                let found: Vec<_> = all.into_iter().filter(|c| c.tag == tag).collect();
++                assert!(found.len() <= 1, "{name}: {found:?}");
++                found.first().copied()
++            };
++            let one = of(9).unwrap_or_else(|| panic!("{name}: the block's charge"));
++            assert_eq!(
++                (one.image, one.class),
++                (false, ChargeClass::Private),
++                "{name}"
++            );
++            assert_eq!(one.bytes, block.len, "{name}");
++            assert_eq!(placed.memory_key(), block.memory_key(), "{name}");
++            assert_eq!(Some(private.memory_key()), block.memory_key(), "{name}");
++            assert_eq!((of(10), of(11)), (None, None), "{name}: one name a block");
++            let other = of(12).unwrap_or_else(|| panic!("{name}: the shared block's charge"));
++            assert_eq!(
++                (other.note, other.class),
++                (3, ChargeClass::Shared),
++                "{name}"
++            );
++            drop(shared);
++            drop((placed, private, block));
++            // The runtime's own work may hold them until it retires.
++            let start = std::time::Instant::now();
++            while !counters.charged().is_empty() {
++                assert!(
++                    start.elapsed() < std::time::Duration::from_secs(20),
++                    "{name}: still listed: {:?}",
++                    counters.charged()
++                );
++                std::thread::sleep(std::time::Duration::from_millis(2));
++            }
++            println!("charge: {name}: each named memory listed once, and none once it was gone");
++        });
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 251bf42e8018f89afb411d6c71fd6d390c27a053..c4d137cdbb31c5b17a63256d36936b1193d413b0 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -192,6 +192,7 @@ labels! {
+     Buffer2Gib = "buffer_2_gib",
+     BufferAccesses = "buffer_accesses",
+     BytePlanes = "byte_planes",
++    ChargeOnce = "charge_once",
+     Chroma422ContentMakeTime = "chroma_422_content_make_time",
+     Chroma422LinearSampleTime = "chroma_422_linear_sample_time",
+     Chroma422Refusals = "chroma_422_refusals",
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index 0fdf53835869c10a50365acb2949191a13a6479c..93485de9546965e9c92a166cb56d9743bc04f878 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -27,6 +27,7 @@ mod border;
+ mod budget;
+ mod buffer_accesses;
+ mod cache;
++mod charge;
+ mod choice;
+ mod chroma_makes;
+ mod chroma_pairs;
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 6b6ae908b2c38e2e07197f7b5a3f1121466b05ad..3dfc4d2a68f593f33cbc2baed2526d5083578cfd 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -41,6 +41,7 @@
+ use crate::alias::{Homed, Moved, Placement};
+ use crate::arrays::{Owner, ResourceId};
+ use crate::buffer::{Buffer, BufferInner, BufferObject};
++use crate::charge::ChargeClass;
+ use crate::coherence::Point;
+ use crate::copy_out;
+ use crate::counters::{
+@@ -1061,6 +1062,8 @@ pub(crate) struct Image {
+     /// place (`crate::over`): the counters count its copies until it goes
+     /// ([`Counters::copied_over_made`](crate::counters::Counters::copied_over_made)).
+     copied_over: bool,
++    /// Its memory is somebody's by name (`crate::charge`), which its drop takes off the list.
++    charged: AtomicBool,
+     /// What holds the memory the image lies in, where it is not the image's own, while anything
+     /// holds the image.
+     _under: Option<Under>,
+@@ -1772,6 +1775,7 @@ impl Image {
+             drawable: None,
+             plane: None,
+             copied_over: false,
++            charged: AtomicBool::new(false),
+             _under: None,
+         });
+         core.work.home(core, &made)?;
+@@ -1780,8 +1784,57 @@ impl Image {
+     }
+ }
+ 
++impl Image {
++    /// Names its memory as `to`'s, a tag and a note, where nobody's yet: its own, with its second
++    /// plane's, or the block it lies in. A swapchain's is nobody's.
++    fn charge(self: &Arc<Self>, to: (u64, u8)) {
++        let class = match self.backing {
++            Backing::Placed(_) | Backing::Own(..) => ChargeClass::Private,
++            Backing::Import(..) => ChargeClass::Import,
++            Backing::InBlock | Backing::OverImport(_) => {
++                match &self._under {
++                    Some(Under::Heap { block, .. }) => block.charge(to),
++                    Some(Under::Buffer { _buffer }) => _buffer.charge(to.0, to.1),
++                    Some(Under::Surface { _block, .. }) => {
++                        if let Some(block) = _block {
++                            block.charge(to);
++                        }
++                    }
++                    None => {}
++                }
++                return;
++            }
++            Backing::Drawable => return,
++        };
++        if !self.charged.swap(true, Ordering::Relaxed) {
++            let bytes = self.bytes + self.plane.as_ref().map_or(0, |plane| plane.bytes);
++            let counters = &self.core.counters;
++            counters.charges().image(self, class, bytes, to);
++        }
++    }
++
++    /// The number its memory is charged under ([`charge`](Self::charge)).
++    fn memory_key(self: &Arc<Self>) -> Option<usize> {
++        match self.backing {
++            Backing::Placed(_) | Backing::Own(..) | Backing::Import(..) => {
++                Some(crate::charge::key(self))
++            }
++            Backing::InBlock | Backing::OverImport(_) => match self._under.as_ref()? {
++                Under::Heap { block, .. } => Some(crate::charge::key(block)),
++                Under::Buffer { _buffer } => Some(_buffer.memory_key()),
++                Under::Surface { _block, .. } => _block.as_ref().map(crate::charge::key),
++            },
++            Backing::Drawable => None,
++        }
++    }
++}
++
+ impl Drop for Image {
+     fn drop(&mut self) {
++        if *self.charged.get_mut() {
++            let key = std::ptr::from_ref(&*self).cast::<()>() as usize;
++            self.core.counters.charges().gone(key);
++        }
+         if self.copied_over {
+             self.core.counters.copied_over_gone(self.image);
+         }
+@@ -2635,6 +2688,7 @@ impl Device {
+             }),
+             plane: None,
+             copied_over: false,
++            charged: AtomicBool::new(false),
+             _under: None,
+         });
+         // The texture's elements of set 1, written as it takes its index; a refusal frees the
+@@ -3123,6 +3177,7 @@ impl Device {
+             zero,
+             drawable: None,
+             plane,
++            charged: AtomicBool::new(false),
+             copied_over: (named.as_ref())
+                 .is_some_and(|named| matches!(named.form, Form::Copied(_))),
+             _under: block,
+@@ -6026,6 +6081,7 @@ fn second_plane(
+         drawable: None,
+         plane: None,
+         copied_over: false,
++        charged: AtomicBool::new(false),
+         _under: None,
+     });
+     Ok(plane)
+@@ -12402,6 +12458,7 @@ impl Device {
+             drawable: None,
+             plane: None,
+             copied_over: false,
++            charged: AtomicBool::new(false),
+             _under: Some(Under::Surface {
+                 _block: made.block,
+                 d3d11: general,
+@@ -12477,6 +12534,23 @@ impl Device {
+ }
+ 
+ impl Texture {
++    /// No Metal counterpart: names the texture's memory as `tag`'s, with the consumer's own
++    /// `note`, in [`Counters::charged`](crate::Counters::charged). The first name of a memory
++    /// stays: a view's, a heap's texture's and a texture's over a buffer is its parent's memory.
++    /// A texture buffer names nothing, its bytes being its buffer's.
++    pub fn charge(&self, tag: u64, note: u8) {
++        if let Some(image) = self.inner.image_of() {
++            image.charge((tag, note));
++        }
++    }
++
++    /// No Metal counterpart: the number of the texture's memory while it lives, a
++    /// [`Charge::key`](crate::Charge::key) where it is named; `None` for a texture buffer and a
++    /// swapchain's image.
++    pub fn memory_key(&self) -> Option<usize> {
++        self.inner.image_of()?.memory_key()
++    }
++
+     /// The texture's image, for an upload to hold.
+     pub(crate) fn held_image(&self) -> Arc<Image> {
+         Arc::clone(self.inner.imaged())

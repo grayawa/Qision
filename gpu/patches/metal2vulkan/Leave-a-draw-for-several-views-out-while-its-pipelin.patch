@@ -1,0 +1,531 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:13:19 +0800
+Subject: [PATCH] Leave a draw for several views out while its pipeline is
+ made, where asked
+
+A draw can need a VkPipeline its state's make did not make: the state's own,
+whose finish_pipeline has not ended, or the one of a form only the draw
+knows (the pass's formats, the vertex amplification). The draw then makes it
+on the thread that encodes, or waits there for the make in flight: the
+first-use wait. On a driver with nothing of it in its cache that is seconds
+for one pipeline. A compositor that draws the picture for a head's pose with
+such draws makes no picture meanwhile, and neither does anything else on its
+queue: on a headset, a minute of this was counted as 12 such waits of 8.7 s
+together, the longest 4.3 s, and the picture stood still for every process.
+
+Device::make_late_pipelines_with names who makes such pipelines. From then
+on a draw with vertex amplification above one and no shader stores
+records nothing where its VkPipeline is not made, and the make it would have
+waited for is handed over, once for a pipeline until that make ends. The
+draw of a later command buffer draws once it is made. A draw for several
+views is drawn again for the next pose, so what a frame lacks a later one
+has. Every other draw waits as before: a pass for one view may be drawn once
+and kept, and a draw left out of it would stay missing. So does a draw an
+indirect command buffer's execution makes.
+
+Metal never leaves a draw out; no device does so unless its consumer asks.
+Metrics count the draws left out and the makes handed over, with their time.
+
+The content of another form is still lowered at the draw, on the thread that
+encodes (up to 174 ms a form in the same minute); only the driver's compile
+is taken off it.
+
+Tested on lavapipe with the validation layer: two frames without the draw,
+with one make handed over and no first-use wait, a draw for one view drawn
+meanwhile, then the frame with the draw once the make has run. No device's
+driver has run it yet.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/counters.rs   |  37 +++++
+ crates/metal2vulkan-runtime/src/device.rs     |  32 ++++
+ crates/metal2vulkan-runtime/src/render.rs     | 146 +++++++++++++++++-
+ .../src/render_encoder.rs                     |  25 ++-
+ .../src/tests/amplification.rs                |  97 ++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ 6 files changed, 336 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 638f241cf15bc820bf74765816d87f22eb242410..ae1b5ba17febb4d3df79c4c1363cd06c02558943 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -1175,6 +1175,11 @@ struct Atomics {
+     content_makes: [AtomicU64; 3],
+     /// [`Metrics::failed_finishes`].
+     failed_finishes: AtomicU64,
++    /// [`Metrics::left_out_draws`].
++    left_out_draws: AtomicU64,
++    /// The pipelines made for draws left out: their count, total and longest nanoseconds
++    /// ([`Metrics::late_pipelines`]).
++    late_pipelines: [AtomicU64; 3],
+     /// [`Counters::variant_makes`].
+     variant_makes: Mutex<VariantMakes>,
+     blocks_made: AtomicU64,
+@@ -1754,6 +1759,20 @@ impl Counters {
+         self.atomics.failed_finishes.fetch_add(1, Relaxed);
+     }
+ 
++    /// One more draw left out while its `VkPipeline` is made ([`Metrics::left_out_draws`]).
++    pub(crate) fn left_out_draw(&self) {
++        self.atomics.left_out_draws.fetch_add(1, Relaxed);
++    }
++
++    /// One more make for draws left out ended, after `nanos` nanoseconds
++    /// ([`Metrics::late_pipelines`]).
++    pub(crate) fn late_pipeline(&self, nanos: u64) {
++        let [count, total, longest] = &self.atomics.late_pipelines;
++        count.fetch_add(1, Relaxed);
++        total.fetch_add(nanos, Relaxed);
++        longest.fetch_max(nanos, Relaxed);
++    }
++
+     /// One more graphics pipeline library of `part` made, in `nanos` nanoseconds
+     /// ([`Metrics::front_libraries_made`], [`Metrics::back_libraries_made`]).
+     pub(crate) fn library_made(&self, part: LibraryPart, nanos: u64) {
+@@ -2994,6 +3013,10 @@ impl Counters {
+             finished_pipelines: finished[0],
+             finished_pipeline_nanos: finished[1],
+             failed_finishes: a.failed_finishes.load(Relaxed),
++            left_out_draws: a.left_out_draws.load(Relaxed),
++            late_pipelines: a.late_pipelines[0].load(Relaxed),
++            late_pipeline_nanos: a.late_pipelines[1].load(Relaxed),
++            late_pipeline_max_nanos: a.late_pipelines[2].load(Relaxed),
+             blocks_made: a.blocks_made.load(Relaxed),
+             block_bytes_made: a.block_bytes_made.load(Relaxed),
+             consumer_allocations: a.consumer_allocations.load(Relaxed),
+@@ -3985,6 +4008,20 @@ pub struct Metrics {
+     /// ([`first_use_unfinished_waits`](Self::first_use_unfinished_waits)), and reports the
+     /// driver's error where that make fails too.
+     pub failed_finishes: u64,
++    /// No Metal counterpart: draws of an encoder of several vertex amplifications that were left
++    /// out because their `VkPipeline` was not made yet
++    /// ([`Device::make_late_pipelines_with`](crate::Device::make_late_pipelines_with)): each
++    /// records nothing, and the same draw of a later command buffer draws once the make ended.
++    pub left_out_draws: u64,
++    /// The makes handed over for such draws that ended, made or failed: each makes what the draw
++    /// left out would have waited for.
++    pub late_pipelines: u64,
++    /// The nanoseconds of [`host_time`](crate::host_time) the
++    /// [`late_pipelines`](Self::late_pipelines) took, in total.
++    pub late_pipeline_nanos: u64,
++    /// The longest of the [`late_pipelines`](Self::late_pipelines), in nanoseconds; a maximum
++    /// since the device was made.
++    pub late_pipeline_max_nanos: u64,
+     /// `VkDeviceMemory` allocations made: the allocations blocks are ranges of (the texture
+     /// blocks among them), the zero source and the parameter ring's blocks.
+     pub blocks_made: u64,
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 3a1c77a886a91a1344951df6c090334b44c7f822..f9bb2402edcdc9eb44eaf96e136e8eb19f4fd664 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -248,6 +248,9 @@ fn role(core: &Arc<Core>) -> Role {
+ 
+ type FormatFeatures = (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2);
+ 
++/// What runs the make of a pipeline a draw was left out for ([`Device::make_late_pipelines_with`]).
++pub(crate) type Late = Box<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
++
+ /// The device itself: what the runtime's threads, every block and every object a command buffer
+ /// keeps hold.
+ pub(crate) struct Core {
+@@ -636,6 +639,9 @@ pub(crate) struct Core {
+     pub(crate) places: Places,
+     /// The zero source, once the block-maker thread made it ([`crate::fill::zeros`]).
+     pub(crate) filler: OnceLock<Filler>,
++    /// Who makes the `VkPipeline` of a draw that is left out, once the consumer named one
++    /// ([`Device::make_late_pipelines_with`]): unset, every draw waits for its pipeline.
++    pub(crate) late: OnceLock<Late>,
+     pub(crate) recorders: Recorders,
+     pub(crate) work: Work,
+     pub(crate) done: Done,
+@@ -1567,6 +1573,7 @@ impl Device {
+             claims: Mutex::new(HashMap::new()),
+             places: Places::new(),
+             filler: OnceLock::new(),
++            late: OnceLock::new(),
+             recorders: Recorders::new(family),
+             work,
+             done,
+@@ -1833,6 +1840,31 @@ impl Device {
+         f(*queue)
+     }
+ 
++    /// No Metal counterpart: from now on a draw of an encoder whose vertex amplification count is
++    /// above one does not wait for the driver's compiler. Where the `VkPipeline` it needs is not
++    /// made, the draw records nothing
++    /// ([`Metrics::left_out_draws`](crate::Metrics::left_out_draws)), and the make it would have
++    /// waited for is handed to `run`, once for a pipeline until that make ends, on the thread that
++    /// encodes: `run` returns at once and has the job run on a thread of the consumer's own, as
++    /// its [`RenderPipelineState::finish_pipeline`](crate::RenderPipelineState::finish_pipeline)
++    /// calls run. The same draw of a later command buffer draws once the make ended.
++    ///
++    /// Metal compiles a state when it is made, so none of its draws waits. Here a draw can need a
++    /// `VkPipeline` its state's make did not make (another form of the state, or a main one whose
++    /// finish has not ended), and a driver can take seconds for one. A draw for several views is a
++    /// draw of a picture for the head's pose, drawn again for the next pose: without it for some
++    /// frames an object is missing, while a wait holds every later command buffer of its queue and
++    /// the whole picture stands still. Every other draw waits as before: what it draws may be kept.
++    ///
++    /// The first call's `run` stays; a later call does nothing. A job dropped unrun leaves its
++    /// pipeline unmade for good while the state lives, its draws left out.
++    pub fn make_late_pipelines_with(
++        &self,
++        run: impl Fn(Box<dyn FnOnce() + Send>) + Send + Sync + 'static,
++    ) {
++        let _ = self.shared.core.late.set(Box::new(run));
++    }
++
+     /// No Metal counterpart: the device's metrics and gauges. The handle stays readable after the
+     /// device is torn down.
+     pub fn counters(&self) -> Counters {
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index e4fce0fe1c7f2ff1595e2d92c5158bccc87228ad..5eb8a46fdfc0ee1d206d79fef332b8ca3c0f3933 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -136,7 +136,7 @@ use metal2vulkan::pipeline::{
+ use metal2vulkan::Budget;
+ use std::collections::HashSet;
+ use std::ffi::CString;
+-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+ 
+ /// `MTLRenderPipelineState`.
+@@ -1219,6 +1219,9 @@ pub(crate) struct Main {
+     making: Mutex<bool>,
+     /// Signalled when a make ends, made or failed: a draw waiting for it looks again.
+     ended: Condvar,
++    /// Whether a make of it was handed over for draws left out and has not ended
++    /// ([`Main::made_or_handed`]): one is handed over at a time.
++    late: AtomicBool,
+ }
+ 
+ #[cfg(test)]
+@@ -1371,6 +1374,27 @@ impl Main {
+             .map(|r| r.map_err(|(call, result)| Error::Vulkan { call, result }))
+     }
+ 
++    /// The pipeline, or its permanent refusal, where it is resolved; else `None`, waiting for
++    /// nothing, `hand` called where no make of it handed over is still to end
++    /// ([`Main::late_ended`]): for a draw that is left out rather than wait
++    /// ([`RenderCompiled::pipeline_made`]).
++    pub(crate) fn made_or_handed(
++        &self,
++        hand: impl FnOnce(),
++    ) -> Option<Result<vk::Pipeline, Error>> {
++        let resolved = self.resolved();
++        if resolved.is_none() && !self.late.swap(true, Relaxed) {
++            hand();
++        }
++        resolved
++    }
++
++    /// The make handed over by [`made_or_handed`](Self::made_or_handed) ended: where it failed
++    /// transiently, the next draw left out hands one over again.
++    pub(crate) fn late_ended(&self) {
++        self.late.store(false, Relaxed);
++    }
++
+     /// Makes the pipeline with `make` on the calling thread, where it is neither resolved nor being
+     /// made: its nanoseconds where this made it, `None` where it is already made or another thread
+     /// is making it, or the error (permanent Vulkan refusals are cached and returned immediately;
+@@ -3801,6 +3825,126 @@ impl RenderCompiled {
+         }
+     }
+ 
++    /// [`pipeline`](Self::pipeline) for a draw that may be left out
++    /// ([`Device::make_late_pipelines_with`](crate::Device::make_late_pipelines_with)): the
++    /// `VkPipeline` where it is made, waiting for no make; else `None`, and the make the draw would
++    /// have waited for is handed to the consumer's maker, once until it ends
++    /// ([`make_late`](Self::make_late)). On a device whose consumer named no maker, `pipeline`
++    /// itself.
++    ///
++    /// Err: as `pipeline`, a refusal the driver gave for good among them.
++    pub(crate) fn pipeline_made(
++        self: &Arc<Self>,
++        topology: vk::PrimitiveTopology,
++        raster: Raster,
++        words: bool,
++        inputs: bool,
++    ) -> Result<Option<vk::Pipeline>, Error> {
++        let Some(late) = self.core.late.get() else {
++            return self.pipeline(topology, raster, words, inputs).map(Some);
++        };
++        if raster.positions && self.interpolates_at_sample {
++            return Err(Error::Unsupported(Gap::Draw {
++                kind: crate::DrawKind::SamplePositions,
++            }));
++        }
++        if !inputs && self.needs_own_inputs() {
++            return Err(Error::Unsupported(Gap::Draw {
++                kind: crate::DrawKind::FetchedAttachment,
++            }));
++        }
++        let hand = || {
++            let me = Arc::clone(self);
++            late(Box::new(move || me.make_late(topology, raster, words, inputs)));
++        };
++        (self.drawn_cell(topology, raster, words, inputs, |cell| cell.made_or_handed(hand)))
++            .transpose()
++    }
++
++    /// Makes what [`pipeline`](Self::pipeline) makes for such a draw, on the thread the consumer's
++    /// maker runs it on, waiting for a make of it in flight as a draw does, and counts it
++    /// ([`Metrics::late_pipelines`](crate::Metrics::late_pipelines)): no first-use wait, as no
++    /// encoding call waited.
++    fn make_late(
++        &self,
++        topology: vk::PrimitiveTopology,
++        raster: Raster,
++        words: bool,
++        inputs: bool,
++    ) {
++        let began = host_time();
++        let class = self.class(topology);
++        let polygons = matches!(
++            class,
++            vk::PrimitiveTopology::TRIANGLE_LIST | vk::PrimitiveTopology::PATCH_LIST
++        );
++        let key = Raster {
++            clamp: raster.clamp,
++            lines: raster.lines && polygons,
++            positions: raster.positions,
++        };
++        let form = inputs || self.bare.is_none();
++        let (cells, word_cells) = self.cells_of(form);
++        let plain = Self::cell(self.named, cells, (class, key), |cell| {
++            cell.waited(|| self.make_formed(class, key, form))
++        });
++        if let (true, Some(word_cells), Ok(_)) = (words, word_cells, &plain) {
++            let _ = Self::cell(self.named, word_cells, (class, key), |cell| {
++                cell.waited(|| self.make_twin(class, key, form))
++            });
++        }
++        self.core
++            .counters
++            .late_pipeline(host_time().saturating_sub(began));
++        self.drawn_cell(topology, raster, words, inputs, Main::late_ended);
++    }
++
++    /// `with` of the cell whose `VkPipeline` a draw of `topology` under `raster` takes, as
++    /// [`pipeline`](Self::pipeline) finds it: the words twin's where `words` and the content has
++    /// one, of the form `inputs` names.
++    fn drawn_cell<T>(
++        &self,
++        topology: vk::PrimitiveTopology,
++        raster: Raster,
++        words: bool,
++        inputs: bool,
++        with: impl FnOnce(&Main) -> T,
++    ) -> T {
++        let class = self.class(topology);
++        let polygons = matches!(
++            class,
++            vk::PrimitiveTopology::TRIANGLE_LIST | vk::PrimitiveTopology::PATCH_LIST
++        );
++        let raster = Raster {
++            clamp: raster.clamp,
++            lines: raster.lines && polygons,
++            positions: raster.positions,
++        };
++        let (cells, word_cells) = self.cells_of(inputs || self.bare.is_none());
++        let cells = match (words, word_cells) {
++            (true, Some(word_cells)) => word_cells,
++            _ => cells,
++        };
++        Self::cell(self.named, cells, (class, raster), with)
++    }
++
++    /// `with` of the cell of `cells` for `class` under `raster`, as [`found`](Self::found) picks
++    /// it: a main one, or another's, entered where there is none.
++    fn cell<T>(
++        named: Option<vk::PrimitiveTopology>,
++        cells: &Cells,
++        (class, raster): (vk::PrimitiveTopology, Raster),
++        with: impl FnOnce(&Main) -> T,
++    ) -> T {
++        use vk::PrimitiveTopology as Class;
++        let polygons = matches!(class, Class::TRIANGLE_LIST | Class::PATCH_LIST);
++        match raster == Raster::default() {
++            true if polygons => with(&cells.primary),
++            true if named == Some(class) => with(&cells.named),
++            _ => with(&cells.later_cell(class, raster)),
++        }
++    }
++
+     /// The cells of the content's `VkPipeline`s of the own inputs form where `inputs`, else of
+     /// the no inputs form ([`Bare`]), and of its words twin's of the form, where it has a twin.
+     fn cells_of(&self, inputs: bool) -> (&Cells, Option<&Cells>) {
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index c14b5f9f53f87e7807c54316d158c11715e68e18..e048dfc59206b8dd044bf8722218e5153adddcfe 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -189,6 +189,18 @@ use std::sync::Arc;
+ 
+ mod tile;
+ 
++fn may_skip_draw(views: u32, writes_memory: bool) -> bool {
++    views > 1 && !writes_memory
++}
++
++#[test]
++fn only_repeated_draws_without_shader_stores_may_be_skipped() {
++    assert!(may_skip_draw(2, false));
++    assert!(!may_skip_draw(2, true));
++    assert!(!may_skip_draw(1, true));
++    assert!(!may_skip_draw(1, false));
++}
++
+ /// `MTLViewport`: an origin and size in pixels, and a depth range.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct Viewport {
+@@ -5568,7 +5580,18 @@ impl RenderCommandEncoder {
+         // The content's `VkPipeline` of its pass's form (`crate::render_pass`): a pass of the no
+         // inputs form binds no set 3, its pipeline reading every attachment by the copy form.
+         let own_inputs = self.own_inputs();
+-        let pipeline = compiled.pipeline(topology, self.raster, words, own_inputs)?;
++        // A later pose can redraw colour, but a later command may need this draw's shader
++        // stores immediately. Wait for those even on a draw for both eyes.
++        let pipeline = match may_skip_draw(self.amplification.count, draws.writes_memory) {
++            false => compiled.pipeline(topology, self.raster, words, own_inputs)?,
++            true => match compiled.pipeline_made(topology, self.raster, words, own_inputs)? {
++                Some(pipeline) => pipeline,
++                None => {
++                    self.core.counters.left_out_draw();
++                    return Ok(());
++                }
++            },
++        };
+         let discards = compiled.discards();
+         let writes_memory = draws.writes_memory;
+         // Only extend the split run past ordinary colour draws. Other draws (including
+diff --git a/crates/metal2vulkan-runtime/src/tests/amplification.rs b/crates/metal2vulkan-runtime/src/tests/amplification.rs
+index 4bfc327d052c542dfc8efdb5ec18261e3807bb98..a027f7280a0633fd55bf6c1a4589b8d6de582b58 100644
+--- a/crates/metal2vulkan-runtime/src/tests/amplification.rs
++++ b/crates/metal2vulkan-runtime/src/tests/amplification.rs
+@@ -6,6 +6,30 @@
+ //! value is what plain Metal wrote for the same functions, viewports and mappings (a Metal probe
+ //! on an M6 under macOS 27.2).
+ 
++/// A draw that does not wait hands the make of its pipeline over once, and again only after that
++/// make ended with nothing made; a pipeline made is read, and nothing is handed over.
++#[test]
++fn a_pipeline_not_made_is_handed_over_once_until_its_make_ends() {
++    use crate::render::Main;
++    use ash::vk::{self, Handle};
++    let cell = Main::default();
++    let handed = std::cell::Cell::new(0);
++    let hand = || handed.set(handed.get() + 1);
++    assert!(cell.made_or_handed(hand).is_none());
++    assert!(cell.made_or_handed(hand).is_none());
++    assert_eq!(handed.get(), 1, "one make at a time");
++    // The make failed for the moment: the next draw hands it over again.
++    cell.late_ended();
++    assert!(cell.made_or_handed(hand).is_none());
++    assert_eq!(handed.get(), 2);
++    let pipeline = vk::Pipeline::from_raw(7);
++    assert!(matches!(cell.make_ahead(|| Ok(pipeline)), Ok(Some(_))));
++    cell.late_ended();
++    let made = cell.made_or_handed(hand).map(|made| made.ok());
++    assert_eq!(made, Some(Some(pipeline)));
++    assert_eq!(handed.get(), 2, "a pipeline made is handed to nobody");
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod on_device {
+     use crate::tests::command::on_device::each_device;
+@@ -439,6 +463,79 @@ mod on_device {
+         });
+     }
+ 
++    /// A consumer that named a maker of late pipelines (`Device::make_late_pipelines_with`): a draw
++    /// for two views whose pipeline is not made records nothing, frame after frame, and its make is
++    /// handed over once; when that make ran, the same draw of the next command buffer draws. A draw
++    /// of one view waits for its pipeline as every draw did. The state's main pipelines are made,
++    /// as a consumer's finish makes them: the amplified draw needs another form of the state.
++    #[test]
++    fn every_device_leaves_a_draw_for_two_views_out_while_its_pipeline_is_made() {
++        let Some(library) = library(&engine_dir().join("rt6_amplified.ll")) else {
++            return;
++        };
++        let d = descriptor(&library, PLAIN, PixelFormat::R32Uint);
++        each_device(Label::AmplificationLate, |name, _, device| {
++            type Job = Box<dyn FnOnce() + Send>;
++            let jobs: Arc<Mutex<Vec<Job>>> = Arc::default();
++            let handed = Arc::clone(&jobs);
++            device.make_late_pipelines_with(move |job| handed.lock().unwrap().push(job));
++            let state = state(name, &device, &d);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let two = [[1, 0], [0, 0]].map(mapping);
++            let halves = [0.0, f64::from(SIDE)].map(|x| viewport([x, 0.0, 16.0, 16.0]));
++            // What the left and the right half hold after a pass that clears and draws once.
++            let frame = |views: u32| -> [u32; 2] {
++                let t = target(&device, PixelFormat::R32Uint, [2 * SIDE, SIDE, 1]);
++                let mut p = pass(&t, None);
++                let clear = f64::from(CLEAR);
++                p.color_attachments[0].clear_color = ClearColor {
++                    red: clear,
++                    green: clear,
++                    blue: clear,
++                    alpha: clear,
++                };
++                p.color_attachments[0].store_action = crate::StoreAction::Store;
++                let ok = |r: Result<(), Error>| r.unwrap_or_else(|e| panic!("{name}: {e}"));
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                let mut encoder = (command_buffer.render_command_encoder(&p)).expect("an encoder");
++                ok(encoder.set_render_pipeline_state(&state));
++                ok(encoder.set_viewports(&halves));
++                if views == 2 {
++                    ok(encoder.set_vertex_amplification_count(2, Some(&two)));
++                }
++                ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                encoder.end_encoding();
++                run(name, &command_buffer);
++                [0, 1].map(|half| {
++                    let got = texels(&t, [half * SIDE, 0, SIDE, SIDE], 0, 1);
++                    assert!(got.iter().all(|&w| w == got[0]), "{name}: {half}");
++                    got[0]
++                })
++            };
++            let counted = || {
++                let m = device.counters().metrics();
++                (m.left_out_draws, m.late_pipelines)
++            };
++            let waits = || device.counters().metrics().first_use_waits;
++            let waited = waits();
++            assert_eq!(frame(2), [CLEAR; 2], "{name}: nothing drawn");
++            assert_eq!(frame(2), [CLEAR; 2], "{name}: nothing drawn the second time");
++            assert_eq!(counted(), (2, 0), "{name}");
++            assert_eq!(jobs.lock().unwrap().len(), 1, "{name}: one make handed over");
++            assert_eq!(waits(), waited, "{name}: no draw waited");
++            // One view: the state's own pipeline, which is made; and it waits where it is not.
++            let [left, right] = frame(1);
++            assert!(left != CLEAR && right == CLEAR, "{name}: {left:#x} {right:#x}");
++            assert_eq!(counted(), (2, 0), "{name}: a draw of one view is not left out");
++            let made: Vec<Job> = jobs.lock().unwrap().drain(..).collect();
++            made.into_iter().for_each(|job| job());
++            assert_eq!(frame(2), [0x101, 0x100], "{name}: drawn once its pipeline is made");
++            assert_eq!(counted(), (2, 1), "{name}");
++            assert!(jobs.lock().unwrap().is_empty(), "{name}: nothing more to make");
++            println!("{name}: two frames without the draw, then with it");
++        });
++    }
++
+     /// The pass visionOS draws two eyes in: an amplification for each viewport and layer of a
+     /// two-layer target of 4 `Memoryless` samples, colour, depth and stencil, each layer resolved
+     /// into its slice. The second viewport begins half a pixel into a column, so a resolve of
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index adbebfc0ea24819e336be4e1cc3477fa173c0d8f..fe90bde134cd1c536119678420f74e5bb01312ab 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -128,6 +128,7 @@ labels! {
+     Amplification = "amplification",
+     AmplificationCounts = "amplification_counts",
+     AmplificationEyes = "amplification_eyes",
++    AmplificationLate = "amplification_late",
+     AmplificationResolve = "amplification_resolve",
+     AnnouncedOvers = "announced_overs",
+     ArgumentSampling = "argument_sampling",

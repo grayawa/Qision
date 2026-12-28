@@ -1,0 +1,358 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 10:26:43 +0800
+Subject: [PATCH] Trace the dispatch behind each sampled compute drain
+
+The pass trace cannot distinguish a tile dispatch from subsequent
+compute work that marks the same segment for a queue drain. Preserve
+the order of the existing write tests in encoder.rs and attach the
+first match to the recording in command.rs. In submit.rs time the
+existing wait alone and clear the link on withdrawal. Report at
+retirement in pass_trace.rs to keep I/O outside the queue lock.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    |  11 +-
+ crates/metal2vulkan-runtime/src/encoder.rs    |  30 ++--
+ crates/metal2vulkan-runtime/src/pass_trace.rs | 133 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/submit.rs     |  21 ++-
+ 4 files changed, 179 insertions(+), 16 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index e89728c1a9b4c3d7743e99a35321452640a37fe3..5d120f2c003132fa1f39a6bf1bed8af93e761b91 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -481,7 +481,7 @@ impl Pushed {
+ 
+ /// What the GPU uses: the recorder, the segments, and the blocks kept until retirement.
+ pub(crate) struct Gpu {
+-    trace: Option<Box<crate::pass_trace::Trace>>,
++    pub(crate) trace: Option<Box<crate::pass_trace::Trace>>,
+     pub(crate) recorder: Option<Recorder>,
+     pub(crate) segments: Vec<Segment>,
+     /// Each heap's block the commands use (`useHeap:`), once: a block released meanwhile is
+@@ -2232,9 +2232,16 @@ impl Building {
+     }
+ 
+     /// Marks the current segment as having executed a compute dispatch that writes buffer memory.
+-    pub(crate) fn note_compute_write(&mut self) {
++    pub(crate) fn note_compute_write(
++        &mut self,
++        tile: bool,
++        reason: crate::pass_trace::WriteReason,
++    ) {
+         if self.device.core().adreno_drain_compute_bda {
+             self.last().compute_wrote = true;
++            if let Some(trace) = &mut self.gpu.trace {
++                trace.mark_drain(self.gpu.segments.len() - 1, tile, reason);
++            }
+         }
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 0ada759ae001c0f273508c523843b8ce35a0b193..acd034f6798d71c7396d05431ec1d4df1725cf48 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -3080,17 +3080,25 @@ impl Building {
+             // stores) can race with subsequent BDA vertex reads on Qualcomm proprietary drivers.
+             // Texture-only compute passes (e.g. CoreAnimation blur/backdrop/compositing) do not
+             // need a full vkQueueWaitIdle drain.
+-            let wrote_buffer = interface.writes_unbound
+-                || interface.buffers.iter().any(|&(slot, access)| {
+-                    access.writes()
+-                        && matches!(accesses.slots.get(slot as usize), Some(Slot::Buffer { .. }))
+-                })
+-                || accesses
+-                    .declared
+-                    .iter()
+-                    .any(|(_, access, texture, ..)| access.writes() && texture.is_none());
+-            if wrote_buffer {
+-                self.note_compute_write();
++            use crate::pass_trace::WriteReason;
++            let reason = if interface.writes_unbound {
++                Some(WriteReason::Unbound)
++            } else if let Some(&(slot, _)) = interface.buffers.iter().find(|&&(slot, access)| {
++                access.writes()
++                    && matches!(accesses.slots.get(slot as usize), Some(Slot::Buffer { .. }))
++            }) {
++                Some(WriteReason::Bound(slot))
++            } else if accesses
++                .declared
++                .iter()
++                .any(|(_, access, texture, ..)| access.writes() && texture.is_none())
++            {
++                Some(WriteReason::Declared)
++            } else {
++                None
++            };
++            if let Some(reason) = reason {
++                self.note_compute_write(interface.tile.is_some(), reason);
+             }
+         }
+         wrote
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index cdef3f36c5ede8e44e0506974348aa4e926471dc..ba665e3fe4e4e6b06ed5905db8794bcd112398dd 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -9,7 +9,7 @@ use ash::vk;
+ use std::fmt::Write;
+ use std::io::Write as _;
+ use std::sync::atomic::{AtomicUsize, Ordering};
+-use std::sync::OnceLock;
++use std::sync::{Arc, OnceLock};
+ 
+ const MAX_SPANS: u32 = 256;
+ 
+@@ -34,6 +34,46 @@ struct Drawn {
+     more: bool,
+ }
+ 
++/// The first predicate that marked a segment for a queue drain.
++pub(crate) enum WriteReason {
++    Unbound,
++    Bound(u32),
++    Declared,
++}
++
++/// Shared only for sampled segments. The submission thread fills in the wait once, after
++/// successful submission. Retirement prints it without doing any I/O under the queue lock.
++pub(crate) struct Drain {
++    segment: usize,
++    dispatch: usize,
++    tile: bool,
++    reason: WriteReason,
++    wait: OnceLock<(u64, u64, bool)>,
++}
++
++impl Drain {
++    pub(crate) fn measure<E>(&self, wait: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
++        let begin = times::host_time();
++        let result = wait();
++        let end = times::host_time();
++        let _ = self.wait.set((begin, end, result.is_ok()));
++        result
++    }
++
++    fn line(&self, recording: u64, commit: u64) -> Option<String> {
++        let &(begin, end, ok) = self.wait.get()?;
++        let reason = match self.reason {
++            WriteReason::Bound(slot) => format!("bound:{slot}"),
++            WriteReason::Unbound => "unbound".into(),
++            WriteReason::Declared => "declared".into(),
++        };
++        Some(format!(
++            "m2v-drain recording={recording} commit={commit} segment={} dispatch={} tile={} reason={reason} begin={begin} end={end} ok={ok}",
++            self.segment, self.dispatch, self.tile
++        ))
++    }
++}
++
+ /// A private, bounded query pool. Dropped command buffers never lend out unwritten queries.
+ pub(crate) struct Trace {
+     pool: vk::QueryPool,
+@@ -44,6 +84,8 @@ pub(crate) struct Trace {
+     /// render encoder's.
+     open: Vec<u32>,
+     truncated: bool,
++    dispatches: usize,
++    drains: Vec<Arc<Drain>>,
+ }
+ 
+ fn sampled() -> bool {
+@@ -77,6 +119,8 @@ impl Trace {
+             spans: Vec::new(),
+             open: Vec::new(),
+             truncated: false,
++            dispatches: 0,
++            drains: Vec::new(),
+         }))
+     }
+ 
+@@ -192,12 +236,40 @@ impl Trace {
+         self.spans.get_mut(at as usize)
+     }
+ 
++    /// mark_dispatch runs before the first piece of this dispatch is recorded. Count every
++    /// physical C span, including those nested under T and any past the query limit.
++    pub(crate) fn mark_drain(&mut self, segment: usize, tile: bool, reason: WriteReason) {
++        if self
++            .drains
++            .last()
++            .is_some_and(|last| last.segment == segment)
++        {
++            return;
++        }
++        self.drains.push(Arc::new(Drain {
++            segment,
++            dispatch: self.dispatches,
++            tile,
++            reason,
++            wait: OnceLock::new(),
++        }));
++    }
++
++    pub(crate) fn drain(&self, segment: usize) -> Option<Arc<Drain>> {
++        let i = self
++            .drains
++            .binary_search_by_key(&segment, |d| d.segment)
++            .ok()?;
++        Some(Arc::clone(&self.drains[i]))
++    }
++
+     pub(crate) fn dispatch(
+         &mut self,
+         device: &ash::Device,
+         command: vk::CommandBuffer,
+         groups: Option<[u32; 3]>,
+     ) {
++        self.dispatches += 1;
+         self.start(device, command, || match groups {
+             Some([x, y, z]) => format!("C{x}x{y}x{z}"),
+             None => "Cindirect".into(),
+@@ -297,6 +369,11 @@ impl Trace {
+         }) {
+             let _ = writeln!(std::io::stderr().lock(), "{line}");
+         }
++        for drain in &self.drains {
++            if let Some(line) = drain.line(self.recording, self.committed) {
++                let _ = writeln!(std::io::stderr().lock(), "{line}");
++            }
++        }
+         // SAFETY: only this recording used the pool. It has retired, or was never submitted.
+         unsafe { core.device.destroy_query_pool(self.pool, None) };
+     }
+@@ -332,6 +409,8 @@ fn completed_passes_do_not_need_calibration() {
+         ],
+         open: Vec::new(),
+         truncated: false,
++        dispatches: 0,
++        drains: Vec::new(),
+     };
+     let duration = |first| match first {
+         0 => Some(42),
+@@ -361,6 +440,8 @@ fn a_dispatch_inside_a_render_encoder_leaves_the_encoder_open() {
+         spans: vec![span("R"), span("T")],
+         open: vec![0, 1],
+         truncated: false,
++        dispatches: 0,
++        drains: Vec::new(),
+     };
+     trace.draw("tile", 1, None);
+     assert_eq!(trace.open.pop(), Some(1));
+@@ -436,8 +517,58 @@ fn discard_label_reports_colour_depth_and_stencil_bits() {
+             }],
+             open: vec![0],
+             truncated: false,
++            dispatches: 0,
++            drains: Vec::new(),
+         };
+         trace.discard(mask);
+         assert_eq!(trace.spans[0].label, expected);
+     }
+ }
++
++#[test]
++fn sampled_drains_keep_the_first_writer_and_only_report_actual_waits() {
++    let mut trace = Trace {
++        pool: vk::QueryPool::null(),
++        recording: 1,
++        committed: 2,
++        spans: Vec::new(),
++        open: Vec::new(),
++        truncated: false,
++        dispatches: 3,
++        drains: Vec::new(),
++    };
++    trace.mark_drain(1, true, WriteReason::Bound(7));
++    trace.dispatches += 1;
++    trace.mark_drain(1, false, WriteReason::Declared);
++    trace.mark_drain(3, false, WriteReason::Unbound);
++    trace.mark_drain(4, false, WriteReason::Declared);
++    assert!(trace.drain(2).is_none());
++    let drain = trace.drain(1).unwrap();
++    assert!(drain.line(1, 2).is_none());
++    let mut staged = crate::submit::Staged {
++        seq: Some(7),
++        drain_after: true,
++        ..Default::default()
++    };
++    assert_eq!(staged.drain(|| Err(41)), Err(41)); // unsampled
++    staged.drain_trace = Some(drain);
++    staged.drain(|| Ok::<_, ()>(())).unwrap();
++    let line = trace.drains[0].line(1, 2).unwrap();
++    assert!(line.starts_with(
++        "m2v-drain recording=1 commit=2 segment=1 dispatch=3 tile=true reason=bound:7 begin="
++    ));
++    let &(begin, end, _) = trace.drains[0].wait.get().unwrap();
++    assert!(end >= begin && line.ends_with(&format!("begin={begin} end={end} ok=true")));
++    let next = trace.drain(3).unwrap();
++    staged.drain_trace = Some(Arc::clone(&next));
++    assert_eq!(staged.drain(|| Err(42)), Err(42));
++    let line = next.line(1, 2).unwrap();
++    assert!(line.contains("segment=3 dispatch=4 tile=false reason=unbound"));
++    assert!(line.ends_with("ok=false"));
++    staged.drain_trace = trace.drain(4);
++    assert_eq!(staged.withdraw_guest(), Some(7));
++    staged
++        .drain(|| -> Result<(), ()> { panic!("withdrawn segment") })
++        .unwrap();
++    assert!(trace.drain(4).unwrap().line(1, 2).is_none());
++}
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index ab95a3d9ef6de1b114b7debacff42f78d2f81313..dc50c1452eac170f11f525a96c473ff103ce499c 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -979,9 +979,21 @@ pub(crate) struct Staged {
+     pub(crate) binary_waits: Option<(Arc<CbInner>, Vec<vk::Semaphore>)>,
+     /// Drain the queue after submitting this segment (Qualcomm Adreno compute->vertex BDA sync).
+     pub(crate) drain_after: bool,
++    pub(crate) drain_trace: Option<Arc<crate::pass_trace::Drain>>,
+ }
+ 
+ impl Staged {
++    /// The workaround and its error are independent of pass sampling.
++    pub(crate) fn drain<E>(&self, wait: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
++        if !self.drain_after {
++            return Ok(());
++        }
++        match &self.drain_trace {
++            Some(trace) => trace.measure(wait),
++            None => wait(),
++        }
++    }
++
+     /// Clears the guest command buffer, originating guest segment identity, and drain marker when
+     /// withdrawing this segment after OOM, returning its command buffer's commit number if it was a
+     /// guest segment. Any replacement runtime layout-transition command attached afterwards leaves
+@@ -991,6 +1003,7 @@ impl Staged {
+         self.command = None;
+         self.segment = None;
+         self.drain_after = false;
++        self.drain_trace = None;
+         Some(seq)
+     }
+ }
+@@ -2896,6 +2909,9 @@ impl WorkState {
+             }
+         }
+         let mut staged = stage(segment, at, &mut group.watch);
++        if staged.drain_after {
++            staged.drain_trace = pending.gpu.trace.as_ref().and_then(|t| t.drain(at.1));
++        }
+         if !segment.binary_waits.is_empty() {
+             let waits = segment.binary_waits.iter().map(|&(wait, _)| wait).collect();
+             staged.binary_waits = Some((Arc::clone(&entry.cb), waits));
+@@ -4346,9 +4362,10 @@ fn calls(
+         let last = at + 1 == parts.len();
+         sync_used = call(core, queue, part, last)
+             .map_err(|(result, timed)| (at, CallError::Submit(result, timed)))?;
+-        if part.last().is_some_and(|staged| staged.drain_after) {
++        if let Some(staged) = part.last() {
+             // SAFETY: The queue lock spans both the submit and the drain.
+-            unsafe { core.device.queue_wait_idle(*queue) }
++            staged
++                .drain(|| unsafe { core.device.queue_wait_idle(*queue) })
+                 .map_err(|result| (at, CallError::Drain(result)))?;
+         }
+     }

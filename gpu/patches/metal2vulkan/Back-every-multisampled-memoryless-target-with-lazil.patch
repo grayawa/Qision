@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:40:28 +0800
+Subject: [PATCH] Back every multisampled memoryless target with lazily
+ allocated memory
+
+A standalone Memoryless texture took a transient image only where its
+usage is RenderTarget alone and its format is read in place as it is.
+visionOS makes a 4x colour target of both eyes for every frame, 86.5 MiB
+at 3360 x 1680: in one minute the pool asked the driver for 30 GB in 385
+calls, 5.5 s of waiting on the calling threads.
+
+A multisampled 2D one now takes it whatever other usages it names, as no
+shader takes such a texture at a slot, and so does an extended-range
+format held as its codes, whose input attachment's texel the function
+decodes. An Adreno 840 makes the allocation in no measurable time, where
+86.5 MiB of ordinary memory take 7 to 15 ms, commits no page to passes
+that discard the target, and runs an empty pass of such a colour and
+depth target in 0.71 ms in place of 3.0 ms.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  2 +-
+ .../src/tests/extended_range.rs               | 28 ++++++++++--
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  2 +
+ .../src/tests/memoryless.rs                   | 44 +++++++++++++++++--
+ crates/metal2vulkan-runtime/src/texture.rs    | 15 +++++--
+ 5 files changed, 81 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index aeb43ecc2548c4ffafce4520a67fb4bacaf41a1b..dff418add1c622d68d5944a0f6995979ac5e9848 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -2613,7 +2613,7 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+   `TextureSampleCount`, `TextureSwizzleWithWrites`). A standalone texture of `Memoryless` storage
+   (`Device::new_texture`, `Device::new_texture_for_views`) whose usage is `RenderTarget` alone,
+   with the default swizzle and a single-plane format held without views of another format or a
+-  storage alias, is backed as a transient attachment (`VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT`)
++  storage alias (a multisampled 2D one whatever other usages it names, as no shader takes it), is backed as a transient attachment (`VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT`)
+   in dedicated lazily allocated memory (`VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT`, without
+   `HOST_VISIBLE` or `PROTECTED`) where the device offers such a memory type and its image format
+   query takes the usage: depth and stencil targets on every such device, and colour targets whose
+diff --git a/crates/metal2vulkan-runtime/src/tests/extended_range.rs b/crates/metal2vulkan-runtime/src/tests/extended_range.rs
+index 6d092a886aa7290e6510debc6fde032e48b581cb..0a3c6587fca1485651b15a7605a3c4532aee6857 100644
+--- a/crates/metal2vulkan-runtime/src/tests/extended_range.rs
++++ b/crates/metal2vulkan-runtime/src/tests/extended_range.rs
+@@ -1646,10 +1646,12 @@ pub(super) mod on_device {
+         use crate::tests::draw::on_device::{run, Buffers};
+         use crate::texture::TextureObject;
+         use crate::{
+-            ClearColor, ColorAttachmentDescriptor, Error, LoadAction, PrimitiveType,
++            ClearColor, ColorAttachmentDescriptor, Device, Error, LoadAction, PrimitiveType,
+             RenderPassDescriptor, RenderPipelineDescriptor, StoreAction,
+         };
++        use ash::vk;
+         use metal2vulkan::metal::{BlendFactor, BlendOperation};
++        use std::sync::atomic::Ordering::Relaxed;
+         let Some(library) = library_at(&engine_dir().join("rt6_samples.ll")) else {
+             return;
+         };
+@@ -1679,8 +1681,12 @@ pub(super) mod on_device {
+         att_desc.alpha_blend_operation = BlendOperation::Add;
+         pd.color_attachments[0] = Some(att_desc);
+ 
+-        each_device(Label::ExtendedRangeShaderBlendMsaa, |name, _, device| {
++        // A Private target, then a `Memoryless` one made transient, whose image takes no other read
++        // than its input attachment.
++        let runs = |name: &str, device: Device, storage_mode: StorageMode| {
+             let core = device.core();
++            (core.simulate_lazily_allocated)
++                .store(storage_mode == StorageMode::Memoryless, Relaxed);
+             let mut msaa_desc = TextureDescriptor::new(
+                 TextureType::Type2DMultisample,
+                 PixelFormat::BGRA10XR,
+@@ -1689,10 +1695,19 @@ pub(super) mod on_device {
+             );
+             msaa_desc.sample_count = SAMPLES;
+             msaa_desc.usage = TextureUsage::RENDER_TARGET;
+-            msaa_desc.storage_mode = StorageMode::Private;
++            msaa_desc.storage_mode = storage_mode;
+             let msaa = (device.new_texture_for_views(&msaa_desc))
+                 .unwrap_or_else(|e| panic!("{name}: 4x BGRA10_XR target: {e}"));
+ 
++            assert_eq!(
++                (TextureObject::object(&msaa).image_usage())
++                    .contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT),
++                // The attachment feedback loop reads through a texture, which a transient image is not.
++                storage_mode == StorageMode::Memoryless
++                    && msaa.takes_input()
++                    && !core.feedback_loop,
++                "{name}: a transient image"
++            );
+             let view = msaa
+                 .attachment(0, 0, None, 1)
+                 .unwrap_or_else(|e| panic!("{name}: attachment view: {e}"));
+@@ -1809,6 +1824,13 @@ pub(super) mod on_device {
+                 core.feedback_loop, inputs
+             );
+             drop((cb, queue, state, resolved, msaa, buffers));
++        };
++        each_device(Label::ExtendedRangeShaderBlendMsaa, |name, _, device| {
++            runs(name, device, StorageMode::Private)
+         });
++        each_device(
++            Label::ExtendedRangeShaderBlendTransient,
++            |name, _, device| runs(name, device, StorageMode::Memoryless),
++        );
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 61f92447a960af24cf9da083f2f716bcf21e2b02..c826e3d4680a6f55a891961e069f23963caa28de 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -486,6 +486,7 @@ labels! {
+     ExtendedRangeSrgbResolves = "extended_range_srgb_resolves",
+     ExtendedRangeSrgbTargets = "extended_range_srgb_targets",
+     ExtendedRangeShaderBlendMsaa = "extended_range_shader_blend_msaa",
++    ExtendedRangeShaderBlendTransient = "extended_range_shader_blend_transient",
+     ExtendedRangeSrgbTwins = "extended_range_srgb_twins",
+     ExtendedRangeTargets = "extended_range_targets",
+     FailedIdleWait = "failed_idle_wait",
+@@ -782,6 +783,7 @@ labels! {
+     MemorylessMsaaResolve = "memoryless_msaa_resolve",
+     MemorylessRefusals = "memoryless_refusals",
+     MemorylessStores = "memoryless_stores",
++    MemorylessTransient = "memoryless_transient",
+     MemorylessTransientFetch = "memoryless_transient_fetch",
+     MemorylessTransientFetchWithoutLoop = "memoryless_transient_fetch_without_loop",
+     MemorylessUses = "memoryless_uses",
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+index 3a1a7560ae926087cc0a35879cc01f901deedbaa..fdfe7b3d3d2709568d4e00a55725c85c4dc6817a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+@@ -250,7 +250,8 @@ mod on_device {
+ 
+     /// A `Memoryless` 4-sample colour attachment with `MultisampleResolve` defers its store so
+     /// uninterrupted passes discard the multisample buffer while resolving into the persistent
+-    /// target; an interruption keeps the store and resumes cleanly.
++    /// target; an interruption keeps the store and resumes cleanly. So do transient images, which
++    /// a device with lazily allocated memory makes of the same textures.
+     #[test]
+     fn multisample_resolve_discards_memoryless_source_and_survives_interruption() {
+         use crate::tests::draw::on_device::{
+@@ -258,14 +259,24 @@ mod on_device {
+             BLACK, BLUE, GREEN, SIDE,
+         };
+         use crate::{
+-            CullMode, LoadAction, PrimitiveType, RenderPassDescriptor, ScissorRect, StoreAction,
++            CullMode, Device, LoadAction, PrimitiveType, RenderPassDescriptor, ScissorRect,
++            StoreAction, Texture,
+         };
++        use ash::vk;
++        use std::sync::atomic::Ordering;
+         let Some(library) = examples() else {
+             return;
+         };
+         let mut pd = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+         pd.raster_sample_count = 4;
+-        each_device(Label::MemorylessMsaaResolve, |name, _, device| {
++        let depth_format = PixelFormat::Depth32FloatStencil8;
++        pd.depth_format = Some(depth_format);
++        pd.stencil_format = Some(depth_format);
++        let runs = |name: &str, device: Device, transient: bool| {
++            let core = device.core();
++            core.simulate_lazily_allocated
++                .store(transient, Ordering::Relaxed);
++            let name = &format!("{name}, lazy memory simulated: {transient}");
+             let drawn = state(name, &device, &pd);
+             let mut td = TextureDescriptor::new(
+                 TextureType::Type2DMultisample,
+@@ -277,6 +288,21 @@ mod on_device {
+             td.usage = TextureUsage::RENDER_TARGET;
+             td.storage_mode = StorageMode::Memoryless;
+             let msaa = device.new_texture_for_views(&td).unwrap();
++            td.pixel_format = depth_format;
++            let depth = device.new_texture_for_views(&td).unwrap();
++            // Transient where a draw reads the colour through its input attachment, or not at all;
++            // depth has no such read.
++            let made = |texture: &Texture| {
++                (TextureObject::object(texture).image_usage())
++                    .contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
++            };
++            let transient = transient || core.lazily_allocated != 0;
++            assert_eq!(made(&depth), transient, "{name}: the depth texture");
++            assert_eq!(
++                made(&msaa),
++                transient && core.render_pass_inputs && !core.feedback_loop,
++                "{name}: the colour texture"
++            );
+             let resolved = shared_target(
+                 &device,
+                 PixelFormat::RGBA8Unorm,
+@@ -287,6 +313,10 @@ mod on_device {
+             pass.color_attachments[0].load_action = LoadAction::Clear;
+             pass.color_attachments[0].store_action = StoreAction::MultisampleResolve;
+             pass.color_attachments[0].resolve_texture = Some(resolved.clone());
++            pass.depth_attachment.texture = Some(depth.clone());
++            pass.depth_attachment.store_action = StoreAction::DontCare;
++            pass.stencil_attachment.texture = Some(depth);
++            pass.stencil_attachment.store_action = StoreAction::DontCare;
+             let mut buffers = Buffers::new(&device);
+             let (positions, colors) = vertices(&device, &mut buffers);
+             let queue = device.new_command_queue(4).unwrap();
+@@ -328,6 +358,8 @@ mod on_device {
+                 );
+             }
+             // StoreAndMultisampleResolve, Unknown, and Load must keep conservative stores.
++            pass.depth_attachment.texture = None;
++            pass.stencil_attachment.texture = None;
+             let command = queue.command_buffer().unwrap();
+             pass.color_attachments[0].store_action = StoreAction::StoreAndMultisampleResolve;
+             let encoder = command.render_command_encoder(&pass).unwrap();
+@@ -343,6 +375,12 @@ mod on_device {
+             assert!(!encoder.stores_deferred());
+             encoder.end_encoding();
+             run(name, &command);
++        };
++        each_device(Label::MemorylessMsaaResolve, |name, _, device| {
++            runs(name, device, false)
++        });
++        each_device(Label::MemorylessTransient, |name, _, device| {
++            runs(name, device, true)
+         });
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index f982c0939bda3e5c89e8d804936443005592081f..dea676571692e361ef549af03bdb8a41279b2a4b 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5752,9 +5752,14 @@ pub(crate) fn transient_usage_candidates(
+     plan: &Plan,
+ ) -> [Option<(vk::ImageUsageFlags, vk::ImageLayout)>; 2] {
+     let plain_memless = d.storage_mode == StorageMode::Memoryless && lazily_allocated != 0;
+-    let render_only =
+-        usage == TextureUsage::RENDER_TARGET && d.swizzle == TextureSwizzleChannels::DEFAULT;
+-    let direct_views = !plan.read
++    // No shader takes a `Memoryless` multisampled target at a texture slot, a view or a copy
++    // (Metal fails the command buffer), so one that names other usages beside is an attachment
++    // alone too.
++    let multisampled = d.texture_type == TextureType::Type2DMultisample;
++    let render_only = (usage == TextureUsage::RENDER_TARGET
++        || multisampled && usage.contains(TextureUsage::RENDER_TARGET))
++        && d.swizzle == TextureSwizzleChannels::DEFAULT;
++    let direct_views = (!plan.read || multisampled)
+         && !plan.storage
+         && !plan.extended
+         && plan.alias.is_none()
+@@ -5789,6 +5794,10 @@ pub(crate) fn transient_usage_candidates(
+         ];
+     }
+     let input = vk::ImageUsageFlags::INPUT_ATTACHMENT;
++    // A multisampled extended-range form's texel read in place is put in Metal's order and decoded
++    // by the function (`lower::fragment::input`).
++    let in_place =
++        in_place || multisampled && plan.emulation == FormatEmulation::ExtendedRangeUnorm;
+     let two_d = matches!(
+         d.texture_type,
+         TextureType::Type2D | TextureType::Type2DMultisample

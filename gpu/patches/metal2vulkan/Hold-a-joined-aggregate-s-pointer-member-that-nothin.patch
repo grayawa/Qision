@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:13:27 +0800
+Subject: [PATCH] Hold a joined aggregate's pointer member that nothing sets or
+ reads
+
+A phi of aggregates was refused (PointerJoin) when only null and undefined pointers reach one
+of its pointer members, as no value gives the member a form. RealityKit's sky dome joins
+constants of a tagged union of textures: each names its tag and leaves every texture undefined,
+and the function reads the tag alone. A member that no instruction reads is now held as a
+narrow fat pointer of zeros. One that is read, by an extraction or by a phi the first one
+feeds, keeps the refusal.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ .../metal2vulkan/src/lower/arith/aggregate.rs | 34 ++++++++--
+ .../src/tests/engine_aggregate_refusals.rs    | 63 +++++++++++++++++--
+ 3 files changed, 89 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 8b4b75d1c68c41b5fdb65688d24085ac4859c13e..ebfe5b601b49fe7cbc81aff36e0313dc9dfc55bc 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2519;
++pub const SEMANTICS_VERSION: u32 = 2520;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/arith/aggregate.rs b/crates/metal2vulkan/src/lower/arith/aggregate.rs
+index 8195de49aa8d7ba03e2775ee9732ca58528cc34b..efedb6f43fded510977fa797ec189fb5ef06e21c 100644
+--- a/crates/metal2vulkan/src/lower/arith/aggregate.rs
++++ b/crates/metal2vulkan/src/lower/arith/aggregate.rs
+@@ -68,8 +68,9 @@
+ //! - `Lowering(Access)`, `HandleClass`: an extraction of a handle of a class other than a
+ //!   texture's or a sampler's;
+ //! - `Lowering(Access)`, `PointerJoin`: a member-wise phi's pointer member that values of two
+-//!   representations reach, or only null and undefined pointers, and an extraction or incoming
+-//!   member whose value is in a representation other than the one it is read in;
++//!   representations reach, or only null and undefined pointers where something reads the member,
++//!   and an extraction or incoming member whose value is in a representation other than the one
++//!   it is read in;
+ //! - `Lowering(Access)`, `PointerInAggregate`: a member-wise phi with a vector of pointers as a
+ //!   member;
+ //! - `AggregateSize`: a member-wise phi nested deeper than [`legal::MAX_DEPTH`] levels or of more
+@@ -511,8 +512,10 @@ fn member_type(
+ /// The representation of pointer member `path` (of AIR type `ty`) of member-wise phi `phi`: the
+ /// one every value that can reach it has, through the incoming aggregates' insertion chains and
+ /// the member-wise phis they come from. A null or undefined pointer takes any representation
+-/// ([`Build::Zero`]); a member only they reach, and one two representations reach, are refused
+-/// as a join of pointers no one form holds (`PointerJoin`).
++/// ([`Build::Zero`]). A member two representations reach is refused as a join of pointers no one
++/// form holds (`PointerJoin`), and so is a member only null and undefined pointers reach, unless
++/// nothing reads it ([`unread`]): it is then a narrow fat pointer that is always zero, as a
++/// constant tagged union carries one for each texture its tag says it does not hold.
+ /// An intersection's primitive-data pointer has no value: the member carries zeros for it, which
+ /// nothing reads (its extraction is the ray tracing family's, which reads none), and a member only
+ /// primitive-data and null pointers reach is a narrow fat pointer that is always zero.
+@@ -558,11 +561,32 @@ fn pointer_member(
+             }
+         }
+     }
++    let zero = valueless || (found.is_none() && unread(cx, phi, path, m)?);
+     found
+-        .or(valueless.then_some(DemoteTy::FatPtr))
++        .or(zero.then_some(DemoteTy::FatPtr))
+         .ok_or_else(joined)
+ }
+ 
++/// Whether nothing reads member `path` of member-wise phi `phi`: each use of the phi extracts
++/// another member, neither one that holds `path` nor one it holds. A use of the whole value (the
++/// phi it feeds, an insertion into it) reads the member here, whatever becomes of it there.
++fn unread(cx: &SelectCx<'_>, phi: InstId, path: &[u32], m: &mut Meter) -> Result<bool, Error> {
++    let whole = Value::Inst(phi);
++    for inst in cx.body.insts.values() {
++        m.tick(1)?;
++        let mut uses = false;
++        inst.kind.for_each_value(|v| uses |= v == whole);
++        let apart = match &inst.kind {
++            InstKind::ExtractValue { indices, .. } => indices.iter().zip(path).any(|(a, b)| a != b),
++            _ => false,
++        };
++        if uses && !apart {
++            return Ok(false);
++        }
++    }
++    Ok(true)
++}
++
+ /// Plan every member-wise phi of the body before its instructions are selected (so a use in any
+ /// block reads the phi's representation): its composite type, or, when that is not implemented,
+ /// the refusal its planning met ([`phi_type`]), which the phi's selection, its extractions and the
+diff --git a/crates/metal2vulkan/src/tests/engine_aggregate_refusals.rs b/crates/metal2vulkan/src/tests/engine_aggregate_refusals.rs
+index 94b306506c19e6f9c80d7004ec410eef2c640d5d..d6859abc0c737120f78f4b00e37668e51545f89b 100644
+--- a/crates/metal2vulkan/src/tests/engine_aggregate_refusals.rs
++++ b/crates/metal2vulkan/src/tests/engine_aggregate_refusals.rs
+@@ -6,8 +6,9 @@
+ //! named:
+ //!
+ //! - `k_phi_null`: a member-wise phi whose pointer member only an undefined and a null pointer
+-//!   reach, so no value gives it a form: `Lowering(Access)`, `PointerJoin`, as a pointer phi whose
+-//!   sides the lowering cannot hold in one form;
++//!   reach, so no value gives it a form, and which the kernel reads: `Lowering(Access)`,
++//!   `PointerJoin`, as a pointer phi whose sides the lowering cannot hold in one form;
++//!   `k_phi_null_joined`: the same member, read by the phi the first one feeds;
+ //! - `k_phi_ptr_vector`: a member-wise phi with a vector of pointers as a member:
+ //!   `Lowering(Access)`, `PointerInAggregate`;
+ //! - `k_chain`: an extraction behind an insertion chain of more than 4096 links, past the bound on
+@@ -88,12 +89,44 @@ fn module() -> String {
+     let mut text = HEADER.to_owned();
+     let pack = "{ ptr addrspace(1), i32 }";
+     text += &phi_kernel(
+-        "k_phi_null",
++        "k_phi_null_unread",
+         pack,
+         &format!("  %a = insertvalue {pack} poison, i32 0, 1\n"),
+         &format!("  %b = insertvalue {pack} zeroinitializer, i32 1, 1\n"),
+         "1",
+     );
++    text += &format!(
++        "define void @k_phi_null({PARAMS}) {{
++entry:
++  %odd = trunc i32 %gid to i1
++  br i1 %odd, label %make, label %join
++make:
++  br label %join
++join:
++  %m = phi {pack} [ {{ ptr addrspace(1) poison, i32 0 }}, %entry ], [ {{ ptr addrspace(1) null, i32 1 }}, %make ]
++  %p = extractvalue {pack} %m, 0
++  %s = icmp eq ptr addrspace(1) %p, null
++  %n = zext i1 %s to i32
++{STORE}}}
++
++define void @k_phi_null_joined({PARAMS}) {{
++entry:
++  %odd = trunc i32 %gid to i1
++  br i1 %odd, label %make, label %join
++make:
++  br label %join
++join:
++  %m = phi {pack} [ {{ ptr addrspace(1) poison, i32 0 }}, %entry ], [ {{ ptr addrspace(1) null, i32 1 }}, %make ]
++  br i1 %odd, label %last, label %other
++other:
++  br label %last
++last:
++  %l = phi {pack} [ %m, %join ], [ {{ ptr addrspace(1) null, i32 2 }}, %other ]
++  %n = extractvalue {pack} %l, 1
++{STORE}}}
++
++"
++    );
+     let vector = "{ <2 x ptr addrspace(1)>, i32 }";
+     text += &phi_kernel(
+         "k_phi_ptr_vector",
+@@ -201,7 +234,7 @@ join:
+     text
+ }
+ 
+-const METADATA: &str = r#"!air.kernel = !{!0, !1, !2, !3, !4, !5, !6, !7, !22, !23}
++const METADATA: &str = r#"!air.kernel = !{!0, !1, !2, !3, !4, !5, !6, !7, !22, !23, !24, !25}
+ !air.version = !{!9}
+ !air.language_version = !{!10}
+ !0 = !{ptr @k_phi_null, !8, !11}
+@@ -214,6 +247,8 @@ const METADATA: &str = r#"!air.kernel = !{!0, !1, !2, !3, !4, !5, !6, !7, !22, !
+ !7 = !{ptr @k_accel_handle, !8, !17}
+ !22 = !{ptr @k_plain_wide, !8, !11}
+ !23 = !{ptr @k_plain_deep, !8, !11}
++!24 = !{ptr @k_phi_null_unread, !8, !11}
++!25 = !{ptr @k_phi_null_joined, !8, !11}
+ !8 = !{}
+ !9 = !{i32 2, i32 8, i32 0}
+ !10 = !{!"Metal", i32 4, i32 0, i32 0}
+@@ -289,6 +324,7 @@ fn each_aggregate_refusal_names_its_structure() {
+         &bitcode,
+         vec![
+             ("k_phi_null", m3, access("PointerJoin")),
++            ("k_phi_null_joined", m3, access("PointerJoin")),
+             ("k_phi_ptr_vector", m3, access("PointerInAggregate")),
+             ("k_chain", m3, work),
+             ("k_phi_deep", m3, arith("AggregateSize")),
+@@ -317,3 +353,22 @@ fn a_plain_aggregate_past_the_bounds_names_its_size() {
+     );
+     assert!(failed.is_empty(), "{}", failed.join("\n"));
+ }
++
++/// A pointer member no value gives a form, which nothing reads, is held as zeros: the kernel
++/// compiles. The same member read, by an extraction or by the phi its phi feeds, is refused
++/// (`each_aggregate_refusal_names_its_structure`).
++#[test]
++fn an_unread_member_without_a_value_is_held() {
++    let Some(bitcode) = assembled() else {
++        return;
++    };
++    let compiled = "compiled".to_owned();
++    let failed = judge(
++        &bitcode,
++        vec![
++            ("k_phi_null_unread", "moltenvk-m3", compiled.clone()),
++            ("k_phi_null_unread", "amd-780m-radv", compiled),
++        ],
++    );
++    assert!(failed.is_empty(), "{}", failed.join("\n"));
++}

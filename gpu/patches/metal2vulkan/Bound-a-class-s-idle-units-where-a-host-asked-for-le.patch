@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 13:40:35 +0800
+Subject: [PATCH] Bound a class's idle units where a host asked for less
+
+M2V_IDLE_LONG_MIB bounds what a class's idle long allocations hold, but not
+its idle units of 16 MiB: those stay until enough commits and an idle second
+have passed over them. Work that copies much at once, such as three web pages
+drawn for the first time, left ten Shared units idle (160 MiB) in the very
+second in which the headset's system had the least memory available.
+
+Where the host asked for a bound below the default, it now holds for the idle
+units of a class too: the unit idle the longest goes first, and the reserve
+(the last idle unit) always stays. A device made without the variable, or with
+the default or more, behaves as before.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs     | 35 +++++++++--
+ crates/metal2vulkan-runtime/src/tests/idle.rs | 58 +++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
+ 3 files changed, 88 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 2307aa4d75e645ad34e86bbd708359fb4a42cd43..af18c2c6ea2c18bbdcaa33ee6a770205cef3f02c 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -128,7 +128,9 @@ pub(crate) const IDLE_LONG_BYTES: u64 = 256 << 20;
+ /// The long bound of a device made where the environment's `M2V_IDLE_LONG_MIB` is `asked`: that
+ /// many MiB, and [`IDLE_LONG_BYTES`] where it is absent, no number or more. For a host whose
+ /// system ends programs when memory is short: such a device keeps less for the next take, and
+-/// makes an allocation more often.
++/// makes an allocation more often. Less than [`IDLE_LONG_BYTES`] bounds the class's idle units
++/// too, the reserve among them, which stays whatever the bound: work that copies much at once
++/// left ten of them idle, 160 MiB, in the second in which the system had least.
+ pub(crate) fn idle_long_bytes(asked: Option<&str>) -> u64 {
+     (asked.and_then(|mib| mib.trim().parse::<u64>().ok()))
+         .and_then(|mib| mib.checked_mul(1 << 20))
+@@ -2616,9 +2618,10 @@ impl Pool {
+     /// spilled one that emptied, so the next allocation tries device-local memory again; else,
+     /// while the device is in use, the oldest idle long allocation but the newest where the
+     /// class's idle long allocations hold more than the long bound ([`State::over_bound`]),
+-    /// whatever its age; else the oldest idle one it weighs ([`State::aging`]), once it is due
+-    /// ([`idle_due`]), whatever its age for a call short of memory, and with the class's reserve
+-    /// weighed too once the device is quiet and the class holds no block.
++    /// whatever its age, and as for units where the host asked for a lower bound
++    /// ([`State::units_over_bound`]); else the oldest idle one it weighs ([`State::aging`]), once
++    /// it is due ([`idle_due`]), whatever its age for a call short of memory, and with the class's
++    /// reserve weighed too once the device is quiet and the class holds no block.
+     fn rule(&self, state: &State, class: MemoryClass, pass: Pass) -> Rule {
+         let allocations = &state.allocations[class.index()];
+         if let Some(retiring) = (allocations.iter()).find(|allocation| allocation.retiring) {
+@@ -2627,14 +2630,16 @@ impl Pool {
+         let Some((since, memory)) = state.aging(class, pass == Pass::Quiet).0 else {
+             return Rule::Keep;
+         };
++        let idle_long = self.idle_long.load(Ordering::Relaxed);
+         match pass {
+             Pass::Short => Rule::Free(memory, Cause::Short),
+             Pass::Quiet => Rule::Free(memory, Cause::Quiet),
+             Pass::At(now) => match (
+-                state.over_bound(class, self.idle_long.load(Ordering::Relaxed)),
++                (state.over_bound(class, idle_long))
++                    .or_else(|| state.units_over_bound(class, idle_long)),
+                 idle_due(since, now),
+             ) {
+-                (Some(long), _) => Rule::Free(long, Cause::OverBound),
++                (Some(over), _) => Rule::Free(over, Cause::OverBound),
+                 (None, Due::Now) => Rule::Free(memory, Cause::PassedOver),
+                 (None, due) => match state.large(class) {
+                     Some((at, large)) if now.at >= at => Rule::Free(large, Cause::PassedOver),
+@@ -2982,6 +2987,24 @@ impl State {
+         (oldest.memory != newest.memory).then_some(oldest.memory)
+     }
+ 
++    /// Where a host asked for a `bound` below [`IDLE_LONG_BYTES`] ([`idle_long_bytes`]) and the
++    /// idle units of `class` hold more: the one idle the longest, but never the reserve
++    /// ([`aging`](Self::aging)), which counts in what they hold.
++    fn units_over_bound(&self, class: MemoryClass, bound: u64) -> Option<vk::DeviceMemory> {
++        if bound >= IDLE_LONG_BYTES {
++            return None;
++        }
++        let idle = (self.allocations[class.index()].iter())
++            .filter(|allocation| allocation.live == 0 && !allocation.retiring && allocation.unit());
++        if idle.clone().count() as u64 * ALLOCATION_LEN <= bound {
++            return None;
++        }
++        let reserve = idle.clone().next_back()?.memory;
++        idle.filter(|allocation| allocation.memory != reserve)
++            .min_by_key(|allocation| (allocation.idle_since.at, allocation.idle_since.events))
++            .map(|allocation| allocation.memory)
++    }
++
+     /// The large allocation of `class` ([`IDLE_LARGE_BYTES`]) idle the longest, and the host time
+     /// it is due at ([`IDLE_LARGE_NANOS`]).
+     fn large(&self, class: MemoryClass) -> Option<(u64, vk::DeviceMemory)> {
+diff --git a/crates/metal2vulkan-runtime/src/tests/idle.rs b/crates/metal2vulkan-runtime/src/tests/idle.rs
+index cd5758d960b5ee608b38e2af88418c544c15e6f9..8fb0620f166995dbdaf5154e499ae6cd4343012b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/idle.rs
++++ b/crates/metal2vulkan-runtime/src/tests/idle.rs
+@@ -237,6 +237,64 @@ mod on_device {
+         });
+     }
+ 
++    /// Idle units are bounded only where a host asked for less than `IDLE_LONG_BYTES`: ten Shared
++    /// blocks of a unit each, given back with the idle clock held and no commit, all stay idle
++    /// without that. Under a bound of 64 MiB four units stay, the reserve among them, and of
++    /// nothing the reserve alone; every free is counted over the bound.
++    #[test]
++    fn every_device_holds_idle_units_under_a_bound_a_host_asked_for() {
++        use crate::memory::{idle_long_bytes, ALLOCATION_LEN, IDLE_LONG_BYTES};
++        use std::sync::atomic::Ordering::Relaxed;
++        each_device(Label::IdleUnitBound, |name, _, device| {
++            let core = device.core();
++            let pool = &core.pool;
++            let counters = device.counters();
++            let clock = pool.hold_idle_clock();
++            let bounds = [
++                (IDLE_LONG_BYTES, 10),
++                (idle_long_bytes(Some("64")), 4),
++                (0, 1),
++            ];
++            for (bound, most) in bounds {
++                pool.idle_long.store(bound, Relaxed);
++                let before = counters.metrics();
++                let blocks: Vec<_> = (0..10)
++                    .map(|_| {
++                        (device.take_block(MemoryClass::Shared, ALLOCATION_LEN))
++                            .unwrap_or_else(|error| panic!("{name}: a Shared unit: {error}"))
++                    })
++                    .collect();
++                for block in blocks {
++                    let id = block.id;
++                    device.release_block(block).expect("a release");
++                    within("the block given back", || pool.holds(id));
++                    pool.await_pass();
++                }
++                // A pass frees one; the block-maker thread makes no more once a unit is whole.
++                for _ in 0..10 {
++                    pool.await_pass();
++                }
++                let after = counters.metrics();
++                let idle = (pool.allocations(MemoryClass::Shared).into_iter())
++                    .filter(|&(_, len, live, _)| live == 0 && len == ALLOCATION_LEN)
++                    .count();
++                let over =
++                    after.idle_frees_by_cause.over_bound - before.idle_frees_by_cause.over_bound;
++                let freed = after.allocations_freed - before.allocations_freed;
++                println!("idle unit bound: {name}: {bound}: {idle} idle units, {freed} freed");
++                assert_eq!(freed, over, "{name}: the frees, each over the bound");
++                match bound == IDLE_LONG_BYTES {
++                    true => assert!(
++                        idle >= most && freed == 0,
++                        "{name}: {idle} idle, {freed} freed"
++                    ),
++                    false => assert_eq!(idle, most, "{name}: the idle units under {bound}"),
++                }
++            }
++            drop(clock);
++        });
++    }
++
+     /// More than the idle events within the idle age free nothing: a long Private block given
+     /// back stays through twice the idle events with the idle clock held, and a nanosecond short
+     /// of the idle age; it goes at the idle age, counted passed over. A rule of events alone
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 270291c67d7eb108cd12b8b60ab9ee2d454b63b3..c5ed6ba4f356c058a74dfc1dadb4223038e79f21 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -669,6 +669,7 @@ labels! {
+     IdleQuietKeepsReserve = "idle_quiet_keeps_reserve",
+     IdleQuietReserveBound = "idle_quiet_reserve_bound",
+     IdleQuietSeenLate = "idle_quiet_seen_late",
++    IdleUnitBound = "idle_unit_bound",
+     ImageReadsOutOfRange = "image_reads_out_of_range",
+     ImageblockNeverSized = "imageblock_never_sized",
+     ImageblockRefusals = "imageblock_refusals",

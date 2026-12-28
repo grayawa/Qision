@@ -1,0 +1,2645 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:50:11 +0800
+Subject: [PATCH] Store what a tile function writes back into the pass
+
+A tile function that stores into its implicit imageblock was refused. It
+now writes its cells back to the copy of the attachments it reads them
+from (inside the render area only), and the runtime copies the attachments
+it may store back before the pass goes on. The translator names those in
+RuntimeFact::TileAttachmentFormat's `stored`.
+
+Before splitting the pass, check that the actual image supports the
+copy directions the tile function needs. A transient attachment can
+serve as a render target but cannot be copied.
+
+An implicit access of a one- or two-channel attachment may have four
+lanes: a load gives green and blue 0 and alpha 1 for the channels the
+format lacks, and a store drops them. A pipeline whose threadgroup size
+matches the tile's is taken where the dispatch's threads are the tile's; a
+dispatch with others is refused (DrawKind::TileThreads).
+
+The answers of the new device test are Metal's on an M6 (macOS 27.2): 16
+storing passes of ten formats, one and two layers, a region, one layer,
+fewer threads than the tile has pixels, four attachments at once, and a
+draw after the store, equal bit for bit.
+
+SEMANTICS_VERSION 2499 -> 2500, RUNTIME_VERSION 2646 -> 2647,
+ARTIFACT_FORMAT_VERSION 638 -> 639.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/error.rs      |   5 +
+ crates/metal2vulkan-runtime/src/pipeline.rs   |  51 +-
+ .../src/render_encoder/tile.rs                |  99 +++-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ .../src/tests/tile_dispatch.rs                | 195 +++++++-
+ crates/metal2vulkan-runtime/src/tile.rs       |  17 +-
+ .../public/tile_pass/tile_pass.air.ll         | 453 +++++++++++++++---
+ .../fixtures/public/tile_pass/tile_pass.ll    | 453 +++++++++++++++---
+ .../fixtures/public/tile_pass/tile_pass.metal |  81 +++-
+ crates/metal2vulkan/src/cache/codec.rs        |   2 +-
+ crates/metal2vulkan/src/cache/mod.rs          |   6 +-
+ .../src/device/tests/mechanism.rs             |   1 +
+ .../src/lower/access/imageblock.rs            |  13 +-
+ crates/metal2vulkan/src/lower/access/tile.rs  | 209 +++++---
+ .../metal2vulkan/src/pipeline/compile/api.rs  |   5 +-
+ crates/metal2vulkan/src/pipeline/facts.rs     |  13 +-
+ crates/metal2vulkan/tests/api_signatures.tsv  |   3 +-
+ docs/API.md                                   |   5 +-
+ docs/CONFORMANCE-COVERAGE.md                  |  52 +-
+ 19 files changed, 1375 insertions(+), 289 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index 2c991a6daf1894f1a0a8fb4309e1a94a15c68251..c8a685ba5293362e47d7d71bd99a0dd14be172c0 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -2400,6 +2400,11 @@ pub enum DrawKind {
+     /// runs the dispatch between two renderings of the pass, whose attachments are out of the
+     /// layout a kernel reads them in. Metal reads what the attachment held before the pass.
+     TileTexture,
++    /// A tile function's dispatch of other threads than the tile's, where the function reads how
++    /// its threads lie in the threadgroup and its state was made with
++    /// `threadgroupSizeMatchesTileSize`: the threadgroup Metal answers is the tile then, which the
++    /// runtime gives only where the threads are too.
++    TileThreads,
+ }
+ 
+ /// Why a draw cannot read an attachment of its own pass through a texture it binds
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 38165dea82eaf5a5ff149e09e3f848b6faf686bf..d3d8b43c3fc6c29519a86c140024b837dc46b12e 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -898,11 +898,10 @@ pub(crate) struct Interface {
+     /// where it reaches one. Its extent is what `setImageblockWidth:height:` sets, which each
+     /// `VkPipeline` specializes (`Lengths::imageblock`).
+     pub(crate) imageblock: Option<u32>,
+-    /// Each colour attachment the kernel reaches, with the pixel format it reads the texels in
+-    /// (`RuntimeFact::TileAttachmentFormat`), where it is a tile function
++    /// What a tile dispatch gives the kernel, where it is a tile function
+     /// (`RuntimeFact::TileFunction`), which only a render encoder's tile dispatch runs
+     /// (`crate::render_encoder`'s `tile`).
+-    pub(crate) tile: Option<Vec<(u32, PixelFormat)>>,
++    pub(crate) tile: Option<TileInterface>,
+     /// The kernel's specialization constants: each one's id and what sets it.
+     pub(crate) constants: Vec<(u32, Constant)>,
+     /// Where the kernel declares `SpecKey::TexelBufferWords`, what a dispatch reads to pick its
+@@ -1007,6 +1006,27 @@ pub(crate) enum Constant {
+     TextureRows,
+ }
+ 
++/// What a tile function takes of its tile dispatch beside a kernel's inputs.
++#[derive(Default)]
++pub(crate) struct TileInterface {
++    /// The colour attachments it reaches.
++    pub(crate) attachments: Vec<TileAttachment>,
++    /// It reads how its threads lie in a threadgroup that is the tile
++    /// (`RuntimeFact::TileThreadgroup`, `threadgroupSizeMatchesTileSize`): a dispatch of other
++    /// threads than the tile's is refused.
++    pub(crate) tile_sized: bool,
++}
++
++/// A colour attachment a tile function reaches (`RuntimeFact::TileAttachmentFormat`).
++#[derive(Clone, Copy)]
++pub(crate) struct TileAttachment {
++    pub(crate) color: u32,
++    /// The pixel format it reads and stores the texels in.
++    pub(crate) format: PixelFormat,
++    /// The function may store it.
++    pub(crate) stored: bool,
++}
++
+ /// A parameter and where it goes.
+ pub(crate) struct Field {
+     pub(crate) place: Place,
+@@ -2014,17 +2034,26 @@ pub(crate) fn interface(
+             RuntimeFact::PrivateArena { slot_bytes } => private_arena = Some(slot_bytes),
+             // The explicit imageblock's cells, whose extent the encoder sets.
+             RuntimeFact::ImageblockSize { cell_bytes } => imageblock = Some(cell_bytes),
+-            // A tile function, and the attachments it reads, which a tile dispatch copies out for
+-            // it (`FieldValue::TileAttachment`, `FieldValue::TilePass`). It runs the threads its
+-            // dispatch gives, whatever the tile (`threadgroupSizeMatchesTileSize` set is not
+-            // built).
++            // A tile function, and the attachments it reaches, which a tile dispatch copies out for
++            // it and back (`FieldValue::TileAttachment`, `FieldValue::TilePass`).
+             RuntimeFact::TileFunction => {
+-                tile.get_or_insert_with(Vec::new);
++                tile.get_or_insert_with(TileInterface::default);
++            }
++            RuntimeFact::TileAttachmentFormat {
++                color,
++                format,
++                stored,
++            } => {
++                let attachment = TileAttachment {
++                    color,
++                    format,
++                    stored,
++                };
++                (tile.get_or_insert_with(TileInterface::default).attachments).push(attachment);
+             }
+-            RuntimeFact::TileAttachmentFormat { color, format } => {
+-                tile.get_or_insert_with(Vec::new).push((color, format));
++            RuntimeFact::TileThreadgroup { tile_sized } => {
++                tile.get_or_insert_with(TileInterface::default).tile_sized = tile_sized;
+             }
+-            RuntimeFact::TileThreadgroup { tile_sized: false } => {}
+             // The emulated tier's arena and scratch, in place of Metal's static part.
+             RuntimeFact::SimdgroupEmulation {
+                 bytes_per_simdgroup,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder/tile.rs b/crates/metal2vulkan-runtime/src/render_encoder/tile.rs
+index 0c541a5446a46ed6e3b8ac75a0662d5bcc40ca37..a7fea1312fafa3fb951d268522f0a85aa1cbb68a 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder/tile.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder/tile.rs
+@@ -5,11 +5,14 @@
+ //! Metal runs a tile function inside the pass, over the tile memory its draws rendered into. The
+ //! runtime runs it between two renderings of the pass: the rendering ends
+ //! ([`RenderCommandEncoder::suspend`]), storing every attachment, one copy brings the texels of
+-//! each colour attachment the function reads into memory of its own, the function runs as a
+-//! compute dispatch of one threadgroup a tile, which reads them at the addresses it is pushed
+-//! (`PushField::TileAttachment`), and the rendering begins again, loading what it stored. A barrier
+-//! that reaches every command stands before and after, so the function sees the draws before it, and
+-//! the draws after it what it wrote, as Metal orders them. No attachment takes a usage for it.
++//! each colour attachment the function reaches into memory of its own, the function runs as a
++//! compute dispatch of one threadgroup a tile, which reads and stores them at the addresses it is
++//! pushed (`PushField::TileAttachment`), a second copy brings those it may store back, and the
++//! rendering begins again, loading what the attachments hold. The memory begins as the attachment's
++//! texels, so the copy back leaves the pixels of tiles the dispatch does not run as they were. A
++//! barrier that reaches every command stands before and after, so the function sees the draws before
++//! it, and the draws after it what it wrote, as Metal orders them. No attachment takes a usage for
++//! it.
+ //!
+ //! **What runs** (measured on an Apple M6, macOS 27): one threadgroup of the given threads for each
+ //! tile of the render area, the pass's tile size apart from its origin, partly covered ones
+@@ -25,6 +28,7 @@ use crate::error::{DrawKind, Error, Gap, Refusal};
+ use crate::kept::{Lent, Uncounted};
+ use crate::memory::{Block, MemoryClass};
+ use crate::pass::{layout_barrier, RenderPassDescriptor};
++use crate::pipeline::TileAttachment;
+ use crate::record::{memory_barrier, Reach};
+ use crate::sampler::SamplerState;
+ use crate::texture::{Region, Texture, TextureObject};
+@@ -50,6 +54,24 @@ pub(super) fn size(descriptor: &RenderPassDescriptor) -> [u16; 2] {
+     })
+ }
+ 
++// A tile stage reads the original pixels even when it also writes them back.
++fn can_stage(usage: vk::ImageUsageFlags, stored: bool) -> bool {
++    usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
++        && (!stored || usage.contains(vk::ImageUsageFlags::TRANSFER_DST))
++}
++
++#[test]
++fn tile_staging_requires_the_actual_image_to_allow_each_copy() {
++    use vk::ImageUsageFlags as U;
++    let transient = U::COLOR_ATTACHMENT | U::INPUT_ATTACHMENT | U::TRANSIENT_ATTACHMENT;
++    assert!(!can_stage(transient, false));
++    assert!(!can_stage(transient, true));
++    assert!(can_stage(U::TRANSFER_SRC, false));
++    assert!(!can_stage(U::TRANSFER_SRC, true));
++    assert!(!can_stage(U::TRANSFER_DST, true));
++    assert!(can_stage(U::TRANSFER_SRC | U::TRANSFER_DST, true));
++}
++
+ /// One colour attachment a dispatch copies out.
+ struct Staged {
+     color: u32,
+@@ -60,6 +82,17 @@ struct Staged {
+     layout: vk::ImageLayout,
+     /// The bytes of one layer's texels in the render area.
+     bytes: u64,
++    /// The function may store the attachment.
++    stored: bool,
++}
++
++/// Which way [`RenderCommandEncoder::stage_attachments`] copies.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Way {
++    /// From each attachment into the block.
++    Out,
++    /// From the block into each attachment the function may store.
++    Back,
+ }
+ 
+ impl RenderCommandEncoder {
+@@ -168,7 +201,7 @@ impl RenderCommandEncoder {
+     /// [`Refusal::ThreadgroupSize`] for threads of a depth other than 1, wider or higher than the
+     /// tile, or none; [`Refusal::ImageblockSize`] for a pass whose tile is not a power of two a
+     /// side or holds more than 1024 pixels; [`Gap::Draw`] of [`DrawKind::TileSamples`],
+-    /// [`DrawKind::TileAttachment`] and [`DrawKind::TileTexture`]; and as
++    /// [`DrawKind::TileThreads`], [`DrawKind::TileAttachment`] and [`DrawKind::TileTexture`]; and as
+     /// [`ComputeCommandEncoder::dispatch_threadgroups`]. A refused dispatch leaves the pass as it
+     /// was.
+     pub fn dispatch_threads_per_tile(&mut self, threads_per_tile: [u32; 3]) -> Result<(), Error> {
+@@ -229,13 +262,24 @@ impl RenderCommandEncoder {
+         if self.pass.samples != vk::SampleCountFlags::TYPE_1 {
+             return refused(DrawKind::TileSamples);
+         }
++        let interface = TileRenderPipelineState::interface(state);
++        // The threads fill the tile, or the function does not tell.
++        if interface.is_some_and(|tile| tile.tile_sized) && threads[..2] != [width, height] {
++            return refused(DrawKind::TileThreads);
++        }
+         let area = self.pass.area;
+         let mut staged = Vec::new();
+-        for &(color, format) in TileRenderPipelineState::attachments(state) {
++        for &TileAttachment {
++            color,
++            format,
++            stored,
++        } in interface.map_or(&[][..], |tile| &tile.attachments)
++        {
+             let target = (self.pass.colors.get(color as usize)).and_then(Option::as_ref);
+             let Some(target) = target.filter(|target| {
+                 target.texture.descriptor().pixel_format == format
+                     && target.texture.emulation() == FormatEmulation::Direct
++                    && can_stage(target.texture.object().image_usage(), stored)
+                     && target.stand_in.is_none()
+                     && target.ycbcr.is_none()
+                     && target.attachment.word.is_none()
+@@ -251,6 +295,7 @@ impl RenderCommandEncoder {
+                 layer: target.attachment.layer,
+                 layout: target.layout,
+                 bytes: texels * target.texture.texel_bytes(),
++                stored,
+             });
+         }
+         let rendered = |texture: &Lent<Texture>| {
+@@ -298,7 +343,7 @@ impl RenderCommandEncoder {
+         // What the encoder's draws wrote is ordered by the barriers below, as `ordered` orders it.
+         (self.drew, self.owed, self.pixel_owed) = (false, false, false);
+         let recorded = (|| {
+-            self.stage_attachments(&staged, layers.clone(), block.as_ref(), place)?;
++            self.stage_attachments(&staged, layers.clone(), block.as_ref(), place, Way::Out)?;
+             for (run, layer) in (0..).zip(layers.clone()) {
+                 let attachments = (staged.iter().enumerate())
+                     .filter_map(|(at, staged)| {
+@@ -316,7 +361,10 @@ impl RenderCommandEncoder {
+                     stage.dispatch_tiles(run, (tiles, grid), threads)
+                 })?;
+             }
+-            Ok(())
++            if !staged.iter().any(|staged| staged.stored) {
++                return Ok(());
++            }
++            self.stage_attachments(&staged, layers.clone(), block.as_ref(), place, Way::Back)
+         })();
+         let building = (self.building.as_deref_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+@@ -332,14 +380,16 @@ impl RenderCommandEncoder {
+     }
+ 
+     /// Copies the render area's texels of each attachment of `staged`, in each of `layers`, into
+-    /// `block` at the byte `place` gives the layer's run and the attachment, after every command
+-    /// before it and before every later one.
++    /// `block` at the byte `place` gives the layer's run and the attachment, or those of each one
++    /// the function may store back from there, after every command before it and before every later
++    /// one.
+     fn stage_attachments(
+         &mut self,
+         staged: &[Staged],
+         layers: std::ops::Range<u32>,
+         block: Option<&Arc<Block>>,
+         place: impl Fn(u32, usize) -> u64,
++        way: Way,
+     ) -> Result<(), Error> {
+         let core = &*self.core;
+         let building = (self.building.as_deref_mut())
+@@ -350,7 +400,11 @@ impl RenderCommandEncoder {
+             return Ok(());
+         };
+         building.keep_block(block);
+-        let source = core.home(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
++        let transfer = core.home(match way {
++            Way::Out => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
++            Way::Back => vk::ImageLayout::TRANSFER_DST_OPTIMAL,
++        });
++        let copied = |staged: &Staged| way == Way::Out || staged.stored;
+         let range = |staged: &Staged| vk::ImageSubresourceRange {
+             aspect_mask: vk::ImageAspectFlags::COLOR,
+             base_mip_level: staged.level,
+@@ -360,10 +414,11 @@ impl RenderCommandEncoder {
+         };
+         let moves = |back: bool| -> Vec<vk::ImageMemoryBarrier2<'static>> {
+             (staged.iter())
++                .filter(|staged| copied(staged))
+                 .map(|staged| {
+                     let (old, new) = match back {
+-                        false => (staged.layout, source),
+-                        true => (source, staged.layout),
++                        false => (staged.layout, transfer),
++                        true => (transfer, staged.layout),
+                     };
+                     layout_barrier(staged.image, range(staged), old, new)
+                 })
+@@ -375,10 +430,10 @@ impl RenderCommandEncoder {
+         let device = &core.device;
+         // SAFETY: the command buffer records outside any rendering (`suspend`) and keeps each
+         // attachment's texture and the block until it retires; each range is the layers the pass
+-        // renders, in the layout it renders them in, and in the transfer source layout between the
++        // renders, in the layout it renders them in, and in the copy's transfer layout between the
+         // barriers; each region lies in its level, whose render area is within every attachment's,
+         // and its texels in the block, at a multiple of `STAGING_ALIGN` that no other region
+-        // shares. Every attachment's image takes copies from it (`Texture`).
++        // shares. Each image supports its copy directions (checked by `can_stage` before suspend).
+         unsafe {
+             device.cmd_pipeline_barrier2(
+                 command,
+@@ -386,7 +441,7 @@ impl RenderCommandEncoder {
+                     .memory_barriers(&memory)
+                     .image_memory_barriers(&away),
+             );
+-            for (at, staged) in staged.iter().enumerate() {
++            for (at, staged) in (staged.iter().enumerate()).filter(|(_, staged)| copied(staged)) {
+                 let (buffer, base) = block.memory.range(0);
+                 let regions: Vec<vk::BufferImageCopy> = (0..)
+                     .zip(layers.clone())
+@@ -408,7 +463,15 @@ impl RenderCommandEncoder {
+                         },
+                     })
+                     .collect();
+-                device.cmd_copy_image_to_buffer(command, staged.image, source, buffer, &regions);
++                let image = staged.image;
++                match way {
++                    Way::Out => {
++                        device.cmd_copy_image_to_buffer(command, image, transfer, buffer, &regions)
++                    }
++                    Way::Back => {
++                        device.cmd_copy_buffer_to_image(command, buffer, image, transfer, &regions)
++                    }
++                }
+             }
+             device.cmd_pipeline_barrier2(
+                 command,
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 80bd221d04388e057192bd80897407f1031bd61d..ccf85f1361970735bd4faf206b699fc4de040be8 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -1130,6 +1130,7 @@ labels! {
+     TiledWrites = "tiled_writes",
+     TileDispatch = "tile_dispatch",
+     TileDispatchRefusals = "tile_dispatch_refusals",
++    TileStores = "tile_stores",
+     TwoPlaneFourColorFetch = "two_plane_four_color_fetch",
+     TwoPlaneHandleEdge = "two_plane_handle_edge",
+     TwoPlaneHeapAlias = "two_plane_heap_alias",
+diff --git a/crates/metal2vulkan-runtime/src/tests/tile_dispatch.rs b/crates/metal2vulkan-runtime/src/tests/tile_dispatch.rs
+index 476e080845ac58c7a68e17e612ba0e8bf1a846f2..6f9cd084ab51371a9984fc6e8a098db8e341b284 100644
+--- a/crates/metal2vulkan-runtime/src/tests/tile_dispatch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/tile_dispatch.rs
+@@ -5,7 +5,8 @@
+ //! thread, tile, layer and sizes it ran with, and a second draw goes on in the same pass. The
+ //! records, the texture a tile function copied into and the pass's own texture hash to what an Apple
+ //! M6 stored under macOS 27.2 ([`METAL`]). What a cell past the render area holds is undefined, so
+-//! no record is made of one.
++//! no record is made of one. The functions that store ([`STORES`]) write every second cell of what
++//! the pass loaded and record each cell as it reads back.
+ 
+ use crate::tests::command::on_device::each_device;
+ use crate::tests::draw::on_device::{run, Buffers};
+@@ -123,8 +124,8 @@ fn check_srgb(what: &str, records: &mut [u8], texture: &[u8], [columns, rows]: [
+     }
+ }
+ 
+-/// The bytes a case that draws nothing loads in layer `layer`: a xorshift's, no half of them an
+-/// infinity or a NaN.
++/// The bytes a case that draws nothing loads in layer `layer` (with those of the attachments
++/// before counted): a xorshift's, no half of them an infinity or a NaN.
+ fn loaded(format: PixelFormat, layer: u32, len: usize) -> Vec<u8> {
+     let mut r = 0x9e37_79b9u32.wrapping_mul(layer + 1);
+     let mut bytes: Vec<u8> = (0..len)
+@@ -135,7 +136,12 @@ fn loaded(format: PixelFormat, layer: u32, len: usize) -> Vec<u8> {
+             (r >> 24) as u8
+         })
+         .collect();
+-    if format == PixelFormat::RGBA16Float {
++    let halves = [
++        PixelFormat::R16Float,
++        PixelFormat::RG16Float,
++        PixelFormat::RGBA16Float,
++    ];
++    if halves.contains(&format) {
+         for half in bytes.chunks_exact_mut(2) {
+             if half[1] & 0x7c == 0x7c {
+                 half[1] &= 0xbf;
+@@ -202,8 +208,9 @@ fn whole([width, height]: [u32; 2]) -> Region {
+ 
+ fn unit(format: PixelFormat) -> usize {
+     match format {
+-        PixelFormat::RGBA32Float => 16,
+-        PixelFormat::RGBA16Float => 8,
++        PixelFormat::RGBA32Float | PixelFormat::RGBA32Uint => 16,
++        PixelFormat::RGBA16Float | PixelFormat::RG32Uint => 8,
++        PixelFormat::R16Float | PixelFormat::RG8Unorm => 2,
+         _ => 4,
+     }
+ }
+@@ -375,6 +382,182 @@ fn every_device_runs_tile_functions_over_what_the_pass_drew() {
+     });
+ }
+ 
++/// One pass that stores from a tile function, and the hashes of what Metal left: its records (and
++/// how many it made) and its attachments' texels, one attachment after another.
++struct Stores {
++    what: &'static str,
++    function: &'static str,
++    formats: &'static [PixelFormat],
++    layers: u32,
++    tile: u32,
++    threads: u32,
++    /// `threadgroupSizeMatchesTileSize`.
++    matches: bool,
++    /// A scissored draw comes after the dispatch.
++    drawn: bool,
++    region: Option<([u32; 2], [u32; 2])>,
++    layer: Option<u32>,
++    records: (usize, u64),
++    texels: u64,
++}
++
++const STORES: [Stores; 16] = {
++    use PixelFormat as P;
++    const fn of(
++        what: &'static str,
++        (function, formats): (&'static str, &'static [PixelFormat]),
++        [layers, tile, threads]: [u32; 3],
++        records: (usize, u64),
++        texels: u64,
++    ) -> Stores {
++        Stores {
++            what,
++            function,
++            formats,
++            layers,
++            tile,
++            threads,
++            matches: false,
++            drawn: false,
++            region: None,
++            layer: None,
++            records,
++            texels,
++        }
++    }
++    const HALF: (&str, &[PixelFormat]) = ("tile_store", &[P::RGBA16Float]);
++    #[rustfmt::skip]
++    let stores = [
++        Stores { drawn: true, ..of("RGBA16Float, drawn over", HALF, [0, 32, 32], (3500, 0xec000145fc532182), 0x92f4e9297c637728) },
++        of("RGBA16Float, 8 threads, layered", HALF, [2, 16, 8], (1976, 0xbb20e8c0178171cd), 0x25e4ad3136cffe94),
++        Stores { region: Some(([20, 20], [30, 20])), ..of("RGBA16Float, region", HALF, [2, 16, 16], (3072, 0x3e450d4dbb5293a4), 0x13d0dda7b6910ab5) },
++        Stores { region: AREA, layer: Some(1), ..of("RGBA16Float, layer 1", HALF, [2, 16, 16], (3500, 0x918f1ba8b6d52dfa), 0xacb39206797c5d49) },
++        Stores { matches: true, ..of("RGBA16Float, the tile's threadgroup", HALF, [2, 16, 16], (7000, 0x5148a34d947d7b25), 0x2d384344fce37be1) },
++        of("R16Float", ("tile_store", &[P::R16Float]), [2, 16, 16], (7000, 0x520616cced006c8d), 0x29bdaead1b0a7039),
++        of("R16Float, partly covered by its threads", ("tile_store", &[P::R16Float]), [0, 32, 16], (1216, 0xb923ea0c8078de6c), 0x275e5203214f0940),
++        of("RG16Float", ("tile_store", &[P::RG16Float]), [2, 16, 16], (7000, 0x82db244df10e183a), 0xbd86a7f0dd1e05c2),
++        of("RGBA8Unorm", ("tile_store", &[P::RGBA8Unorm]), [2, 16, 16], (7000, 0x7468a8253cd5718d), 0xbd0e7023fb5be6db),
++        of("BGRA8Unorm", ("tile_store", &[P::BGRA8Unorm]), [0, 32, 32], (3500, 0x4400e70f86afe571), 0xfd5de1a62caf5851),
++        of("RG8Unorm", ("tile_store", &[P::RG8Unorm]), [0, 32, 32], (3500, 0x226497acbb702306), 0x8c5c30d336302a2b),
++        of("RGB10A2Unorm", ("tile_store", &[P::RGB10A2Unorm]), [0, 32, 32], (3500, 0x1083bbbdfe39e116), 0x5de1334c1537690f),
++        of("R32Uint", ("tile_store_uint", &[P::R32Uint]), [2, 16, 16], (7000, 0xe85d035cf26c269e), 0x8f494746ba278a56),
++        of("RG32Uint", ("tile_store_uint", &[P::RG32Uint]), [2, 16, 16], (7000, 0x16034876f9df5a6a), 0xfbb747db0941d926),
++        of("RGBA32Uint", ("tile_store_uint", &[P::RGBA32Uint]), [0, 32, 16], (1216, 0x6911f2dfc9d52c0b), 0x5ed572c17fc44dc4),
++        Stores { matches: true, ..of("four attachments", ("tile_store_four", &[P::R16Float, P::RG16Float, P::RGBA16Float, P::R16Float]), [2, 32, 32], (7000, 0x0255f7ad77394331), 0xdb88fa3c30ef9f6d) },
++    ];
++    stores
++};
++
++#[test]
++fn every_device_keeps_what_tile_functions_store() {
++    let Some(library) = library() else {
++        return;
++    };
++    each_device(Label::TileStores, |name, _, device| {
++        let area = [WIDTH, HEIGHT];
++        for case in &STORES {
++            let what = format!("{name}: {}", case.what);
++            let targets: Vec<Texture> = (0..)
++                .zip(case.formats)
++                .map(|(at, &format)| {
++                    let texture = device
++                        .new_texture_for_views(&array(format, area, TextureUsage::RENDER_TARGET))
++                        .unwrap_or_else(|e| panic!("{what}: a target: {e}"));
++                    for layer in 0..LAYERS {
++                        let len = (WIDTH * HEIGHT) as usize * unit(format);
++                        let bytes = loaded(format, 2 * at + layer, len);
++                        fill(&texture, area, layer, &bytes);
++                    }
++                    texture
++                })
++                .collect();
++            let grid = area.map(|a| a.div_ceil(case.tile) * case.threads);
++            let len = (grid[0] * grid[1] * LAYERS) as usize * 32;
++            let mut buffers = Buffers::sized(&device, 1 << 20);
++            let records = buffers.of(&device, &vec![0xff; len]);
++            let arguments: Vec<u8> = [WIDTH, HEIGHT, case.tile, case.tile, grid[0], grid[1]]
++                .into_iter()
++                .flat_map(u32::to_le_bytes)
++                .collect();
++            let mut d = TileRenderPipelineDescriptor::new(source(&library, case.function));
++            d.threadgroup_size_matches_tile_size = case.matches;
++            for (given, &format) in d.color_attachment_formats.iter_mut().zip(case.formats) {
++                *given = Some(format);
++            }
++            let tile = device
++                .new_tile_render_pipeline_state(&d, crate::tests::no_constexpr_samplers)
++                .unwrap_or_else(|e| panic!("{what}: the tile function's state: {e}"));
++            let mut pass = pass_of(&targets[0], case.layers, case.tile, LoadAction::Load);
++            for (color, texture) in pass.color_attachments.iter_mut().zip(&targets) {
++                color.texture = Some(texture.clone());
++                color.load_action = LoadAction::Load;
++                color.store_action = StoreAction::Store;
++            }
++            let queue = device.new_command_queue(1).expect("a queue");
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            let mut e = encoder(&command_buffer, &pass);
++            e.set_tile_render_pipeline_state(&tile).expect("the tile");
++            e.set_tile_buffer(Some(&records), 0, 0).expect("records");
++            e.set_tile_bytes(&arguments, 1).expect("arguments");
++            let threads = [case.threads, case.threads, 1];
++            if case.matches {
++                // The threadgroup the function reads is the tile, which other threads are not.
++                let half = [case.threads / 2, case.threads, 1];
++                let error = e.dispatch_threads_per_tile(half).expect_err("a refusal");
++                let kind = DrawKind::TileThreads;
++                assert!(
++                    matches!(error, Error::Unsupported(Gap::Draw { kind: k }) if k == kind),
++                    "{what}: {error:?}"
++                );
++            }
++            let region = case.region.map(|([x, y], [width, height])| Region {
++                origin: [x, y, 0],
++                size: [width, height, 1],
++            });
++            match (region, case.layer) {
++                (Some(region), Some(layer)) => {
++                    e.dispatch_threads_per_tile_in_layer(threads, region, layer)
++                }
++                (Some(region), None) => e.dispatch_threads_per_tile_in_region(threads, region),
++                (None, _) => e.dispatch_threads_per_tile(threads),
++            }
++            .unwrap_or_else(|e| panic!("{what}: the dispatch: {e}"));
++            if case.drawn {
++                let state = drawn(&device, &library, case.formats[0], case.layers != 0);
++                e.set_render_pipeline_state(&state).expect("the state");
++                e.set_fragment_bytes(&9f32.to_le_bytes(), 0).expect("tag");
++                e.set_scissor_rect(ScissorRect {
++                    x: 5,
++                    y: 3,
++                    width: 40,
++                    height: 30,
++                });
++                e.draw_primitives(PrimitiveType::Triangle, 0, 3, case.layers.max(1), 0)
++                    .unwrap_or_else(|e| panic!("{what}: the draw: {e}"));
++            }
++            e.end_encoding();
++            run(name, &command_buffer);
++            let contents = records.contents().expect("a Shared buffer");
++            // SAFETY: the buffer is `len` bytes, alive, and its GPU work is done.
++            let bytes = unsafe { std::slice::from_raw_parts(contents.as_ptr(), len) };
++            let made = |record: &&[u8]| record[16..20] != [0xff; 4];
++            let count = bytes.chunks_exact(32).filter(made).count();
++            let texels: Vec<u8> = targets
++                .iter()
++                .zip(case.formats)
++                .flat_map(|(texture, &format)| layers_of(texture, area, unit(format)).concat())
++                .collect();
++            assert_eq!(
++                (count, fnv(bytes)),
++                case.records,
++                "{what}: the records' count and bytes"
++            );
++            assert_eq!(fnv(&texels), case.texels, "{what}: the attachments");
++        }
++        println!("{name}: {} passes with tile stores", STORES.len());
++    });
++}
++
+ /// What the runtime does not run of a tile dispatch is refused at the call, never run wrong, and
+ /// the pass goes on.
+ #[test]
+diff --git a/crates/metal2vulkan-runtime/src/tile.rs b/crates/metal2vulkan-runtime/src/tile.rs
+index fb139f76b08b02fc15df8bd2f692580271397e27..2ab540900d0fc220026f5c87a7401a080cea4c2a 100644
+--- a/crates/metal2vulkan-runtime/src/tile.rs
++++ b/crates/metal2vulkan-runtime/src/tile.rs
+@@ -5,8 +5,8 @@
+ 
+ use crate::device::Device;
+ use crate::error::{Error, Gap};
+-use crate::pipeline::ComputePipelineState;
+-use metal2vulkan::metal::{BindingAccess, PixelFormat};
++use crate::pipeline::{ComputePipelineState, TileInterface};
++use metal2vulkan::metal::BindingAccess;
+ use metal2vulkan::pipeline::{NumberedSampler, PrecisionNote, TileRenderPipelineDescriptor};
+ 
+ /// `MTLRenderPipelineState` of a tile render pipeline
+@@ -34,10 +34,9 @@ impl Device {
+     ///
+     /// Err: as [`new_compute_pipeline_state`](Self::new_compute_pipeline_state), and
+     /// [`Error::Translation`] where the function does what the translator does not lower of a tile
+-    /// function: more than one sample, a store to an attachment, or an explicit imageblock of its
+-    /// own; [`Gap::KernelInput`](crate::Gap::KernelInput) for one that shares memory with the
+-    /// pass's other tile and fragment functions, or that reads how its threads lie in a tile under
+-    /// `threadgroupSizeMatchesTileSize`.
++    /// function: more than one sample, or an explicit imageblock beside the implicit one;
++    /// [`Gap::KernelInput`](crate::Gap::KernelInput) for one that shares memory with the pass's
++    /// other tile and fragment functions.
+     pub fn new_tile_render_pipeline_state(
+         &self,
+         descriptor: &TileRenderPipelineDescriptor,
+@@ -122,8 +121,8 @@ impl TileRenderPipelineState {
+         self.kernel.set_tag(tag);
+     }
+ 
+-    /// Each colour attachment the function reads, with the pixel format it reads it in.
+-    pub(crate) fn attachments(kernel: &ComputePipelineState) -> &[(u32, PixelFormat)] {
+-        (kernel.inner.compiled.whole.interface.tile.as_deref()).unwrap_or_default()
++    /// What the function takes of its dispatch, as a tile render pipeline's `kernel` has it.
++    pub(crate) fn interface(kernel: &ComputePipelineState) -> Option<&TileInterface> {
++        kernel.inner.compiled.whole.interface.tile.as_ref()
+     }
+ }
+diff --git a/crates/metal2vulkan-validation/fixtures/public/tile_pass/tile_pass.air.ll b/crates/metal2vulkan-validation/fixtures/public/tile_pass/tile_pass.air.ll
+index d6031d076685f3bab2903544ad146cb55ddb90f8..0843fba8aad3ad5d8f918b84df7455b4cc5ae40d 100644
+--- a/crates/metal2vulkan-validation/fixtures/public/tile_pass/tile_pass.air.ll
++++ b/crates/metal2vulkan-validation/fixtures/public/tile_pass/tile_pass.air.ll
+@@ -14,10 +14,10 @@ target triple = "air64_v28-apple-macosx26.0.0"
+ define <{ <4 x float>, i32 }> @tile_vertex(i32 noundef %0, i32 noundef %1) local_unnamed_addr #0 {
+   %3 = shl i32 %0, 1
+   %4 = and i32 %3, 2
+-  %5 = tail call fast float @air.convert.f.f32.u.i32(i32 %4) #8
++  %5 = tail call fast float @air.convert.f.f32.u.i32(i32 %4) #9
+   %6 = insertelement <2 x float> undef, float %5, i64 0
+   %7 = and i32 %0, 2
+-  %8 = tail call fast float @air.convert.f.f32.u.i32(i32 %7) #8
++  %8 = tail call fast float @air.convert.f.f32.u.i32(i32 %7) #9
+   %9 = insertelement <2 x float> %6, float %8, i64 1
+   %10 = fmul fast <2 x float> %9, <float 2.000000e+00, float 2.000000e+00>
+   %11 = fadd fast <2 x float> %10, <float -1.000000e+00, float -1.000000e+00>
+@@ -33,9 +33,9 @@ declare float @air.convert.f.f32.u.i32(i32) local_unnamed_addr #1
+ 
+ ; Function Attrs: mustprogress nofree nosync nounwind readnone willreturn
+ define <4 x float> @tile_fragment(<4 x float> %0, i32 %1, float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %2) local_unnamed_addr #2 {
+-  %4 = tail call fast float @air.convert.f.f32.u.i32(i32 %1) #8
++  %4 = tail call fast float @air.convert.f.f32.u.i32(i32 %1) #9
+   %5 = insertelement <4 x float> %0, float %4, i64 2
+-  %6 = load float, float addrspace(2)* %2, align 4, !tbaa !61, !alias.scope !65
++  %6 = load float, float addrspace(2)* %2, align 4, !tbaa !70, !alias.scope !74
+   %7 = insertelement <4 x float> %5, float %6, i64 3
+   ret <4 x float> %7
+ }
+@@ -44,10 +44,10 @@ define <4 x float> @tile_fragment(<4 x float> %0, i32 %1, float addrspace(2)* no
+ define <{ <4 x float> }> @tile_plain_vertex(i32 noundef %0) local_unnamed_addr #0 {
+   %2 = shl i32 %0, 1
+   %3 = and i32 %2, 2
+-  %4 = tail call fast float @air.convert.f.f32.u.i32(i32 %3) #8
++  %4 = tail call fast float @air.convert.f.f32.u.i32(i32 %3) #9
+   %5 = insertelement <2 x float> undef, float %4, i64 0
+   %6 = and i32 %0, 2
+-  %7 = tail call fast float @air.convert.f.f32.u.i32(i32 %6) #8
++  %7 = tail call fast float @air.convert.f.f32.u.i32(i32 %6) #9
+   %8 = insertelement <2 x float> %5, float %7, i64 1
+   %9 = fmul fast <2 x float> %8, <float 2.000000e+00, float 2.000000e+00>
+   %10 = fadd fast <2 x float> %9, <float -1.000000e+00, float -1.000000e+00>
+@@ -60,37 +60,37 @@ define <{ <4 x float> }> @tile_plain_vertex(i32 noundef %0) local_unnamed_addr #
+ ; Function Attrs: mustprogress nofree norecurse nosync nounwind readnone willreturn
+ define <4 x float> @tile_plain_fragment(<4 x float> %0, float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %1) local_unnamed_addr #3 {
+   %3 = insertelement <4 x float> %0, float 0.000000e+00, i64 2
+-  %4 = load float, float addrspace(2)* %1, align 4, !tbaa !61, !alias.scope !68
++  %4 = load float, float addrspace(2)* %1, align 4, !tbaa !70, !alias.scope !77
+   %5 = insertelement <4 x float> %3, float %4, i64 3
+   ret <4 x float> %5
+ }
+ 
+ ; Function Attrs: mustprogress nounwind willreturn
+ define void @tile_float(%"struct.metal::_imageblock_base" %0, %struct._texture_2d_array_t addrspace(1)* nocapture %1, %struct.TileRecord addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %2, %struct.TileArguments addrspace(2)* nocapture noundef readonly align 8 dereferenceable(24) "air-buffer-no-alias" %3, <2 x i16> noundef %4, <2 x i16> noundef %5, <2 x i16> noundef %6, <2 x i16> noundef %7, i32 noundef %8) local_unnamed_addr #4 {
+-  %10 = tail call fast <4 x float> @air.load.implicit_imageblock.v4f32(i32 0, <2 x i16> %4, i32 0, i16 0) #9
+-  %11 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %5) #8
+-  tail call void @air.write_texture_2d_array.v4f32(%struct._texture_2d_array_t addrspace(1)* nocapture %1, <2 x i32> %11, i32 %8, <4 x float> %10, i32 0, i32 2) #10, !alias.scope !71, !noalias !74
+-  %12 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %6) #8
++  %10 = tail call fast <4 x float> @air.load.implicit_imageblock.v4f32(i32 0, <2 x i16> %4, i32 0, i16 0) #10
++  %11 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %5) #9
++  tail call void @air.write_texture_2d_array.v4f32(%struct._texture_2d_array_t addrspace(1)* nocapture %1, <2 x i32> %11, i32 %8, <4 x float> %10, i32 0, i32 2) #11, !alias.scope !80, !noalias !83
++  %12 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %6) #9
+   %13 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %3, i64 0, i32 1
+-  %14 = load <2 x i32>, <2 x i32> addrspace(2)* %13, align 8, !tbaa !77, !alias.scope !78, !noalias !79
++  %14 = load <2 x i32>, <2 x i32> addrspace(2)* %13, align 8, !tbaa !86, !alias.scope !87, !noalias !88
+   %15 = mul <2 x i32> %14, %12
+-  %16 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %4) #8
++  %16 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %4) #9
+   %17 = add <2 x i32> %15, %16
+   %18 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %3, i64 0, i32 0
+-  %19 = load <2 x i32>, <2 x i32> addrspace(2)* %18, align 8, !tbaa !77, !alias.scope !78, !noalias !79
++  %19 = load <2 x i32>, <2 x i32> addrspace(2)* %18, align 8, !tbaa !86, !alias.scope !87, !noalias !88
+   %20 = icmp ult <2 x i32> %17, %19
+-  %21 = tail call i1 @air.all.v2i1(<2 x i1> %20) #8
++  %21 = tail call i1 @air.all.v2i1(<2 x i1> %20) #9
+   br i1 %21, label %22, label %61
+ 
+ 22:                                               ; preds = %9
+   %23 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %3, i64 0, i32 3
+-  %24 = load i32, i32 addrspace(2)* %23, align 4, !tbaa !80, !alias.scope !78, !noalias !79
++  %24 = load i32, i32 addrspace(2)* %23, align 4, !tbaa !89, !alias.scope !87, !noalias !88
+   %25 = mul i32 %24, %8
+   %26 = extractelement <2 x i16> %5, i64 1
+   %27 = zext i16 %26 to i32
+   %28 = add i32 %25, %27
+   %29 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %3, i64 0, i32 2
+-  %30 = load i32, i32 addrspace(2)* %29, align 8, !tbaa !83, !alias.scope !78, !noalias !79
++  %30 = load i32, i32 addrspace(2)* %29, align 8, !tbaa !92, !alias.scope !87, !noalias !88
+   %31 = mul i32 %28, %30
+   %32 = extractelement <2 x i16> %5, i64 0
+   %33 = zext i16 %32 to i32
+@@ -98,7 +98,7 @@ define void @tile_float(%"struct.metal::_imageblock_base" %0, %struct._texture_2
+   %35 = zext i32 %34 to i64
+   %36 = getelementptr inbounds %struct.TileRecord, %struct.TileRecord addrspace(1)* %2, i64 %35, i32 0
+   %37 = bitcast <4 x i32> addrspace(1)* %36 to <4 x float> addrspace(1)*
+-  store <4 x float> %10, <4 x float> addrspace(1)* %37, align 16, !tbaa !77, !alias.scope !84, !noalias !85
++  store <4 x float> %10, <4 x float> addrspace(1)* %37, align 16, !tbaa !86, !alias.scope !93, !noalias !94
+   %38 = extractelement <2 x i16> %4, i64 0
+   %39 = zext i16 %38 to i32
+   %40 = extractelement <2 x i16> %4, i64 1
+@@ -122,7 +122,7 @@ define void @tile_float(%"struct.metal::_imageblock_base" %0, %struct._texture_2
+   %58 = or i32 %57, %54
+   %59 = insertelement <4 x i32> %52, i32 %58, i64 3
+   %60 = getelementptr inbounds %struct.TileRecord, %struct.TileRecord addrspace(1)* %2, i64 %35, i32 1
+-  store <4 x i32> %59, <4 x i32> addrspace(1)* %60, align 16, !tbaa !77, !alias.scope !84, !noalias !85
++  store <4 x i32> %59, <4 x i32> addrspace(1)* %60, align 16, !tbaa !86, !alias.scope !93, !noalias !94
+   br label %61
+ 
+ 61:                                               ; preds = %9, %22
+@@ -134,37 +134,37 @@ declare <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16>) local_unnamed_addr #1
+ 
+ ; Function Attrs: mustprogress nofree nounwind willreturn
+ define void @tile_half(%"struct.metal::_imageblock_base" %0, %struct.TileRecord addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %1, %struct.TileArguments addrspace(2)* nocapture noundef readonly align 8 dereferenceable(24) "air-buffer-no-alias" %2, <2 x i16> noundef %3, <2 x i16> noundef %4, <2 x i16> noundef %5, <2 x i16> noundef %6, i32 noundef %7) local_unnamed_addr #5 {
+-  %9 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %5) #8
++  %9 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %5) #9
+   %10 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 1
+-  %11 = load <2 x i32>, <2 x i32> addrspace(2)* %10, align 8, !tbaa !77, !alias.scope !86, !noalias !89
++  %11 = load <2 x i32>, <2 x i32> addrspace(2)* %10, align 8, !tbaa !86, !alias.scope !95, !noalias !98
+   %12 = mul <2 x i32> %11, %9
+-  %13 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %3) #8
++  %13 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %3) #9
+   %14 = add <2 x i32> %12, %13
+   %15 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 0
+-  %16 = load <2 x i32>, <2 x i32> addrspace(2)* %15, align 8, !tbaa !77, !alias.scope !86, !noalias !89
++  %16 = load <2 x i32>, <2 x i32> addrspace(2)* %15, align 8, !tbaa !86, !alias.scope !95, !noalias !98
+   %17 = icmp ult <2 x i32> %14, %16
+-  %18 = tail call i1 @air.all.v2i1(<2 x i1> %17) #8
++  %18 = tail call i1 @air.all.v2i1(<2 x i1> %17) #9
+   br i1 %18, label %19, label %60
+ 
+ 19:                                               ; preds = %8
+-  %20 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 0, <2 x i16> %3, i32 0, i16 0) #9
++  %20 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 0, <2 x i16> %3, i32 0, i16 0) #10
+   %21 = bitcast <4 x half> %20 to <4 x i16>
+-  %22 = tail call <4 x i32> @air.convert.u.v4i32.u.v4i16(<4 x i16> %21) #8
++  %22 = tail call <4 x i32> @air.convert.u.v4i32.u.v4i16(<4 x i16> %21) #9
+   %23 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 3
+-  %24 = load i32, i32 addrspace(2)* %23, align 4, !tbaa !80, !alias.scope !86, !noalias !89
++  %24 = load i32, i32 addrspace(2)* %23, align 4, !tbaa !89, !alias.scope !95, !noalias !98
+   %25 = mul i32 %24, %7
+   %26 = extractelement <2 x i16> %4, i64 1
+   %27 = zext i16 %26 to i32
+   %28 = add i32 %25, %27
+   %29 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 2
+-  %30 = load i32, i32 addrspace(2)* %29, align 8, !tbaa !83, !alias.scope !86, !noalias !89
++  %30 = load i32, i32 addrspace(2)* %29, align 8, !tbaa !92, !alias.scope !95, !noalias !98
+   %31 = mul i32 %28, %30
+   %32 = extractelement <2 x i16> %4, i64 0
+   %33 = zext i16 %32 to i32
+   %34 = add i32 %31, %33
+   %35 = zext i32 %34 to i64
+   %36 = getelementptr inbounds %struct.TileRecord, %struct.TileRecord addrspace(1)* %1, i64 %35, i32 0
+-  store <4 x i32> %22, <4 x i32> addrspace(1)* %36, align 16, !tbaa !77, !alias.scope !89, !noalias !86
++  store <4 x i32> %22, <4 x i32> addrspace(1)* %36, align 16, !tbaa !86, !alias.scope !98, !noalias !95
+   %37 = extractelement <2 x i16> %3, i64 0
+   %38 = zext i16 %37 to i32
+   %39 = extractelement <2 x i16> %3, i64 1
+@@ -188,7 +188,7 @@ define void @tile_half(%"struct.metal::_imageblock_base" %0, %struct.TileRecord
+   %57 = or i32 %56, %53
+   %58 = insertelement <4 x i32> %51, i32 %57, i64 3
+   %59 = getelementptr inbounds %struct.TileRecord, %struct.TileRecord addrspace(1)* %1, i64 %35, i32 1
+-  store <4 x i32> %58, <4 x i32> addrspace(1)* %59, align 16, !tbaa !77, !alias.scope !89, !noalias !86
++  store <4 x i32> %58, <4 x i32> addrspace(1)* %59, align 16, !tbaa !86, !alias.scope !98, !noalias !95
+   br label %60
+ 
+ 60:                                               ; preds = %8, %19
+@@ -198,9 +198,279 @@ define void @tile_half(%"struct.metal::_imageblock_base" %0, %struct.TileRecord
+ ; Function Attrs: mustprogress nofree nosync nounwind readnone willreturn
+ declare <4 x i32> @air.convert.u.v4i32.u.v4i16(<4 x i16>) local_unnamed_addr #1
+ 
++; Function Attrs: mustprogress nounwind willreturn
++define void @tile_store(%"struct.metal::_imageblock_base" %0, %struct.TileRecord addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %1, %struct.TileArguments addrspace(2)* nocapture noundef readonly align 8 dereferenceable(24) "air-buffer-no-alias" %2, <2 x i16> noundef %3, <2 x i16> noundef %4, <2 x i16> noundef %5, <2 x i16> noundef %6, i32 noundef %7) local_unnamed_addr #4 {
++  %9 = extractelement <2 x i16> %3, i64 0
++  %10 = extractelement <2 x i16> %3, i64 1
++  %11 = lshr i16 %10, 1
++  %12 = xor i16 %11, %9
++  %13 = extractelement <2 x i16> %5, i64 0
++  %14 = xor i16 %12, %13
++  %15 = and i16 %14, 1
++  %16 = icmp eq i16 %15, 0
++  br i1 %16, label %17, label %28
++
++17:                                               ; preds = %8
++  %18 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 0, <2 x i16> %3, i32 0, i16 0) #10
++  %19 = extractelement <2 x i16> %4, i64 0
++  %20 = zext i16 %19 to i32
++  %21 = mul i32 %7, 7
++  %22 = add i32 %21, %20
++  %23 = and i32 %22, 63
++  %24 = tail call fast half @air.convert.f.f16.u.i32(i32 %23) #9
++  %25 = fmul fast half %24, 0xH2000
++  %26 = insertelement <4 x half> undef, half %25, i64 0
++  %27 = shufflevector <4 x half> %26, <4 x half> %18, <4 x i32> <i32 0, i32 4, i32 5, i32 6>
++  tail call void @air.store.implicit_imageblock.v4f16(<4 x half> %27, i32 0, <2 x i16> %3, i32 0, i16 0) #12
++  br label %28
++
++28:                                               ; preds = %17, %8
++  %29 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %5) #9
++  %30 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 1
++  %31 = load <2 x i32>, <2 x i32> addrspace(2)* %30, align 8, !tbaa !86, !alias.scope !100, !noalias !103
++  %32 = mul <2 x i32> %31, %29
++  %33 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %3) #9
++  %34 = add <2 x i32> %32, %33
++  %35 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 0
++  %36 = load <2 x i32>, <2 x i32> addrspace(2)* %35, align 8, !tbaa !86, !alias.scope !100, !noalias !103
++  %37 = icmp ult <2 x i32> %34, %36
++  %38 = tail call i1 @air.all.v2i1(<2 x i1> %37) #9
++  br i1 %38, label %39, label %77
++
++39:                                               ; preds = %28
++  %40 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 0, <2 x i16> %3, i32 0, i16 0) #10
++  %41 = bitcast <4 x half> %40 to <4 x i16>
++  %42 = tail call <4 x i32> @air.convert.u.v4i32.u.v4i16(<4 x i16> %41) #9
++  %43 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 3
++  %44 = load i32, i32 addrspace(2)* %43, align 4, !tbaa !89, !alias.scope !100, !noalias !103
++  %45 = mul i32 %44, %7
++  %46 = extractelement <2 x i16> %4, i64 1
++  %47 = zext i16 %46 to i32
++  %48 = add i32 %45, %47
++  %49 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 2
++  %50 = load i32, i32 addrspace(2)* %49, align 8, !tbaa !92, !alias.scope !100, !noalias !103
++  %51 = mul i32 %48, %50
++  %52 = extractelement <2 x i16> %4, i64 0
++  %53 = zext i16 %52 to i32
++  %54 = add i32 %51, %53
++  %55 = zext i32 %54 to i64
++  %56 = getelementptr inbounds %struct.TileRecord, %struct.TileRecord addrspace(1)* %1, i64 %55, i32 0
++  store <4 x i32> %42, <4 x i32> addrspace(1)* %56, align 16, !tbaa !86, !alias.scope !103, !noalias !100
++  %57 = zext i16 %9 to i32
++  %58 = zext i16 %10 to i32
++  %59 = shl nuw i32 %58, 16
++  %60 = or i32 %59, %57
++  %61 = insertelement <4 x i32> undef, i32 %60, i64 0
++  %62 = zext i16 %13 to i32
++  %63 = extractelement <2 x i16> %5, i64 1
++  %64 = zext i16 %63 to i32
++  %65 = shl nuw i32 %64, 16
++  %66 = or i32 %65, %62
++  %67 = insertelement <4 x i32> %61, i32 %66, i64 1
++  %68 = insertelement <4 x i32> %67, i32 %7, i64 2
++  %69 = extractelement <2 x i16> %6, i64 0
++  %70 = zext i16 %69 to i32
++  %71 = extractelement <2 x i16> %6, i64 1
++  %72 = zext i16 %71 to i32
++  %73 = shl nuw i32 %72, 16
++  %74 = or i32 %73, %70
++  %75 = insertelement <4 x i32> %68, i32 %74, i64 3
++  %76 = getelementptr inbounds %struct.TileRecord, %struct.TileRecord addrspace(1)* %1, i64 %55, i32 1
++  store <4 x i32> %75, <4 x i32> addrspace(1)* %76, align 16, !tbaa !86, !alias.scope !103, !noalias !100
++  br label %77
++
++77:                                               ; preds = %28, %39
++  ret void
++}
++
++; Function Attrs: mustprogress nounwind willreturn
++define void @tile_store_uint(%"struct.metal::_imageblock_base" %0, %struct.TileRecord addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %1, %struct.TileArguments addrspace(2)* nocapture noundef readonly align 8 dereferenceable(24) "air-buffer-no-alias" %2, <2 x i16> noundef %3, <2 x i16> noundef %4, <2 x i16> noundef %5, <2 x i16> noundef %6, i32 noundef %7) local_unnamed_addr #4 {
++  %9 = extractelement <2 x i16> %3, i64 0
++  %10 = extractelement <2 x i16> %3, i64 1
++  %11 = lshr i16 %10, 1
++  %12 = xor i16 %11, %9
++  %13 = extractelement <2 x i16> %5, i64 0
++  %14 = xor i16 %12, %13
++  %15 = and i16 %14, 1
++  %16 = icmp eq i16 %15, 0
++  br i1 %16, label %17, label %26
++
++17:                                               ; preds = %8
++  %18 = extractelement <2 x i16> %4, i64 0
++  %19 = zext i16 %18 to i32
++  %20 = or i32 %19, -2147483648
++  %21 = shl i32 %7, 16
++  %22 = add i32 %20, %21
++  %23 = insertelement <4 x i32> undef, i32 %22, i64 0
++  %24 = tail call <4 x i32> @air.load.implicit_imageblock.v4i32(i32 0, <2 x i16> %3, i32 0, i16 0) #10
++  %25 = shufflevector <4 x i32> %23, <4 x i32> %24, <4 x i32> <i32 0, i32 4, i32 5, i32 6>
++  tail call void @air.store.implicit_imageblock.v4i32(<4 x i32> %25, i32 0, <2 x i16> %3, i32 0, i16 0) #12
++  br label %26
++
++26:                                               ; preds = %17, %8
++  %27 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %5) #9
++  %28 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 1
++  %29 = load <2 x i32>, <2 x i32> addrspace(2)* %28, align 8, !tbaa !86, !alias.scope !105, !noalias !108
++  %30 = mul <2 x i32> %29, %27
++  %31 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %3) #9
++  %32 = add <2 x i32> %30, %31
++  %33 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 0
++  %34 = load <2 x i32>, <2 x i32> addrspace(2)* %33, align 8, !tbaa !86, !alias.scope !105, !noalias !108
++  %35 = icmp ult <2 x i32> %32, %34
++  %36 = tail call i1 @air.all.v2i1(<2 x i1> %35) #9
++  br i1 %36, label %37, label %73
++
++37:                                               ; preds = %26
++  %38 = tail call <4 x i32> @air.load.implicit_imageblock.v4i32(i32 0, <2 x i16> %3, i32 0, i16 0) #10
++  %39 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 3
++  %40 = load i32, i32 addrspace(2)* %39, align 4, !tbaa !89, !alias.scope !105, !noalias !108
++  %41 = mul i32 %40, %7
++  %42 = extractelement <2 x i16> %4, i64 1
++  %43 = zext i16 %42 to i32
++  %44 = add i32 %41, %43
++  %45 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 2
++  %46 = load i32, i32 addrspace(2)* %45, align 8, !tbaa !92, !alias.scope !105, !noalias !108
++  %47 = mul i32 %44, %46
++  %48 = extractelement <2 x i16> %4, i64 0
++  %49 = zext i16 %48 to i32
++  %50 = add i32 %47, %49
++  %51 = zext i32 %50 to i64
++  %52 = getelementptr inbounds %struct.TileRecord, %struct.TileRecord addrspace(1)* %1, i64 %51, i32 0
++  store <4 x i32> %38, <4 x i32> addrspace(1)* %52, align 16, !tbaa !86, !alias.scope !108, !noalias !105
++  %53 = zext i16 %9 to i32
++  %54 = zext i16 %10 to i32
++  %55 = shl nuw i32 %54, 16
++  %56 = or i32 %55, %53
++  %57 = insertelement <4 x i32> undef, i32 %56, i64 0
++  %58 = zext i16 %13 to i32
++  %59 = extractelement <2 x i16> %5, i64 1
++  %60 = zext i16 %59 to i32
++  %61 = shl nuw i32 %60, 16
++  %62 = or i32 %61, %58
++  %63 = insertelement <4 x i32> %57, i32 %62, i64 1
++  %64 = insertelement <4 x i32> %63, i32 %7, i64 2
++  %65 = extractelement <2 x i16> %6, i64 0
++  %66 = zext i16 %65 to i32
++  %67 = extractelement <2 x i16> %6, i64 1
++  %68 = zext i16 %67 to i32
++  %69 = shl nuw i32 %68, 16
++  %70 = or i32 %69, %66
++  %71 = insertelement <4 x i32> %64, i32 %70, i64 3
++  %72 = getelementptr inbounds %struct.TileRecord, %struct.TileRecord addrspace(1)* %1, i64 %51, i32 1
++  store <4 x i32> %71, <4 x i32> addrspace(1)* %72, align 16, !tbaa !86, !alias.scope !108, !noalias !105
++  br label %73
++
++73:                                               ; preds = %26, %37
++  ret void
++}
++
++; Function Attrs: mustprogress nounwind willreturn
++define void @tile_store_four(%"struct.metal::_imageblock_base" %0, %struct.TileRecord addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %1, %struct.TileArguments addrspace(2)* nocapture noundef readonly align 8 dereferenceable(24) "air-buffer-no-alias" %2, <2 x i16> noundef %3, <2 x i16> noundef %4, <2 x i16> noundef %5, <2 x i16> noundef %6, i32 noundef %7) local_unnamed_addr #4 {
++  %9 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 0, <2 x i16> %3, i32 0, i16 0) #10
++  %10 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 1, <2 x i16> %3, i32 0, i16 0) #10
++  %11 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 2, <2 x i16> %3, i32 0, i16 0) #10
++  %12 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 3, <2 x i16> %3, i32 0, i16 0) #10
++  %13 = extractelement <2 x i16> %3, i64 0
++  %14 = extractelement <2 x i16> %3, i64 1
++  %15 = lshr i16 %14, 1
++  %16 = xor i16 %15, %13
++  %17 = extractelement <2 x i16> %5, i64 0
++  %18 = xor i16 %16, %17
++  %19 = and i16 %18, 1
++  %20 = icmp eq i16 %19, 0
++  br i1 %20, label %21, label %34
++
++21:                                               ; preds = %8
++  %22 = shufflevector <4 x half> %9, <4 x half> %10, <4 x i32> <i32 0, i32 5, i32 undef, i32 undef>
++  %23 = shufflevector <4 x half> %22, <4 x half> %11, <4 x i32> <i32 0, i32 1, i32 6, i32 undef>
++  %24 = shufflevector <4 x half> %23, <4 x half> %12, <4 x i32> <i32 0, i32 1, i32 2, i32 4>
++  %25 = extractelement <2 x i16> %4, i64 0
++  %26 = zext i16 %25 to i32
++  %27 = mul i32 %7, 7
++  %28 = add i32 %27, %26
++  %29 = and i32 %28, 63
++  %30 = tail call fast half @air.convert.f.f16.u.i32(i32 %29) #9
++  %31 = fmul fast half %30, 0xH2000
++  %32 = insertelement <4 x half> undef, half %31, i64 0
++  %33 = shufflevector <4 x half> %32, <4 x half> %12, <4 x i32> <i32 0, i32 4, i32 5, i32 6>
++  br label %34
++
++34:                                               ; preds = %21, %8
++  %35 = phi <4 x half> [ %33, %21 ], [ %10, %8 ]
++  %36 = phi <4 x half> [ %24, %21 ], [ %11, %8 ]
++  tail call void @air.store.implicit_imageblock.v4f16(<4 x half> %9, i32 0, <2 x i16> %3, i32 0, i16 0) #12
++  tail call void @air.store.implicit_imageblock.v4f16(<4 x half> %35, i32 1, <2 x i16> %3, i32 0, i16 0) #12
++  tail call void @air.store.implicit_imageblock.v4f16(<4 x half> %36, i32 2, <2 x i16> %3, i32 0, i16 0) #12
++  tail call void @air.store.implicit_imageblock.v4f16(<4 x half> %12, i32 3, <2 x i16> %3, i32 0, i16 0) #12
++  %37 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %5) #9
++  %38 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 1
++  %39 = load <2 x i32>, <2 x i32> addrspace(2)* %38, align 8, !tbaa !86, !alias.scope !110, !noalias !113
++  %40 = mul <2 x i32> %39, %37
++  %41 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %3) #9
++  %42 = add <2 x i32> %40, %41
++  %43 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 0
++  %44 = load <2 x i32>, <2 x i32> addrspace(2)* %43, align 8, !tbaa !86, !alias.scope !110, !noalias !113
++  %45 = icmp ult <2 x i32> %42, %44
++  %46 = tail call i1 @air.all.v2i1(<2 x i1> %45) #9
++  br i1 %46, label %47, label %90
++
++47:                                               ; preds = %34
++  %48 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 2, <2 x i16> %3, i32 0, i16 0) #10
++  %49 = bitcast <4 x half> %48 to <4 x i16>
++  %50 = tail call <4 x i32> @air.convert.u.v4i32.u.v4i16(<4 x i16> %49) #9
++  %51 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 1, <2 x i16> %3, i32 0, i16 0) #10
++  %52 = bitcast <4 x half> %51 to <4 x i16>
++  %53 = tail call <4 x i32> @air.convert.u.v4i32.u.v4i16(<4 x i16> %52) #9
++  %54 = shl <4 x i32> %53, <i32 16, i32 16, i32 16, i32 16>
++  %55 = or <4 x i32> %54, %50
++  %56 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 3
++  %57 = load i32, i32 addrspace(2)* %56, align 4, !tbaa !89, !alias.scope !110, !noalias !113
++  %58 = mul i32 %57, %7
++  %59 = extractelement <2 x i16> %4, i64 1
++  %60 = zext i16 %59 to i32
++  %61 = add i32 %58, %60
++  %62 = getelementptr inbounds %struct.TileArguments, %struct.TileArguments addrspace(2)* %2, i64 0, i32 2
++  %63 = load i32, i32 addrspace(2)* %62, align 8, !tbaa !92, !alias.scope !110, !noalias !113
++  %64 = mul i32 %61, %63
++  %65 = extractelement <2 x i16> %4, i64 0
++  %66 = zext i16 %65 to i32
++  %67 = add i32 %64, %66
++  %68 = zext i32 %67 to i64
++  %69 = getelementptr inbounds %struct.TileRecord, %struct.TileRecord addrspace(1)* %1, i64 %68, i32 0
++  store <4 x i32> %55, <4 x i32> addrspace(1)* %69, align 16, !tbaa !86, !alias.scope !113, !noalias !110
++  %70 = zext i16 %13 to i32
++  %71 = zext i16 %14 to i32
++  %72 = shl nuw i32 %71, 16
++  %73 = or i32 %72, %70
++  %74 = insertelement <4 x i32> undef, i32 %73, i64 0
++  %75 = zext i16 %17 to i32
++  %76 = extractelement <2 x i16> %5, i64 1
++  %77 = zext i16 %76 to i32
++  %78 = shl nuw i32 %77, 16
++  %79 = or i32 %78, %75
++  %80 = insertelement <4 x i32> %74, i32 %79, i64 1
++  %81 = insertelement <4 x i32> %80, i32 %7, i64 2
++  %82 = extractelement <2 x i16> %6, i64 0
++  %83 = zext i16 %82 to i32
++  %84 = extractelement <2 x i16> %6, i64 1
++  %85 = zext i16 %84 to i32
++  %86 = shl nuw i32 %85, 16
++  %87 = or i32 %86, %83
++  %88 = insertelement <4 x i32> %81, i32 %87, i64 3
++  %89 = getelementptr inbounds %struct.TileRecord, %struct.TileRecord addrspace(1)* %1, i64 %68, i32 1
++  store <4 x i32> %88, <4 x i32> addrspace(1)* %89, align 16, !tbaa !86, !alias.scope !113, !noalias !110
++  br label %90
++
++90:                                               ; preds = %34, %47
++  ret void
++}
++
+ ; Function Attrs: mustprogress nofree nosync nounwind readnone willreturn
+ declare i1 @air.all.v2i1(<2 x i1>) local_unnamed_addr #1
+ 
++; Function Attrs: mustprogress nofree nosync nounwind readnone willreturn
++declare half @air.convert.f.f16.u.i32(i32) local_unnamed_addr #1
++
+ ; Function Attrs: mustprogress nofree nounwind readonly willreturn
+ declare <4 x float> @air.load.implicit_imageblock.v4f32(i32, <2 x i16>, i32, i16) local_unnamed_addr #6
+ 
+@@ -210,6 +480,15 @@ declare void @air.write_texture_2d_array.v4f32(%struct._texture_2d_array_t addrs
+ ; Function Attrs: mustprogress nofree nounwind readonly willreturn
+ declare <4 x half> @air.load.implicit_imageblock.v4f16(i32, <2 x i16>, i32, i16) local_unnamed_addr #6
+ 
++; Function Attrs: mustprogress nounwind willreturn writeonly
++declare void @air.store.implicit_imageblock.v4f16(<4 x half>, i32, <2 x i16>, i32, i16) local_unnamed_addr #8
++
++; Function Attrs: mustprogress nofree nounwind readonly willreturn
++declare <4 x i32> @air.load.implicit_imageblock.v4i32(i32, <2 x i16>, i32, i16) local_unnamed_addr #6
++
++; Function Attrs: mustprogress nounwind willreturn writeonly
++declare void @air.store.implicit_imageblock.v4i32(<4 x i32>, i32, <2 x i16>, i32, i16) local_unnamed_addr #8
++
+ attributes #0 = { mustprogress nofree nosync nounwind readnone willreturn "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
+ attributes #1 = { mustprogress nofree nosync nounwind readnone willreturn }
+ attributes #2 = { mustprogress nofree nosync nounwind readnone willreturn "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="128" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
+@@ -218,18 +497,20 @@ attributes #4 = { mustprogress nounwind willreturn "approx-func-fp-math"="true"
+ attributes #5 = { mustprogress nofree nounwind willreturn "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="128" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
+ attributes #6 = { mustprogress nofree nounwind readonly willreturn }
+ attributes #7 = { argmemonly mustprogress nounwind willreturn }
+-attributes #8 = { nounwind readnone willreturn }
+-attributes #9 = { nounwind readonly willreturn }
+-attributes #10 = { argmemonly nounwind willreturn }
++attributes #8 = { mustprogress nounwind willreturn writeonly }
++attributes #9 = { nounwind readnone willreturn }
++attributes #10 = { nounwind readonly willreturn }
++attributes #11 = { argmemonly nounwind willreturn }
++attributes #12 = { nounwind willreturn writeonly }
+ 
+ !llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
+ !air.vertex = !{!9, !16}
+ !air.fragment = !{!19, !26}
+-!air.kernel = !{!29, !44}
+-!air.compile_options = !{!55, !56, !57}
+-!llvm.ident = !{!58}
+-!air.version = !{!59}
+-!air.language_version = !{!60}
++!air.kernel = !{!29, !44, !55, !56, !60}
++!air.compile_options = !{!64, !65, !66}
++!llvm.ident = !{!67}
++!air.version = !{!68}
++!air.language_version = !{!69}
+ 
+ !0 = !{i32 2, !"SDK Version", [2 x i32] [i32 27, i32 3]}
+ !1 = !{i32 1, !"wchar_size", i32 4}
+@@ -286,39 +567,63 @@ attributes #10 = { argmemonly nounwind willreturn }
+ !52 = !{i32 5, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"tile"}
+ !53 = !{i32 6, !"air.threads_per_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"threads"}
+ !54 = !{i32 7, !"air.render_target_array_index", !"air.arg_type_name", !"uint", !"air.arg_name", !"layer"}
+-!55 = !{!"air.compile.denorms_disable"}
+-!56 = !{!"air.compile.fast_math_enable"}
+-!57 = !{!"air.compile.framebuffer_fetch_enable"}
+-!58 = !{!"Apple metal version 32023.928 (metalfe-32023.928.1)"}
+-!59 = !{i32 2, i32 8, i32 0}
+-!60 = !{!"Metal", i32 4, i32 0, i32 0}
+-!61 = !{!62, !62, i64 0}
+-!62 = !{!"float", !63, i64 0}
+-!63 = !{!"omnipotent char", !64, i64 0}
+-!64 = !{!"Simple C++ TBAA"}
+-!65 = !{!66}
+-!66 = distinct !{!66, !67, !"air-alias-scope-arg(2)"}
+-!67 = distinct !{!67, !"air-alias-scopes(tile_fragment)"}
+-!68 = !{!69}
+-!69 = distinct !{!69, !70, !"air-alias-scope-arg(1)"}
+-!70 = distinct !{!70, !"air-alias-scopes(tile_plain_fragment)"}
+-!71 = !{!72}
+-!72 = distinct !{!72, !73, !"air-alias-scope-textures"}
+-!73 = distinct !{!73, !"air-alias-scopes(tile_float)"}
+-!74 = !{!75, !76}
+-!75 = distinct !{!75, !73, !"air-alias-scope-arg(2)"}
+-!76 = distinct !{!76, !73, !"air-alias-scope-arg(3)"}
+-!77 = !{!63, !63, i64 0}
+-!78 = !{!76}
+-!79 = !{!72, !75}
+-!80 = !{!81, !82, i64 20}
+-!81 = !{!"_ZTS13TileArguments", !63, i64 0, !63, i64 8, !82, i64 16, !82, i64 20}
+-!82 = !{!"int", !63, i64 0}
+-!83 = !{!81, !82, i64 16}
+-!84 = !{!75}
+-!85 = !{!72, !76}
+-!86 = !{!87}
+-!87 = distinct !{!87, !88, !"air-alias-scope-arg(2)"}
+-!88 = distinct !{!88, !"air-alias-scopes(tile_half)"}
+-!89 = !{!90}
+-!90 = distinct !{!90, !88, !"air-alias-scope-arg(1)"}
++!55 = !{void (%"struct.metal::_imageblock_base", %struct.TileRecord addrspace(1)*, %struct.TileArguments addrspace(2)*, <2 x i16>, <2 x i16>, <2 x i16>, <2 x i16>, i32)* @tile_store, !30, !45}
++!56 = !{void (%"struct.metal::_imageblock_base", %struct.TileRecord addrspace(1)*, %struct.TileArguments addrspace(2)*, <2 x i16>, <2 x i16>, <2 x i16>, <2 x i16>, i32)* @tile_store_uint, !30, !57}
++!57 = !{!58, !48, !49, !50, !51, !52, !53, !54}
++!58 = !{i32 0, !"air.imageblock", !"implicit", !"air.struct_type_info", !59, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"imageblock<TileUint, layout_implicit>", !"air.arg_name", !"block"}
++!59 = !{i32 0, i32 16, i32 0, !"uint4", !"value", !"air.render_target", i32 0}
++!60 = !{void (%"struct.metal::_imageblock_base", %struct.TileRecord addrspace(1)*, %struct.TileArguments addrspace(2)*, <2 x i16>, <2 x i16>, <2 x i16>, <2 x i16>, i32)* @tile_store_four, !30, !61}
++!61 = !{!62, !48, !49, !50, !51, !52, !53, !54}
++!62 = !{i32 0, !"air.imageblock", !"implicit", !"air.struct_type_info", !63, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"imageblock<TileFour, layout_implicit>", !"air.arg_name", !"block"}
++!63 = !{i32 0, i32 8, i32 0, !"half4", !"a", !"air.render_target", i32 0, i32 8, i32 8, i32 0, !"half4", !"b", !"air.render_target", i32 1, i32 16, i32 8, i32 0, !"half4", !"c", !"air.render_target", i32 2, i32 24, i32 8, i32 0, !"half4", !"d", !"air.render_target", i32 3}
++!64 = !{!"air.compile.denorms_disable"}
++!65 = !{!"air.compile.fast_math_enable"}
++!66 = !{!"air.compile.framebuffer_fetch_enable"}
++!67 = !{!"Apple metal version 32023.928 (metalfe-32023.928.1)"}
++!68 = !{i32 2, i32 8, i32 0}
++!69 = !{!"Metal", i32 4, i32 0, i32 0}
++!70 = !{!71, !71, i64 0}
++!71 = !{!"float", !72, i64 0}
++!72 = !{!"omnipotent char", !73, i64 0}
++!73 = !{!"Simple C++ TBAA"}
++!74 = !{!75}
++!75 = distinct !{!75, !76, !"air-alias-scope-arg(2)"}
++!76 = distinct !{!76, !"air-alias-scopes(tile_fragment)"}
++!77 = !{!78}
++!78 = distinct !{!78, !79, !"air-alias-scope-arg(1)"}
++!79 = distinct !{!79, !"air-alias-scopes(tile_plain_fragment)"}
++!80 = !{!81}
++!81 = distinct !{!81, !82, !"air-alias-scope-textures"}
++!82 = distinct !{!82, !"air-alias-scopes(tile_float)"}
++!83 = !{!84, !85}
++!84 = distinct !{!84, !82, !"air-alias-scope-arg(2)"}
++!85 = distinct !{!85, !82, !"air-alias-scope-arg(3)"}
++!86 = !{!72, !72, i64 0}
++!87 = !{!85}
++!88 = !{!81, !84}
++!89 = !{!90, !91, i64 20}
++!90 = !{!"_ZTS13TileArguments", !72, i64 0, !72, i64 8, !91, i64 16, !91, i64 20}
++!91 = !{!"int", !72, i64 0}
++!92 = !{!90, !91, i64 16}
++!93 = !{!84}
++!94 = !{!81, !85}
++!95 = !{!96}
++!96 = distinct !{!96, !97, !"air-alias-scope-arg(2)"}
++!97 = distinct !{!97, !"air-alias-scopes(tile_half)"}
++!98 = !{!99}
++!99 = distinct !{!99, !97, !"air-alias-scope-arg(1)"}
++!100 = !{!101}
++!101 = distinct !{!101, !102, !"air-alias-scope-arg(2)"}
++!102 = distinct !{!102, !"air-alias-scopes(tile_store)"}
++!103 = !{!104}
++!104 = distinct !{!104, !102, !"air-alias-scope-arg(1)"}
++!105 = !{!106}
++!106 = distinct !{!106, !107, !"air-alias-scope-arg(2)"}
++!107 = distinct !{!107, !"air-alias-scopes(tile_store_uint)"}
++!108 = !{!109}
++!109 = distinct !{!109, !107, !"air-alias-scope-arg(1)"}
++!110 = !{!111}
++!111 = distinct !{!111, !112, !"air-alias-scope-arg(2)"}
++!112 = distinct !{!112, !"air-alias-scopes(tile_store_four)"}
++!113 = !{!114}
++!114 = distinct !{!114, !112, !"air-alias-scope-arg(1)"}
+diff --git a/crates/metal2vulkan-validation/fixtures/public/tile_pass/tile_pass.ll b/crates/metal2vulkan-validation/fixtures/public/tile_pass/tile_pass.ll
+index 608c6567d76afcaaf136a1d17868f609157a7585..c06a0c0053222dfd15ca2a833db1cc8bf3285142 100644
+--- a/crates/metal2vulkan-validation/fixtures/public/tile_pass/tile_pass.ll
++++ b/crates/metal2vulkan-validation/fixtures/public/tile_pass/tile_pass.ll
+@@ -12,10 +12,10 @@ target triple = "air64_v28-apple-macosx26.0.0"
+ define <{ <4 x float>, i32 }> @tile_vertex(i32 noundef %0, i32 noundef %1) local_unnamed_addr #0 {
+   %3 = shl i32 %0, 1
+   %4 = and i32 %3, 2
+-  %5 = tail call fast float @air.convert.f.f32.u.i32(i32 %4) #8
++  %5 = tail call fast float @air.convert.f.f32.u.i32(i32 %4) #9
+   %6 = insertelement <2 x float> undef, float %5, i64 0
+   %7 = and i32 %0, 2
+-  %8 = tail call fast float @air.convert.f.f32.u.i32(i32 %7) #8
++  %8 = tail call fast float @air.convert.f.f32.u.i32(i32 %7) #9
+   %9 = insertelement <2 x float> %6, float %8, i64 1
+   %10 = fmul fast <2 x float> %9, splat (float 2.000000e+00)
+   %11 = fadd fast <2 x float> %10, splat (float -1.000000e+00)
+@@ -31,9 +31,9 @@ declare float @air.convert.f.f32.u.i32(i32) local_unnamed_addr #1
+ 
+ ; Function Attrs: mustprogress nofree nosync nounwind willreturn memory(none)
+ define <4 x float> @tile_fragment(<4 x float> %0, i32 %1, ptr addrspace(2) noundef readonly align 4 captures(none) dereferenceable(4) "air-buffer-no-alias" %2) local_unnamed_addr #2 {
+-  %4 = tail call fast float @air.convert.f.f32.u.i32(i32 %1) #8
++  %4 = tail call fast float @air.convert.f.f32.u.i32(i32 %1) #9
+   %5 = insertelement <4 x float> %0, float %4, i64 2
+-  %6 = load float, ptr addrspace(2) %2, align 4, !tbaa !61, !alias.scope !65
++  %6 = load float, ptr addrspace(2) %2, align 4, !tbaa !70, !alias.scope !74
+   %7 = insertelement <4 x float> %5, float %6, i64 3
+   ret <4 x float> %7
+ }
+@@ -42,10 +42,10 @@ define <4 x float> @tile_fragment(<4 x float> %0, i32 %1, ptr addrspace(2) nound
+ define <{ <4 x float> }> @tile_plain_vertex(i32 noundef %0) local_unnamed_addr #0 {
+   %2 = shl i32 %0, 1
+   %3 = and i32 %2, 2
+-  %4 = tail call fast float @air.convert.f.f32.u.i32(i32 %3) #8
++  %4 = tail call fast float @air.convert.f.f32.u.i32(i32 %3) #9
+   %5 = insertelement <2 x float> undef, float %4, i64 0
+   %6 = and i32 %0, 2
+-  %7 = tail call fast float @air.convert.f.f32.u.i32(i32 %6) #8
++  %7 = tail call fast float @air.convert.f.f32.u.i32(i32 %6) #9
+   %8 = insertelement <2 x float> %5, float %7, i64 1
+   %9 = fmul fast <2 x float> %8, splat (float 2.000000e+00)
+   %10 = fadd fast <2 x float> %9, splat (float -1.000000e+00)
+@@ -58,37 +58,37 @@ define <{ <4 x float> }> @tile_plain_vertex(i32 noundef %0) local_unnamed_addr #
+ ; Function Attrs: mustprogress nofree norecurse nosync nounwind willreturn memory(none)
+ define <4 x float> @tile_plain_fragment(<4 x float> %0, ptr addrspace(2) noundef readonly align 4 captures(none) dereferenceable(4) "air-buffer-no-alias" %1) local_unnamed_addr #3 {
+   %3 = insertelement <4 x float> %0, float 0.000000e+00, i64 2
+-  %4 = load float, ptr addrspace(2) %1, align 4, !tbaa !61, !alias.scope !68
++  %4 = load float, ptr addrspace(2) %1, align 4, !tbaa !70, !alias.scope !77
+   %5 = insertelement <4 x float> %3, float %4, i64 3
+   ret <4 x float> %5
+ }
+ 
+ ; Function Attrs: mustprogress nounwind willreturn
+ define void @tile_float(%"struct.metal::_imageblock_base" %0, ptr addrspace(1) captures(none) %1, ptr addrspace(1) noundef writeonly captures(none) "air-buffer-no-alias" %2, ptr addrspace(2) noundef readonly align 8 captures(none) dereferenceable(24) "air-buffer-no-alias" %3, <2 x i16> noundef %4, <2 x i16> noundef %5, <2 x i16> noundef %6, <2 x i16> noundef %7, i32 noundef %8) local_unnamed_addr #4 {
+-  %10 = tail call fast <4 x float> @air.load.implicit_imageblock.v4f32(i32 0, <2 x i16> %4, i32 0, i16 0) #9
+-  %11 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %5) #8
+-  tail call void @air.write_texture_2d_array.v4f32(ptr addrspace(1) captures(none) %1, <2 x i32> %11, i32 %8, <4 x float> %10, i32 0, i32 2) #10, !alias.scope !71, !noalias !74
+-  %12 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %6) #8
++  %10 = tail call fast <4 x float> @air.load.implicit_imageblock.v4f32(i32 0, <2 x i16> %4, i32 0, i16 0) #10
++  %11 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %5) #9
++  tail call void @air.write_texture_2d_array.v4f32(ptr addrspace(1) captures(none) %1, <2 x i32> %11, i32 %8, <4 x float> %10, i32 0, i32 2) #11, !alias.scope !80, !noalias !83
++  %12 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %6) #9
+   %13 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %3, i64 0, i32 1
+-  %14 = load <2 x i32>, ptr addrspace(2) %13, align 8, !tbaa !77, !alias.scope !78, !noalias !79
++  %14 = load <2 x i32>, ptr addrspace(2) %13, align 8, !tbaa !86, !alias.scope !87, !noalias !88
+   %15 = mul <2 x i32> %14, %12
+-  %16 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %4) #8
++  %16 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %4) #9
+   %17 = add <2 x i32> %15, %16
+   %18 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %3, i64 0, i32 0
+-  %19 = load <2 x i32>, ptr addrspace(2) %18, align 8, !tbaa !77, !alias.scope !78, !noalias !79
++  %19 = load <2 x i32>, ptr addrspace(2) %18, align 8, !tbaa !86, !alias.scope !87, !noalias !88
+   %20 = icmp ult <2 x i32> %17, %19
+-  %21 = tail call i1 @air.all.v2i1(<2 x i1> %20) #8
++  %21 = tail call i1 @air.all.v2i1(<2 x i1> %20) #9
+   br i1 %21, label %22, label %61
+ 
+ 22:                                               ; preds = %9
+   %23 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %3, i64 0, i32 3
+-  %24 = load i32, ptr addrspace(2) %23, align 4, !tbaa !80, !alias.scope !78, !noalias !79
++  %24 = load i32, ptr addrspace(2) %23, align 4, !tbaa !89, !alias.scope !87, !noalias !88
+   %25 = mul i32 %24, %8
+   %26 = extractelement <2 x i16> %5, i64 1
+   %27 = zext i16 %26 to i32
+   %28 = add i32 %25, %27
+   %29 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %3, i64 0, i32 2
+-  %30 = load i32, ptr addrspace(2) %29, align 8, !tbaa !83, !alias.scope !78, !noalias !79
++  %30 = load i32, ptr addrspace(2) %29, align 8, !tbaa !92, !alias.scope !87, !noalias !88
+   %31 = mul i32 %28, %30
+   %32 = extractelement <2 x i16> %5, i64 0
+   %33 = zext i16 %32 to i32
+@@ -96,7 +96,7 @@ define void @tile_float(%"struct.metal::_imageblock_base" %0, ptr addrspace(1) c
+   %35 = zext i32 %34 to i64
+   %36 = getelementptr inbounds %struct.TileRecord, ptr addrspace(1) %2, i64 %35, i32 0
+   %37 = bitcast ptr addrspace(1) %36 to ptr addrspace(1)
+-  store <4 x float> %10, ptr addrspace(1) %37, align 16, !tbaa !77, !alias.scope !84, !noalias !85
++  store <4 x float> %10, ptr addrspace(1) %37, align 16, !tbaa !86, !alias.scope !93, !noalias !94
+   %38 = extractelement <2 x i16> %4, i64 0
+   %39 = zext i16 %38 to i32
+   %40 = extractelement <2 x i16> %4, i64 1
+@@ -120,7 +120,7 @@ define void @tile_float(%"struct.metal::_imageblock_base" %0, ptr addrspace(1) c
+   %58 = or i32 %57, %54
+   %59 = insertelement <4 x i32> %52, i32 %58, i64 3
+   %60 = getelementptr inbounds %struct.TileRecord, ptr addrspace(1) %2, i64 %35, i32 1
+-  store <4 x i32> %59, ptr addrspace(1) %60, align 16, !tbaa !77, !alias.scope !84, !noalias !85
++  store <4 x i32> %59, ptr addrspace(1) %60, align 16, !tbaa !86, !alias.scope !93, !noalias !94
+   br label %61
+ 
+ 61:                                               ; preds = %22, %9
+@@ -132,37 +132,37 @@ declare <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16>) local_unnamed_addr #1
+ 
+ ; Function Attrs: mustprogress nofree nounwind willreturn
+ define void @tile_half(%"struct.metal::_imageblock_base" %0, ptr addrspace(1) noundef writeonly captures(none) "air-buffer-no-alias" %1, ptr addrspace(2) noundef readonly align 8 captures(none) dereferenceable(24) "air-buffer-no-alias" %2, <2 x i16> noundef %3, <2 x i16> noundef %4, <2 x i16> noundef %5, <2 x i16> noundef %6, i32 noundef %7) local_unnamed_addr #5 {
+-  %9 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %5) #8
++  %9 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %5) #9
+   %10 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 1
+-  %11 = load <2 x i32>, ptr addrspace(2) %10, align 8, !tbaa !77, !alias.scope !86, !noalias !89
++  %11 = load <2 x i32>, ptr addrspace(2) %10, align 8, !tbaa !86, !alias.scope !95, !noalias !98
+   %12 = mul <2 x i32> %11, %9
+-  %13 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %3) #8
++  %13 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %3) #9
+   %14 = add <2 x i32> %12, %13
+   %15 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 0
+-  %16 = load <2 x i32>, ptr addrspace(2) %15, align 8, !tbaa !77, !alias.scope !86, !noalias !89
++  %16 = load <2 x i32>, ptr addrspace(2) %15, align 8, !tbaa !86, !alias.scope !95, !noalias !98
+   %17 = icmp ult <2 x i32> %14, %16
+-  %18 = tail call i1 @air.all.v2i1(<2 x i1> %17) #8
++  %18 = tail call i1 @air.all.v2i1(<2 x i1> %17) #9
+   br i1 %18, label %19, label %60
+ 
+ 19:                                               ; preds = %8
+-  %20 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 0, <2 x i16> %3, i32 0, i16 0) #9
++  %20 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 0, <2 x i16> %3, i32 0, i16 0) #10
+   %21 = bitcast <4 x half> %20 to <4 x i16>
+-  %22 = tail call <4 x i32> @air.convert.u.v4i32.u.v4i16(<4 x i16> %21) #8
++  %22 = tail call <4 x i32> @air.convert.u.v4i32.u.v4i16(<4 x i16> %21) #9
+   %23 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 3
+-  %24 = load i32, ptr addrspace(2) %23, align 4, !tbaa !80, !alias.scope !86, !noalias !89
++  %24 = load i32, ptr addrspace(2) %23, align 4, !tbaa !89, !alias.scope !95, !noalias !98
+   %25 = mul i32 %24, %7
+   %26 = extractelement <2 x i16> %4, i64 1
+   %27 = zext i16 %26 to i32
+   %28 = add i32 %25, %27
+   %29 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 2
+-  %30 = load i32, ptr addrspace(2) %29, align 8, !tbaa !83, !alias.scope !86, !noalias !89
++  %30 = load i32, ptr addrspace(2) %29, align 8, !tbaa !92, !alias.scope !95, !noalias !98
+   %31 = mul i32 %28, %30
+   %32 = extractelement <2 x i16> %4, i64 0
+   %33 = zext i16 %32 to i32
+   %34 = add i32 %31, %33
+   %35 = zext i32 %34 to i64
+   %36 = getelementptr inbounds %struct.TileRecord, ptr addrspace(1) %1, i64 %35, i32 0
+-  store <4 x i32> %22, ptr addrspace(1) %36, align 16, !tbaa !77, !alias.scope !89, !noalias !86
++  store <4 x i32> %22, ptr addrspace(1) %36, align 16, !tbaa !86, !alias.scope !98, !noalias !95
+   %37 = extractelement <2 x i16> %3, i64 0
+   %38 = zext i16 %37 to i32
+   %39 = extractelement <2 x i16> %3, i64 1
+@@ -186,7 +186,7 @@ define void @tile_half(%"struct.metal::_imageblock_base" %0, ptr addrspace(1) no
+   %57 = or i32 %56, %53
+   %58 = insertelement <4 x i32> %51, i32 %57, i64 3
+   %59 = getelementptr inbounds %struct.TileRecord, ptr addrspace(1) %1, i64 %35, i32 1
+-  store <4 x i32> %58, ptr addrspace(1) %59, align 16, !tbaa !77, !alias.scope !89, !noalias !86
++  store <4 x i32> %58, ptr addrspace(1) %59, align 16, !tbaa !86, !alias.scope !98, !noalias !95
+   br label %60
+ 
+ 60:                                               ; preds = %19, %8
+@@ -196,9 +196,279 @@ define void @tile_half(%"struct.metal::_imageblock_base" %0, ptr addrspace(1) no
+ ; Function Attrs: mustprogress nofree nosync nounwind willreturn memory(none)
+ declare <4 x i32> @air.convert.u.v4i32.u.v4i16(<4 x i16>) local_unnamed_addr #1
+ 
++; Function Attrs: mustprogress nounwind willreturn
++define void @tile_store(%"struct.metal::_imageblock_base" %0, ptr addrspace(1) noundef writeonly captures(none) "air-buffer-no-alias" %1, ptr addrspace(2) noundef readonly align 8 captures(none) dereferenceable(24) "air-buffer-no-alias" %2, <2 x i16> noundef %3, <2 x i16> noundef %4, <2 x i16> noundef %5, <2 x i16> noundef %6, i32 noundef %7) local_unnamed_addr #4 {
++  %9 = extractelement <2 x i16> %3, i64 0
++  %10 = extractelement <2 x i16> %3, i64 1
++  %11 = lshr i16 %10, 1
++  %12 = xor i16 %11, %9
++  %13 = extractelement <2 x i16> %5, i64 0
++  %14 = xor i16 %12, %13
++  %15 = and i16 %14, 1
++  %16 = icmp eq i16 %15, 0
++  br i1 %16, label %17, label %28
++
++17:                                               ; preds = %8
++  %18 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 0, <2 x i16> %3, i32 0, i16 0) #10
++  %19 = extractelement <2 x i16> %4, i64 0
++  %20 = zext i16 %19 to i32
++  %21 = mul i32 %7, 7
++  %22 = add i32 %21, %20
++  %23 = and i32 %22, 63
++  %24 = tail call fast half @air.convert.f.f16.u.i32(i32 %23) #9
++  %25 = fmul fast half %24, 0xH2000
++  %26 = insertelement <4 x half> undef, half %25, i64 0
++  %27 = shufflevector <4 x half> %26, <4 x half> %18, <4 x i32> <i32 0, i32 4, i32 5, i32 6>
++  tail call void @air.store.implicit_imageblock.v4f16(<4 x half> %27, i32 0, <2 x i16> %3, i32 0, i16 0) #12
++  br label %28
++
++28:                                               ; preds = %17, %8
++  %29 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %5) #9
++  %30 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 1
++  %31 = load <2 x i32>, ptr addrspace(2) %30, align 8, !tbaa !86, !alias.scope !100, !noalias !103
++  %32 = mul <2 x i32> %31, %29
++  %33 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %3) #9
++  %34 = add <2 x i32> %32, %33
++  %35 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 0
++  %36 = load <2 x i32>, ptr addrspace(2) %35, align 8, !tbaa !86, !alias.scope !100, !noalias !103
++  %37 = icmp ult <2 x i32> %34, %36
++  %38 = tail call i1 @air.all.v2i1(<2 x i1> %37) #9
++  br i1 %38, label %39, label %77
++
++39:                                               ; preds = %28
++  %40 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 0, <2 x i16> %3, i32 0, i16 0) #10
++  %41 = bitcast <4 x half> %40 to <4 x i16>
++  %42 = tail call <4 x i32> @air.convert.u.v4i32.u.v4i16(<4 x i16> %41) #9
++  %43 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 3
++  %44 = load i32, ptr addrspace(2) %43, align 4, !tbaa !89, !alias.scope !100, !noalias !103
++  %45 = mul i32 %44, %7
++  %46 = extractelement <2 x i16> %4, i64 1
++  %47 = zext i16 %46 to i32
++  %48 = add i32 %45, %47
++  %49 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 2
++  %50 = load i32, ptr addrspace(2) %49, align 8, !tbaa !92, !alias.scope !100, !noalias !103
++  %51 = mul i32 %48, %50
++  %52 = extractelement <2 x i16> %4, i64 0
++  %53 = zext i16 %52 to i32
++  %54 = add i32 %51, %53
++  %55 = zext i32 %54 to i64
++  %56 = getelementptr inbounds %struct.TileRecord, ptr addrspace(1) %1, i64 %55, i32 0
++  store <4 x i32> %42, ptr addrspace(1) %56, align 16, !tbaa !86, !alias.scope !103, !noalias !100
++  %57 = zext i16 %9 to i32
++  %58 = zext i16 %10 to i32
++  %59 = shl nuw i32 %58, 16
++  %60 = or i32 %59, %57
++  %61 = insertelement <4 x i32> undef, i32 %60, i64 0
++  %62 = zext i16 %13 to i32
++  %63 = extractelement <2 x i16> %5, i64 1
++  %64 = zext i16 %63 to i32
++  %65 = shl nuw i32 %64, 16
++  %66 = or i32 %65, %62
++  %67 = insertelement <4 x i32> %61, i32 %66, i64 1
++  %68 = insertelement <4 x i32> %67, i32 %7, i64 2
++  %69 = extractelement <2 x i16> %6, i64 0
++  %70 = zext i16 %69 to i32
++  %71 = extractelement <2 x i16> %6, i64 1
++  %72 = zext i16 %71 to i32
++  %73 = shl nuw i32 %72, 16
++  %74 = or i32 %73, %70
++  %75 = insertelement <4 x i32> %68, i32 %74, i64 3
++  %76 = getelementptr inbounds %struct.TileRecord, ptr addrspace(1) %1, i64 %55, i32 1
++  store <4 x i32> %75, ptr addrspace(1) %76, align 16, !tbaa !86, !alias.scope !103, !noalias !100
++  br label %77
++
++77:                                               ; preds = %39, %28
++  ret void
++}
++
++; Function Attrs: mustprogress nounwind willreturn
++define void @tile_store_uint(%"struct.metal::_imageblock_base" %0, ptr addrspace(1) noundef writeonly captures(none) "air-buffer-no-alias" %1, ptr addrspace(2) noundef readonly align 8 captures(none) dereferenceable(24) "air-buffer-no-alias" %2, <2 x i16> noundef %3, <2 x i16> noundef %4, <2 x i16> noundef %5, <2 x i16> noundef %6, i32 noundef %7) local_unnamed_addr #4 {
++  %9 = extractelement <2 x i16> %3, i64 0
++  %10 = extractelement <2 x i16> %3, i64 1
++  %11 = lshr i16 %10, 1
++  %12 = xor i16 %11, %9
++  %13 = extractelement <2 x i16> %5, i64 0
++  %14 = xor i16 %12, %13
++  %15 = and i16 %14, 1
++  %16 = icmp eq i16 %15, 0
++  br i1 %16, label %17, label %26
++
++17:                                               ; preds = %8
++  %18 = extractelement <2 x i16> %4, i64 0
++  %19 = zext i16 %18 to i32
++  %20 = or i32 %19, -2147483648
++  %21 = shl i32 %7, 16
++  %22 = add i32 %20, %21
++  %23 = insertelement <4 x i32> undef, i32 %22, i64 0
++  %24 = tail call <4 x i32> @air.load.implicit_imageblock.v4i32(i32 0, <2 x i16> %3, i32 0, i16 0) #10
++  %25 = shufflevector <4 x i32> %23, <4 x i32> %24, <4 x i32> <i32 0, i32 4, i32 5, i32 6>
++  tail call void @air.store.implicit_imageblock.v4i32(<4 x i32> %25, i32 0, <2 x i16> %3, i32 0, i16 0) #12
++  br label %26
++
++26:                                               ; preds = %17, %8
++  %27 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %5) #9
++  %28 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 1
++  %29 = load <2 x i32>, ptr addrspace(2) %28, align 8, !tbaa !86, !alias.scope !105, !noalias !108
++  %30 = mul <2 x i32> %29, %27
++  %31 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %3) #9
++  %32 = add <2 x i32> %30, %31
++  %33 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 0
++  %34 = load <2 x i32>, ptr addrspace(2) %33, align 8, !tbaa !86, !alias.scope !105, !noalias !108
++  %35 = icmp ult <2 x i32> %32, %34
++  %36 = tail call i1 @air.all.v2i1(<2 x i1> %35) #9
++  br i1 %36, label %37, label %73
++
++37:                                               ; preds = %26
++  %38 = tail call <4 x i32> @air.load.implicit_imageblock.v4i32(i32 0, <2 x i16> %3, i32 0, i16 0) #10
++  %39 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 3
++  %40 = load i32, ptr addrspace(2) %39, align 4, !tbaa !89, !alias.scope !105, !noalias !108
++  %41 = mul i32 %40, %7
++  %42 = extractelement <2 x i16> %4, i64 1
++  %43 = zext i16 %42 to i32
++  %44 = add i32 %41, %43
++  %45 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 2
++  %46 = load i32, ptr addrspace(2) %45, align 8, !tbaa !92, !alias.scope !105, !noalias !108
++  %47 = mul i32 %44, %46
++  %48 = extractelement <2 x i16> %4, i64 0
++  %49 = zext i16 %48 to i32
++  %50 = add i32 %47, %49
++  %51 = zext i32 %50 to i64
++  %52 = getelementptr inbounds %struct.TileRecord, ptr addrspace(1) %1, i64 %51, i32 0
++  store <4 x i32> %38, ptr addrspace(1) %52, align 16, !tbaa !86, !alias.scope !108, !noalias !105
++  %53 = zext i16 %9 to i32
++  %54 = zext i16 %10 to i32
++  %55 = shl nuw i32 %54, 16
++  %56 = or i32 %55, %53
++  %57 = insertelement <4 x i32> undef, i32 %56, i64 0
++  %58 = zext i16 %13 to i32
++  %59 = extractelement <2 x i16> %5, i64 1
++  %60 = zext i16 %59 to i32
++  %61 = shl nuw i32 %60, 16
++  %62 = or i32 %61, %58
++  %63 = insertelement <4 x i32> %57, i32 %62, i64 1
++  %64 = insertelement <4 x i32> %63, i32 %7, i64 2
++  %65 = extractelement <2 x i16> %6, i64 0
++  %66 = zext i16 %65 to i32
++  %67 = extractelement <2 x i16> %6, i64 1
++  %68 = zext i16 %67 to i32
++  %69 = shl nuw i32 %68, 16
++  %70 = or i32 %69, %66
++  %71 = insertelement <4 x i32> %64, i32 %70, i64 3
++  %72 = getelementptr inbounds %struct.TileRecord, ptr addrspace(1) %1, i64 %51, i32 1
++  store <4 x i32> %71, ptr addrspace(1) %72, align 16, !tbaa !86, !alias.scope !108, !noalias !105
++  br label %73
++
++73:                                               ; preds = %37, %26
++  ret void
++}
++
++; Function Attrs: mustprogress nounwind willreturn
++define void @tile_store_four(%"struct.metal::_imageblock_base" %0, ptr addrspace(1) noundef writeonly captures(none) "air-buffer-no-alias" %1, ptr addrspace(2) noundef readonly align 8 captures(none) dereferenceable(24) "air-buffer-no-alias" %2, <2 x i16> noundef %3, <2 x i16> noundef %4, <2 x i16> noundef %5, <2 x i16> noundef %6, i32 noundef %7) local_unnamed_addr #4 {
++  %9 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 0, <2 x i16> %3, i32 0, i16 0) #10
++  %10 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 1, <2 x i16> %3, i32 0, i16 0) #10
++  %11 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 2, <2 x i16> %3, i32 0, i16 0) #10
++  %12 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 3, <2 x i16> %3, i32 0, i16 0) #10
++  %13 = extractelement <2 x i16> %3, i64 0
++  %14 = extractelement <2 x i16> %3, i64 1
++  %15 = lshr i16 %14, 1
++  %16 = xor i16 %15, %13
++  %17 = extractelement <2 x i16> %5, i64 0
++  %18 = xor i16 %16, %17
++  %19 = and i16 %18, 1
++  %20 = icmp eq i16 %19, 0
++  br i1 %20, label %21, label %34
++
++21:                                               ; preds = %8
++  %22 = shufflevector <4 x half> %9, <4 x half> %10, <4 x i32> <i32 0, i32 5, i32 poison, i32 poison>
++  %23 = shufflevector <4 x half> %22, <4 x half> %11, <4 x i32> <i32 0, i32 1, i32 6, i32 poison>
++  %24 = shufflevector <4 x half> %23, <4 x half> %12, <4 x i32> <i32 0, i32 1, i32 2, i32 4>
++  %25 = extractelement <2 x i16> %4, i64 0
++  %26 = zext i16 %25 to i32
++  %27 = mul i32 %7, 7
++  %28 = add i32 %27, %26
++  %29 = and i32 %28, 63
++  %30 = tail call fast half @air.convert.f.f16.u.i32(i32 %29) #9
++  %31 = fmul fast half %30, 0xH2000
++  %32 = insertelement <4 x half> undef, half %31, i64 0
++  %33 = shufflevector <4 x half> %32, <4 x half> %12, <4 x i32> <i32 0, i32 4, i32 5, i32 6>
++  br label %34
++
++34:                                               ; preds = %21, %8
++  %35 = phi <4 x half> [ %33, %21 ], [ %10, %8 ]
++  %36 = phi <4 x half> [ %24, %21 ], [ %11, %8 ]
++  tail call void @air.store.implicit_imageblock.v4f16(<4 x half> %9, i32 0, <2 x i16> %3, i32 0, i16 0) #12
++  tail call void @air.store.implicit_imageblock.v4f16(<4 x half> %35, i32 1, <2 x i16> %3, i32 0, i16 0) #12
++  tail call void @air.store.implicit_imageblock.v4f16(<4 x half> %36, i32 2, <2 x i16> %3, i32 0, i16 0) #12
++  tail call void @air.store.implicit_imageblock.v4f16(<4 x half> %12, i32 3, <2 x i16> %3, i32 0, i16 0) #12
++  %37 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %5) #9
++  %38 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 1
++  %39 = load <2 x i32>, ptr addrspace(2) %38, align 8, !tbaa !86, !alias.scope !110, !noalias !113
++  %40 = mul <2 x i32> %39, %37
++  %41 = tail call <2 x i32> @air.convert.u.v2i32.u.v2i16(<2 x i16> %3) #9
++  %42 = add <2 x i32> %40, %41
++  %43 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 0
++  %44 = load <2 x i32>, ptr addrspace(2) %43, align 8, !tbaa !86, !alias.scope !110, !noalias !113
++  %45 = icmp ult <2 x i32> %42, %44
++  %46 = tail call i1 @air.all.v2i1(<2 x i1> %45) #9
++  br i1 %46, label %47, label %90
++
++47:                                               ; preds = %34
++  %48 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 2, <2 x i16> %3, i32 0, i16 0) #10
++  %49 = bitcast <4 x half> %48 to <4 x i16>
++  %50 = tail call <4 x i32> @air.convert.u.v4i32.u.v4i16(<4 x i16> %49) #9
++  %51 = tail call fast <4 x half> @air.load.implicit_imageblock.v4f16(i32 1, <2 x i16> %3, i32 0, i16 0) #10
++  %52 = bitcast <4 x half> %51 to <4 x i16>
++  %53 = tail call <4 x i32> @air.convert.u.v4i32.u.v4i16(<4 x i16> %52) #9
++  %54 = shl <4 x i32> %53, splat (i32 16)
++  %55 = or <4 x i32> %54, %50
++  %56 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 3
++  %57 = load i32, ptr addrspace(2) %56, align 4, !tbaa !89, !alias.scope !110, !noalias !113
++  %58 = mul i32 %57, %7
++  %59 = extractelement <2 x i16> %4, i64 1
++  %60 = zext i16 %59 to i32
++  %61 = add i32 %58, %60
++  %62 = getelementptr inbounds %struct.TileArguments, ptr addrspace(2) %2, i64 0, i32 2
++  %63 = load i32, ptr addrspace(2) %62, align 8, !tbaa !92, !alias.scope !110, !noalias !113
++  %64 = mul i32 %61, %63
++  %65 = extractelement <2 x i16> %4, i64 0
++  %66 = zext i16 %65 to i32
++  %67 = add i32 %64, %66
++  %68 = zext i32 %67 to i64
++  %69 = getelementptr inbounds %struct.TileRecord, ptr addrspace(1) %1, i64 %68, i32 0
++  store <4 x i32> %55, ptr addrspace(1) %69, align 16, !tbaa !86, !alias.scope !113, !noalias !110
++  %70 = zext i16 %13 to i32
++  %71 = zext i16 %14 to i32
++  %72 = shl nuw i32 %71, 16
++  %73 = or i32 %72, %70
++  %74 = insertelement <4 x i32> undef, i32 %73, i64 0
++  %75 = zext i16 %17 to i32
++  %76 = extractelement <2 x i16> %5, i64 1
++  %77 = zext i16 %76 to i32
++  %78 = shl nuw i32 %77, 16
++  %79 = or i32 %78, %75
++  %80 = insertelement <4 x i32> %74, i32 %79, i64 1
++  %81 = insertelement <4 x i32> %80, i32 %7, i64 2
++  %82 = extractelement <2 x i16> %6, i64 0
++  %83 = zext i16 %82 to i32
++  %84 = extractelement <2 x i16> %6, i64 1
++  %85 = zext i16 %84 to i32
++  %86 = shl nuw i32 %85, 16
++  %87 = or i32 %86, %83
++  %88 = insertelement <4 x i32> %81, i32 %87, i64 3
++  %89 = getelementptr inbounds %struct.TileRecord, ptr addrspace(1) %1, i64 %68, i32 1
++  store <4 x i32> %88, ptr addrspace(1) %89, align 16, !tbaa !86, !alias.scope !113, !noalias !110
++  br label %90
++
++90:                                               ; preds = %47, %34
++  ret void
++}
++
+ ; Function Attrs: mustprogress nofree nosync nounwind willreturn memory(none)
+ declare i1 @air.all.v2i1(<2 x i1>) local_unnamed_addr #1
+ 
++; Function Attrs: mustprogress nofree nosync nounwind willreturn memory(none)
++declare half @air.convert.f.f16.u.i32(i32) local_unnamed_addr #1
++
+ ; Function Attrs: mustprogress nofree nounwind willreturn memory(read)
+ declare <4 x float> @air.load.implicit_imageblock.v4f32(i32, <2 x i16>, i32, i16) local_unnamed_addr #6
+ 
+@@ -208,6 +478,15 @@ declare void @air.write_texture_2d_array.v4f32(ptr addrspace(1) captures(none),
+ ; Function Attrs: mustprogress nofree nounwind willreturn memory(read)
+ declare <4 x half> @air.load.implicit_imageblock.v4f16(i32, <2 x i16>, i32, i16) local_unnamed_addr #6
+ 
++; Function Attrs: mustprogress nounwind willreturn memory(write)
++declare void @air.store.implicit_imageblock.v4f16(<4 x half>, i32, <2 x i16>, i32, i16) local_unnamed_addr #8
++
++; Function Attrs: mustprogress nofree nounwind willreturn memory(read)
++declare <4 x i32> @air.load.implicit_imageblock.v4i32(i32, <2 x i16>, i32, i16) local_unnamed_addr #6
++
++; Function Attrs: mustprogress nounwind willreturn memory(write)
++declare void @air.store.implicit_imageblock.v4i32(<4 x i32>, i32, <2 x i16>, i32, i16) local_unnamed_addr #8
++
+ attributes #0 = { mustprogress nofree nosync nounwind willreturn memory(none) "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
+ attributes #1 = { mustprogress nofree nosync nounwind willreturn memory(none) }
+ attributes #2 = { mustprogress nofree nosync nounwind willreturn memory(none) "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="128" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
+@@ -216,18 +495,20 @@ attributes #4 = { mustprogress nounwind willreturn "approx-func-fp-math"="true"
+ attributes #5 = { mustprogress nofree nounwind willreturn "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="128" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
+ attributes #6 = { mustprogress nofree nounwind willreturn memory(read) }
+ attributes #7 = { mustprogress nounwind willreturn memory(argmem: readwrite) }
+-attributes #8 = { nounwind willreturn memory(none) }
+-attributes #9 = { nounwind willreturn memory(read) }
+-attributes #10 = { nounwind willreturn memory(argmem: readwrite) }
++attributes #8 = { mustprogress nounwind willreturn memory(write) }
++attributes #9 = { nounwind willreturn memory(none) }
++attributes #10 = { nounwind willreturn memory(read) }
++attributes #11 = { nounwind willreturn memory(argmem: readwrite) }
++attributes #12 = { nounwind willreturn memory(write) }
+ 
+ !llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
+ !air.vertex = !{!9, !16}
+ !air.fragment = !{!19, !26}
+-!air.kernel = !{!29, !44}
+-!air.compile_options = !{!55, !56, !57}
+-!llvm.ident = !{!58}
+-!air.version = !{!59}
+-!air.language_version = !{!60}
++!air.kernel = !{!29, !44, !55, !56, !60}
++!air.compile_options = !{!64, !65, !66}
++!llvm.ident = !{!67}
++!air.version = !{!68}
++!air.language_version = !{!69}
+ 
+ !0 = !{i32 2, !"SDK Version", [2 x i32] [i32 27, i32 3]}
+ !1 = !{i32 1, !"wchar_size", i32 4}
+@@ -284,39 +565,63 @@ attributes #10 = { nounwind willreturn memory(argmem: readwrite) }
+ !52 = !{i32 5, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"tile"}
+ !53 = !{i32 6, !"air.threads_per_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"threads"}
+ !54 = !{i32 7, !"air.render_target_array_index", !"air.arg_type_name", !"uint", !"air.arg_name", !"layer"}
+-!55 = !{!"air.compile.denorms_disable"}
+-!56 = !{!"air.compile.fast_math_enable"}
+-!57 = !{!"air.compile.framebuffer_fetch_enable"}
+-!58 = !{!"Apple metal version 32023.928 (metalfe-32023.928.1)"}
+-!59 = !{i32 2, i32 8, i32 0}
+-!60 = !{!"Metal", i32 4, i32 0, i32 0}
+-!61 = !{!62, !62, i64 0}
+-!62 = !{!"float", !63, i64 0}
+-!63 = !{!"omnipotent char", !64, i64 0}
+-!64 = !{!"Simple C++ TBAA"}
+-!65 = !{!66}
+-!66 = distinct !{!66, !67, !"air-alias-scope-arg(2)"}
+-!67 = distinct !{!67, !"air-alias-scopes(tile_fragment)"}
+-!68 = !{!69}
+-!69 = distinct !{!69, !70, !"air-alias-scope-arg(1)"}
+-!70 = distinct !{!70, !"air-alias-scopes(tile_plain_fragment)"}
+-!71 = !{!72}
+-!72 = distinct !{!72, !73, !"air-alias-scope-textures"}
+-!73 = distinct !{!73, !"air-alias-scopes(tile_float)"}
+-!74 = !{!75, !76}
+-!75 = distinct !{!75, !73, !"air-alias-scope-arg(2)"}
+-!76 = distinct !{!76, !73, !"air-alias-scope-arg(3)"}
+-!77 = !{!63, !63, i64 0}
+-!78 = !{!76}
+-!79 = !{!72, !75}
+-!80 = !{!81, !82, i64 20}
+-!81 = !{!"_ZTS13TileArguments", !63, i64 0, !63, i64 8, !82, i64 16, !82, i64 20}
+-!82 = !{!"int", !63, i64 0}
+-!83 = !{!81, !82, i64 16}
+-!84 = !{!75}
+-!85 = !{!72, !76}
+-!86 = !{!87}
+-!87 = distinct !{!87, !88, !"air-alias-scope-arg(2)"}
+-!88 = distinct !{!88, !"air-alias-scopes(tile_half)"}
+-!89 = !{!90}
+-!90 = distinct !{!90, !88, !"air-alias-scope-arg(1)"}
++!55 = !{ptr @tile_store, !30, !45}
++!56 = !{ptr @tile_store_uint, !30, !57}
++!57 = !{!58, !48, !49, !50, !51, !52, !53, !54}
++!58 = !{i32 0, !"air.imageblock", !"implicit", !"air.struct_type_info", !59, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"imageblock<TileUint, layout_implicit>", !"air.arg_name", !"block"}
++!59 = !{i32 0, i32 16, i32 0, !"uint4", !"value", !"air.render_target", i32 0}
++!60 = !{ptr @tile_store_four, !30, !61}
++!61 = !{!62, !48, !49, !50, !51, !52, !53, !54}
++!62 = !{i32 0, !"air.imageblock", !"implicit", !"air.struct_type_info", !63, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"imageblock<TileFour, layout_implicit>", !"air.arg_name", !"block"}
++!63 = !{i32 0, i32 8, i32 0, !"half4", !"a", !"air.render_target", i32 0, i32 8, i32 8, i32 0, !"half4", !"b", !"air.render_target", i32 1, i32 16, i32 8, i32 0, !"half4", !"c", !"air.render_target", i32 2, i32 24, i32 8, i32 0, !"half4", !"d", !"air.render_target", i32 3}
++!64 = !{!"air.compile.denorms_disable"}
++!65 = !{!"air.compile.fast_math_enable"}
++!66 = !{!"air.compile.framebuffer_fetch_enable"}
++!67 = !{!"Apple metal version 32023.928 (metalfe-32023.928.1)"}
++!68 = !{i32 2, i32 8, i32 0}
++!69 = !{!"Metal", i32 4, i32 0, i32 0}
++!70 = !{!71, !71, i64 0}
++!71 = !{!"float", !72, i64 0}
++!72 = !{!"omnipotent char", !73, i64 0}
++!73 = !{!"Simple C++ TBAA"}
++!74 = !{!75}
++!75 = distinct !{!75, !76, !"air-alias-scope-arg(2)"}
++!76 = distinct !{!76, !"air-alias-scopes(tile_fragment)"}
++!77 = !{!78}
++!78 = distinct !{!78, !79, !"air-alias-scope-arg(1)"}
++!79 = distinct !{!79, !"air-alias-scopes(tile_plain_fragment)"}
++!80 = !{!81}
++!81 = distinct !{!81, !82, !"air-alias-scope-textures"}
++!82 = distinct !{!82, !"air-alias-scopes(tile_float)"}
++!83 = !{!84, !85}
++!84 = distinct !{!84, !82, !"air-alias-scope-arg(2)"}
++!85 = distinct !{!85, !82, !"air-alias-scope-arg(3)"}
++!86 = !{!72, !72, i64 0}
++!87 = !{!85}
++!88 = !{!81, !84}
++!89 = !{!90, !91, i64 20}
++!90 = !{!"_ZTS13TileArguments", !72, i64 0, !72, i64 8, !91, i64 16, !91, i64 20}
++!91 = !{!"int", !72, i64 0}
++!92 = !{!90, !91, i64 16}
++!93 = !{!84}
++!94 = !{!81, !85}
++!95 = !{!96}
++!96 = distinct !{!96, !97, !"air-alias-scope-arg(2)"}
++!97 = distinct !{!97, !"air-alias-scopes(tile_half)"}
++!98 = !{!99}
++!99 = distinct !{!99, !97, !"air-alias-scope-arg(1)"}
++!100 = !{!101}
++!101 = distinct !{!101, !102, !"air-alias-scope-arg(2)"}
++!102 = distinct !{!102, !"air-alias-scopes(tile_store)"}
++!103 = !{!104}
++!104 = distinct !{!104, !102, !"air-alias-scope-arg(1)"}
++!105 = !{!106}
++!106 = distinct !{!106, !107, !"air-alias-scope-arg(2)"}
++!107 = distinct !{!107, !"air-alias-scopes(tile_store_uint)"}
++!108 = !{!109}
++!109 = distinct !{!109, !107, !"air-alias-scope-arg(1)"}
++!110 = !{!111}
++!111 = distinct !{!111, !112, !"air-alias-scope-arg(2)"}
++!112 = distinct !{!112, !"air-alias-scopes(tile_store_four)"}
++!113 = !{!114}
++!114 = distinct !{!114, !112, !"air-alias-scope-arg(1)"}
+diff --git a/crates/metal2vulkan-validation/fixtures/public/tile_pass/tile_pass.metal b/crates/metal2vulkan-validation/fixtures/public/tile_pass/tile_pass.metal
+index 722a1c89200e185689dcab8f28ed3ecddb9d91eb..a0a0c223f37c41fdff9343556a49559a99b0f2f5 100644
+--- a/crates/metal2vulkan-validation/fixtures/public/tile_pass/tile_pass.metal
++++ b/crates/metal2vulkan-validation/fixtures/public/tile_pass/tile_pass.metal
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+-// Owned fixture: a layered pass's draws and the tile functions that read what they rendered, the
+-// set `tests::tile_dispatch` runs through a render encoder, whose Metal answers were
++// Owned fixture: a layered pass's draws and the tile functions that read and store what they
++// rendered, the set `tests::tile_dispatch` runs through a render encoder, whose Metal answers were
+ // recorded with them. Written for this repository; no third-party source. Loop-free.
+ #include <metal_stdlib>
+ using namespace metal;
+@@ -100,3 +100,80 @@ kernel void tile_half(imageblock<TileHalf, imageblock_layout_implicit> block,
+     tile_record(uint4(as_type<ushort4>(value)), records, arguments, cell, position, tile, threads,
+                    layer);
+ }
++
++// Every second cell takes a value of its place in the first channel and the cell's others one
++// channel on; each thread records its cell as it reads back. `position` over 128 is no tie between
++// two codes of an 8-bit channel.
++static half4 tile_stored(half4 value, ushort2 position, uint layer) {
++    return half4(half(((position.x + layer * 7u) & 63u)) / 128.0h, value.x, value.y, value.z);
++}
++
++static bool tile_stores(ushort2 cell, ushort2 tile) {
++    return ((cell.x ^ (cell.y >> 1) ^ tile.x) & 1) == 0;
++}
++
++kernel void tile_store(imageblock<TileHalf, imageblock_layout_implicit> block,
++                          device TileRecord *records [[buffer(0)]],
++                          constant TileArguments &arguments [[buffer(1)]],
++                          ushort2 cell [[thread_position_in_threadgroup]],
++                          ushort2 position [[thread_position_in_grid]],
++                          ushort2 tile [[threadgroup_position_in_grid]],
++                          ushort2 threads [[threads_per_threadgroup]],
++                          uint layer [[render_target_array_index]]) {
++    if (tile_stores(cell, tile)) {
++        TileHalf stored;
++        stored.value = tile_stored(block.read(cell).value, position, layer);
++        block.write(stored, cell);
++    }
++    half4 value = block.read(cell).value;
++    tile_record(uint4(as_type<ushort4>(value)), records, arguments, cell, position, tile, threads,
++                   layer);
++}
++
++struct TileUint {
++    uint4 value [[color(0)]];
++};
++
++kernel void tile_store_uint(imageblock<TileUint, imageblock_layout_implicit> block,
++                               device TileRecord *records [[buffer(0)]],
++                               constant TileArguments &arguments [[buffer(1)]],
++                               ushort2 cell [[thread_position_in_threadgroup]],
++                               ushort2 position [[thread_position_in_grid]],
++                               ushort2 tile [[threadgroup_position_in_grid]],
++                               ushort2 threads [[threads_per_threadgroup]],
++                               uint layer [[render_target_array_index]]) {
++    if (tile_stores(cell, tile)) {
++        uint4 value = block.read(cell).value;
++        TileUint stored;
++        stored.value = uint4(0x80000000u + position.x + (layer << 16), value.x, value.y, value.z);
++        block.write(stored, cell);
++    }
++    tile_record(block.read(cell).value, records, arguments, cell, position, tile, threads, layer);
++}
++
++// Four attachments, each read and stored whole, one of them only where the cell takes a value.
++struct TileFour {
++    half4 a [[color(0)]];
++    half4 b [[color(1)]];
++    half4 c [[color(2)]];
++    half4 d [[color(3)]];
++};
++
++kernel void tile_store_four(imageblock<TileFour, imageblock_layout_implicit> block,
++                               device TileRecord *records [[buffer(0)]],
++                               constant TileArguments &arguments [[buffer(1)]],
++                               ushort2 cell [[thread_position_in_threadgroup]],
++                               ushort2 position [[thread_position_in_grid]],
++                               ushort2 tile [[threadgroup_position_in_grid]],
++                               ushort2 threads [[threads_per_threadgroup]],
++                               uint layer [[render_target_array_index]]) {
++    TileFour value = block.read(cell);
++    if (tile_stores(cell, tile)) {
++        value.c = half4(value.a.x, value.b.y, value.c.z, value.d.x);
++        value.b = half4(tile_stored(value.d, position, layer));
++    }
++    block.write(value, cell);
++    value = block.read(cell);
++    tile_record(uint4(as_type<ushort4>(value.c)) | uint4(as_type<ushort4>(value.b)) << 16, records,
++                   arguments, cell, position, tile, threads, layer);
++}
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 1282ae01482df9a9e011547c68ba506614bafbcd..8b4245669309db8f6da41cd055fe551f5af1251c 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -1217,7 +1217,7 @@ codec_enum! {
+         ImageblockSize { cell_bytes },
+         RenderTargetArrayLength { layer_dropped }, StageInRegion,
+         StageInStride { layout },
+-        TileFunction, TileAttachmentFormat { color, format },
++        TileFunction, TileAttachmentFormat { color, format, stored },
+         StorageTextureNumericType { slot },
+         AccelerationStructureInstanceCount { slot },
+         PredicationVote, ViewportCount,
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 471faee20aeb43d7f086a329f4706697c8fd8c82..9d02245b4aa82634eddb7cf008fe472b59d356d4 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2515;
++pub const SEMANTICS_VERSION: u32 = 2516;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2515;
+ /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
+ /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
+ /// bumps it says what changed; this comment keeps no history.
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 642;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 643;
+ 
+ /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
+ /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 642;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2665;
++pub const RUNTIME_VERSION: u32 = 2666;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/src/device/tests/mechanism.rs b/crates/metal2vulkan/src/device/tests/mechanism.rs
+index 3199d9a3a59f31914a81a9cc219bf2d2b45efff8..df2990e37344fc17750fe66424f458438dcb687f 100644
+--- a/crates/metal2vulkan/src/device/tests/mechanism.rs
++++ b/crates/metal2vulkan/src/device/tests/mechanism.rs
+@@ -45,6 +45,7 @@ fn every_fact() -> Vec<RuntimeFact> {
+         RuntimeFact::TileAttachmentFormat {
+             color: 1,
+             format: crate::metal::PixelFormat::R32Float,
++            stored: false,
+         },
+         RuntimeFact::StorageTextureNumericType { slot },
+         RuntimeFact::AccelerationStructureInstanceCount { slot },
+diff --git a/crates/metal2vulkan/src/lower/access/imageblock.rs b/crates/metal2vulkan/src/lower/access/imageblock.rs
+index 4505b5ba38709926c8beb1b8887c43023a52dbd0..a4311898d23c958b4e20a37ab78fd04578993c43 100644
+--- a/crates/metal2vulkan/src/lower/access/imageblock.rs
++++ b/crates/metal2vulkan/src/lower/access/imageblock.rs
+@@ -57,7 +57,8 @@ pub enum ImageblockStrategy {
+     /// A tile function's `air.load.implicit_imageblock` (`value: None`) or
+     /// `air.store.implicit_imageblock` of `value` (`access::tile`): the attachment texel `leaf` at
+     /// `offset` in cell `coord`, contained when `contained`; a normalized attachment's bits,
+-    /// converted by `norm`.
++    /// converted by `norm`. The access has `lanes` lanes: the texel's, or four, of which those past
++    /// the texel's are filled and dropped as Metal does.
+     Texel {
+         coord: ValueId,
+         cell_bytes: u32,
+@@ -66,6 +67,7 @@ pub enum ImageblockStrategy {
+         value: Option<ValueId>,
+         contained: bool,
+         norm: Option<super::tile::NormAccess>,
++        lanes: u8,
+     },
+ }
+ 
+@@ -85,11 +87,16 @@ impl ImageblockStrategy {
+             ImageblockStrategy::Cell { .. } => 40,
+             ImageblockStrategy::Extent { .. } => 4,
+             // The cell's offset, the leaf, and its containment; and a normalized texel's
+-            // conversion.
++            // conversion, or the lanes a texel of fewer is widened by.
+             ImageblockStrategy::Texel {
+-                leaf, value, norm, ..
++                leaf,
++                value,
++                norm,
++                lanes,
++                ..
+             } => 120u32
+                 .saturating_add(leaf.cost())
++                .saturating_add(8 * u32::from(*lanes))
+                 .saturating_add(norm.map_or(0, |n| n.words(leaf.form.lanes, value.is_some()))),
+         }
+     }
+diff --git a/crates/metal2vulkan/src/lower/access/tile.rs b/crates/metal2vulkan/src/lower/access/tile.rs
+index d0c83d30509c13986a3f626513fad88d3263fe35..dfa99e3f3da30df938bbbfc11551d5fead3db9f7 100644
+--- a/crates/metal2vulkan/src/lower/access/tile.rs
++++ b/crates/metal2vulkan/src/lower/access/tile.rs
+@@ -7,19 +7,20 @@
+ //! of `ceil(area / tile)` threadgroups; `get_imageblock_width`/`_height` are the tile's size, and
+ //! `[[render_target_array_index]]` is the layer the dispatch runs over: 0 in a pass that is not
+ //! layered, and in a layered one each layer in turn, or the one layer
+-//! `dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:` names (measured on an M6). The implicit imageblock is
+-//! the tile's pixels of every color attachment: cell `(x, y)` of tile `t` is pixel `t · tile + (x,
+-//! y)`, loaded before the threadgroup runs and stored once it ends; a cell past the render area
+-//! holds no pixel (undefined until the function writes it, its writes kept until the threadgroup
+-//! ends) and is never stored. `air.load.implicit_imageblock.<T>(color, coord, mode, sample)` reads
+-//! attachment `color`'s texel of cell `coord` as `T`, and `air.store.implicit_imageblock.<T>(v,
+-//! color, coord, mode, sample)` writes it. An explicit layout aliased onto the implicit imageblock
+-//! (`air.alias_implicit_imageblock`) is the same cells: its member `i` holds attachment `i`'s texel
+-//! bits at the member's offset, reached through `air.imageblock_data(coord, 0, 0)` as a kernel's
+-//! explicit imageblock is. The threads of a tile's threadgroup are laid out as a fragment pass's:
+-//! `thread_index_in_threadgroup` runs over 2x2 quads, and a simdgroup is a `b x 32/b` block of
+-//! positions, `b = min(width, 8)`, in columns of the threadgroup at most 16 wide
+-//! (`lower::dispatch`, measured for the threadgroups the binder alone runs, up to 32x32).
++//! `dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:` names (measured on an M6). The
++//! implicit imageblock is the tile's pixels of every color attachment: cell `(x, y)` of tile `t` is
++//! pixel `t · tile + (x, y)`, loaded before the threadgroup runs and stored once it ends; a cell
++//! past the render area holds no pixel (undefined until the function writes it, its writes kept
++//! until the threadgroup ends) and is never stored. `air.load.implicit_imageblock.<T>(color, coord,
++//! mode, sample)` reads attachment `color`'s texel of cell `coord` as `T`, and
++//! `air.store.implicit_imageblock.<T>(v, color, coord, mode, sample)` writes it. An explicit layout
++//! aliased onto the implicit imageblock (`air.alias_implicit_imageblock`) is the same cells: its
++//! member `i` holds attachment `i`'s texel bits at the member's offset, reached through
++//! `air.imageblock_data(coord, 0, 0)` as a kernel's explicit imageblock is. The threads of a tile's
++//! threadgroup are laid out as a fragment pass's: `thread_index_in_threadgroup` runs over 2x2
++//! quads, and a simdgroup is a `b x 32/b` block of positions, `b = min(width, 8)`, in columns of
++//! the threadgroup at most 16 wide (`lower::dispatch`, measured for the threadgroups the binder
++//! alone runs, up to 32x32).
+ //!
+ //! **Tile staging.** The tile's cells are the threadgroup arena's imageblock region: its extent is
+ //! the tile size (`SpecKey::ImageblockWidth`/`Height`, which the consumer specializes from the
+@@ -33,23 +34,25 @@
+ //! pixels, so no pixel is accessed by two invocations; tiles are disjoint. An implicit access is
+ //! the arena leaf of the attachment's texel at its cell's offset, contained as every threadgroup
+ //! arena access. The attachments' texels are in memory the consumer copies them to
+-//! (`PushField::TileAttachment`, [`texels`]), read in their staging format ([`staging_format`],
+-//! below): no image is bound, so an attachment needs no storage usage. A function that may store an
+-//! attachment is not implemented yet (`Unsupported{TileShading, NotImplemented}`, at the
+-//! attachment).
++//! (`PushField::TileAttachment`, [`texel`]), read and written in their staging format
++//! ([`staging_format`], below): no image is bound, so an attachment needs no storage usage. The
++//! consumer copies those the function may store (`RuntimeFact::TileAttachmentFormat`'s `stored`)
++//! back to the attachment once the dispatch ran.
+ //!
+ //! **Exact formats.** An attachment is staged only in an unnormalized 16- or 32-bit float or
+ //! integer format of 1, 2, or 4 channels, whose texel a cell holds unchanged: the staging moves
+-//! the texel's bits, never its value. An integer attachment's image is its own format, whose read
+-//! widens each channel exactly (a 16-bit one masked) and whose write narrows the same value back.
+-//! A float attachment's image is the unsigned-integer format of the same channels and widths
+-//! ([`staging_format`]: `R16Float` through `R16Uint`), a view of the same compatibility class
+-//! (`WriteSource::TileAttachment`'s format), so its read and write are those of an integer
+-//! attachment. A float view would not be exact. Vulkan decodes a float texel to its value
+-//! ("Texel Decode"), and a conversion keeps only that a NaN is a NaN, not its payload
+-//! ("Floating-Point Format Conversions"). A shader may flush a 32-bit denormal input
+-//! ("Precision and Operation of SPIR-V Instructions": any denormalized value input into a shader
+-//! may be flushed to zero), and `OpQuantizeToF16` flushes every half denormal.
++//! the texel's bits, never its value. An implicit access of one or two channels may have four lanes
++//! of the same element: a load reads those past the channels as green and blue 0 and alpha 1, and a
++//! store drops them (measured on an M6; [`widened`], [`narrowed`]). An integer attachment's image
++//! is its own format, whose read widens each channel exactly (a 16-bit one masked) and whose write
++//! narrows the same value back. A float attachment's image is the unsigned-integer format of the
++//! same channels and widths ([`staging_format`]: `R16Float` through `R16Uint`), a view of the same
++//! compatibility class (`WriteSource::TileAttachment`'s format), so its read and write are those of
++//! an integer attachment. A float view would not be exact. Vulkan decodes a float texel to its
++//! value ("Texel Decode"), and a conversion keeps only that a NaN is a NaN, not its payload
++//! ("Floating-Point Format Conversions"). A shader may flush a 32-bit denormal input ("Precision
++//! and Operation of SPIR-V Instructions": any denormalized value input into a shader may be flushed
++//! to zero), and `OpQuantizeToF16` flushes every half denormal.
+ //!
+ //! **Normalized formats**. Metal converts a normalized attachment's texels between the pixel and an
+ //! implicit access as its pack functions convert them (Metal probes, on an M3 Max and an M4, plain
+@@ -107,10 +110,11 @@
+ //! an explicit imageblock beside the implicit one that is not aliased onto it, an explicit one
+ //! alone whose cell is not a whole number of words, two implicit imageblocks, layouts that place
+ //! an attachment at different offsets or sizes, a member that is an array or a struct, a member
+-//! whose size is not its attachment's texel's (a normalized attachment's: four or two bytes a
+-//! lane of its channels or of four), an implicit access of another type than its attachment's
+-//! texel (a normalized attachment's: `float` or `half` lanes of its channels or four that fill its
+-//! member), of an attachment no layout holds, or
++//! whose size is not that of its attachment's channels or of four of them (a normalized
++//! attachment's: four or two bytes a lane of its channels or of four), an implicit access of
++//! another element than its attachment's or of other lanes than fill its member (a normalized
++//! attachment's: `float` or `half` lanes of its channels or four), of an attachment no layout
++//! holds, or
+ //! whose attachment index, data rate, or sample is not a constant of a single-sample pass (mode 0
+ //! or 1, sample 0), and a normalized attachment an aliased layout holds, a cell pointer, or a
+ //! slice write reaches. An attachment a layout holds without a pixel format in the pipeline
+@@ -205,9 +209,9 @@ pub struct TileSlot {
+     /// Where the attachment is normalized: the cell holds its texel's bits
+     /// ([`TileSlot::bits`]), which an implicit access converts to and from its lanes.
+     pub norm: Option<Norm>,
+-    /// The bytes of the layout member that holds the attachment: its texel's
+-    /// ([`TileSlot::leaf`]'s), or a normalized attachment's lanes (four bytes a `float` lane, two
+-    /// a `half` one, of its channels or four), which an implicit access's type fills.
++    /// The bytes of the layout member that holds the attachment, which an implicit access's type
++    /// fills: its channels' lanes or four, of [`TileSlot::leaf`]'s element, or for a normalized
++    /// attachment of four bytes (`float`) or two (`half`).
+     pub member: u32,
+ }
+ 
+@@ -593,8 +597,16 @@ fn slot(
+             let (held, lanes) = texel_of(pixel_format).ok_or_else(not_implemented)?;
+             let held = crate::lower::arith::legal::held_on(cx.profile, held)?;
+             let form = Form { held, lanes };
+-            let bytes = u32::from(form.bits() / 8) * u32::from(lanes);
+-            (None, form, bytes, bytes)
++            let lane = u32::from(form.bits() / 8);
++            let bytes = lane * u32::from(lanes);
++            // Four lanes hold any attachment's channels, but where the member is the cell's own
++            // bytes.
++            let member = if aliased {
++                bytes
++            } else {
++                bytes.max(size.min(4 * lane))
++            };
++            (None, form, bytes, member)
+         }
+     };
+     if member != size || offset.checked_add(size).is_none_or(|e| e > cell_bytes) {
+@@ -832,9 +844,16 @@ pub(super) fn select_texel(
+                 half,
+             })
+         }
+-        None if leaf.form == slot.leaf.form && leaf.bytes == slot.leaf.bytes => None,
+-        None => return Err(not_implemented()),
++        None => {
++            let lanes = leaf.form.lanes;
++            let same = leaf.form.held == slot.leaf.form.held;
++            if !same || (lanes != slot.leaf.form.lanes && lanes != 4) || leaf.bytes != slot.member {
++                return Err(not_implemented());
++            }
++            None
++        }
+     };
++    let lanes = leaf.form.lanes;
+     slot.staged = true;
+     slot.stored |= store;
+     let (offset, leaf) = (slot.offset, slot.leaf);
+@@ -856,6 +875,7 @@ pub(super) fn select_texel(
+         value,
+         contained,
+         norm,
++        lanes,
+     })
+ }
+ 
+@@ -912,14 +932,11 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     }
+     let mut staged = 0u32;
+     for s in p.slots.iter().filter(|s| s.staged) {
+-        // A store goes back to the attachment, which no consumer copies yet.
+-        if s.stored {
+-            return Err(not_implemented().at_attachment(Attachment::Color(s.color)));
+-        }
+         cx.push.insert(PushField::TileAttachment { color: s.color });
+         cx.facts.insert(RuntimeFact::TileAttachmentFormat {
+             color: s.color,
+             format: s.pixel_format,
++            stored: s.stored,
+         });
+         staged += 1;
+     }
+@@ -1050,7 +1067,8 @@ enum Pass {
+     /// Load each pixel inside the render area into its cell, and zero the others; load each
+     /// word of the tile's memory from the pass's buffer.
+     Load,
+-    /// Store each word of the pass's imageblock storage and of the tile's memory back.
++    /// Store the cell of each pixel inside the render area, and each word of the pass's
++    /// imageblock storage and of the tile's memory back.
+     Store,
+ }
+ 
+@@ -1068,18 +1086,21 @@ pub(crate) fn layer(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResul
+     fb.composite_extract(pass, &[0, 2])
+ }
+ 
+-/// The bits of slot `s`'s texel at texel index `at` of the attachment's texels, which the
+-/// consumer copied to memory (`PushField::TileAttachment`): the texels' own bytes, one after
+-/// another, each at a multiple of its size.
+-fn texels(
++/// Loads (`stored` `None`) or stores the bits of slot `s`'s texel at texel index `at` of the
++/// attachment's texels, which the consumer copied to memory (`PushField::TileAttachment`) and
++/// copies back from it: the texels' own bytes, one after another, each at a multiple of its size.
++/// Two texels of two bytes share a word, which two threadgroups may write: such a store merges its
++/// half of the word atomically ([`leaf::store`]).
++fn texel(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+     s: &TileSlot,
+     at: SValue,
+-) -> BResult<SValue> {
++    stored: Option<SValue>,
++) -> BResult<Option<SValue>> {
+     let address = cx.push_field(fb, PushField::TileAttachment { color: s.color })?;
+     let ops = WordOps::of(crate::lower::sync::memory_model::coherence(cx.plan));
+-    let source = Leaf {
++    let place = Leaf {
+         path: match s.bits.bytes {
+             2 => Path::OneWord,
+             _ => Path::Aligned,
+@@ -1092,12 +1113,20 @@ fn texels(
+     let off = displacement(fb, off, 0)?;
+     let texel = fb.binary(BinOp::IAdd, address, off)?;
+     let (word, off) = split_word(fb, texel)?;
+-    let mut mem = PsbMem::at(word).with(ops).read_only(true);
+-    leaf::load(fb, &mut mem, &source, off)
++    // A memory the pass stores into is not read-only for its loads either.
++    let mut mem = PsbMem::at(word).with(ops).read_only(!s.stored);
++    match stored {
++        Some(bits) => {
++            leaf::store(fb, &mut mem, &place, off, bits)?;
++            Ok(None)
++        }
++        None => leaf::load(fb, &mut mem, &place, off).map(Some),
++    }
+ }
+ 
+ /// One pass over the tile's cells: cell `k = lin, lin + n, ...` below `width · height`, `n` the
+ /// threadgroup's threads, is `(k mod width, k / width)`, pixel `tile · (width, height) + cell`.
++/// `slots` are the ones the pass moves: every staged one, or for a store the stored ones.
+ fn cells_pass<'c>(
+     cx: &mut EmitCx<'c>,
+     fb: &mut FunctionBuilder<'_>,
+@@ -1169,7 +1198,7 @@ fn cells_pass<'c>(
+                 storage_words(cx, fb, pass, g, (px, py), cell, words)?;
+             }
+         }
+-        if slots.is_empty() || pass == Pass::Store {
++        if slots.is_empty() {
+             return Ok(());
+         }
+         let in_x = fb.binary(BinOp::ULessThan, px, aw)?;
+@@ -1180,12 +1209,26 @@ fn cells_pass<'c>(
+             let row = fb.binary(BinOp::IMul, py, aw)?;
+             let at = fb.binary(BinOp::IAdd, row, px)?;
+             for s in &staged {
+-                let texel = texels(cx, fb, s, at)?;
+                 let off = field(fb, cell, s.offset)?;
+-                cell_access(cx, fb, s.bits, off, Some(texel))?;
++                let bits = match pass {
++                    Pass::Load => texel(cx, fb, s, at, None)?,
++                    Pass::Store => cell_access(cx, fb, s.bits, off, None)?,
++                };
++                let Some(bits) = bits else {
++                    return Err(cx.fail("a tile staging load without a value"));
++                };
++                match pass {
++                    Pass::Load => cell_access(cx, fb, s.bits, off, Some(bits))?,
++                    Pass::Store => texel(cx, fb, s, at, Some(bits))?,
++                };
+             }
+             Ok(ArmEnd::FallThrough(Vec::new()))
+         });
++        // A cell past the render area is no pixel: it is never stored.
++        if pass == Pass::Store {
++            fb.if_(cx, inside, then, None)?;
++            return Ok(());
++        }
+         let zeroed = slots.clone();
+         let otherwise: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+             for s in &zeroed {
+@@ -1309,8 +1352,12 @@ pub fn wrap_entry(cx: &mut EmitCx<'_>, mb: &mut ModuleBuilder, body: FuncId) ->
+     barrier(cx, &mut fb)?;
+     fb.call(body, &[])?;
+     barrier(cx, &mut fb)?;
+-    if cx.decl.families.access.tile.pass_cells.is_some() {
+-        cells_pass(cx, &mut fb, Pass::Store, &slots)?;
++    let stored: Vec<TileSlot> = slots.iter().copied().filter(|s| s.stored).collect();
++    let keeps = (cx.plan.families.access.tile.as_ref())
++        .and_then(TilePlan::pass_cells)
++        .is_some_and(|cells| cells.stored);
++    if keeps || !stored.is_empty() {
++        cells_pass(cx, &mut fb, Pass::Store, &stored)?;
+     }
+     if memory {
+         memory_pass(cx, &mut fb, Pass::Store)?;
+@@ -1401,6 +1448,7 @@ pub(super) fn emit_texel(
+         value,
+         contained,
+         norm,
++        lanes,
+     } = *s
+     else {
+         return Err(cx.fail("a texel emit of another imageblock strategy"));
+@@ -1425,7 +1473,15 @@ pub(super) fn emit_texel(
+     };
+     // A normalized attachment's cell holds its bits: a load unpacks them, a store packs.
+     let Some(n) = norm else {
+-        return super::local::emit_access_at(cx, fb, &a, off, stored);
++        let stored = match stored {
++            Some(v) => Some(narrowed(fb, leaf.form, lanes, v)?),
++            None => None,
++        };
++        let loaded = super::local::emit_access_at(cx, fb, &a, off, stored)?;
++        return match loaded {
++            Some(v) => widened(fb, leaf.form, lanes, v).map(Some),
++            None => Ok(None),
++        };
+     };
+     match stored {
+         Some(v) => {
+@@ -1441,6 +1497,45 @@ pub(super) fn emit_texel(
+     }
+ }
+ 
++/// The `lanes` lanes, `texel`'s or four, an access reads of the texel `v` of form `texel`: its
++/// channels, then green and blue 0 and alpha 1, the integer 1 for an integer format, as Metal
++/// fills them (measured on an M6 for the one- and two-channel 16- and 32-bit formats).
++fn widened(fb: &mut FunctionBuilder<'_>, texel: Form, lanes: u8, v: SValue) -> BResult<SValue> {
++    if lanes == texel.lanes {
++        return Ok(v);
++    }
++    let one = Form { lanes: 1, ..texel };
++    let mut parts = Vec::with_capacity(usize::from(lanes));
++    for i in 0..lanes {
++        parts.push(match i {
++            0 if texel.lanes == 1 => v,
++            _ if i < texel.lanes => fb.composite_extract(v, &[u32::from(i)])?,
++            _ => {
++                let alpha = i == 3;
++                match texel.held {
++                    Held::Float(_) => ops::fsplat(fb, one, if alpha { 1.0 } else { 0.0 })?,
++                    _ => ops::splat(fb, one, u64::from(alpha))?,
++                }
++            }
++        });
++    }
++    let ty = ops::ty(fb, Form { lanes, ..texel })?;
++    fb.composite_construct(ty, &parts)
++}
++
++/// The channels of form `texel` of the `lanes` lanes `v` an access writes, `texel`'s or four:
++/// Metal drops the lanes past them, and a read after the write gives [`widened`]'s again.
++fn narrowed(fb: &mut FunctionBuilder<'_>, texel: Form, lanes: u8, v: SValue) -> BResult<SValue> {
++    if lanes == texel.lanes {
++        return Ok(v);
++    }
++    if texel.lanes == 1 {
++        return fb.composite_extract(v, &[0]);
++    }
++    let kept: Vec<u32> = (0..u32::from(texel.lanes)).collect();
++    fb.vector_shuffle(v, v, &kept)
++}
++
+ /// The lanes access `a` reads of a normalized texel whose bits `bits` are of form `words` (one or
+ /// two `u32` words, or a 16-bit one zero-extended): each word unpacked by the device's conversion
+ /// of the format's pack function (`pack::unpack`), each lane rounded to `half` where the access's
+diff --git a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulkan/src/pipeline/compile/api.rs
+index c51302a166d7610c778913030eeb2f734f388f6c..d559398c10400f74bf30179278fcf6df4c2ef964 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/api.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/api.rs
+@@ -294,7 +294,8 @@ impl Device {
+     /// of each attachment whose format is set), as a compute pipeline that runs one threadgroup per
+     /// tile of the render area and stages the attachments it reaches (`lower::access::tile`). The
+     /// consumer dispatches it in place of `dispatchThreadsPerTile:` over the pass's tile size and
+-    /// render area, binding each attachment it reaches (`WriteSource::TileAttachment`). A
++    /// render area, over a copy of the texels of each attachment it reaches, which it copies back
++    /// for each one the function may store (`RuntimeFact::TileAttachmentFormat`). A
+     /// `Compiled` tile function must have been compiled under the same formats: one compiled
+     /// without tile inputs is `InvalidDescriptor(StageMismatch)`, and one that stages an attachment
+     /// the descriptor gives another format, or none (`RuntimeFact::TileAttachmentFormat`), is
+@@ -1248,7 +1249,7 @@ fn check_tile_threadgroup(
+ /// with no Metal counterpart.
+ fn check_tile_formats(a: &FunctionArtifact, d: &TileRenderPipelineDescriptor) -> Result<(), Error> {
+     for fact in &a.facts {
+-        let RuntimeFact::TileAttachmentFormat { color, format } = *fact else {
++        let RuntimeFact::TileAttachmentFormat { color, format, .. } = *fact else {
+             continue;
+         };
+         let given = usize::try_from(color)
+diff --git a/crates/metal2vulkan/src/pipeline/facts.rs b/crates/metal2vulkan/src/pipeline/facts.rs
+index 34484aea6f205814f811626343f6559fb63ed1cb..42e66edf0ff1c2cbb9d3da1b5d8d92a3b3c1032c 100644
+--- a/crates/metal2vulkan/src/pipeline/facts.rs
++++ b/crates/metal2vulkan/src/pipeline/facts.rs
+@@ -85,14 +85,17 @@ pub enum RuntimeFact {
+     /// size, one threadgroup per tile, and stages the color attachments it reaches through the
+     /// threadgroup's imageblock. A layered pass is not modeled.
+     TileFunction,
+-    /// The tile function stages color attachment `color` as a storage image of pixel format
+-    /// `format` (`LoweringInputs::tile_attachments`): its texel conversions and declared image
+-    /// format are that format's. The binder views the attachment in that format's staging format
+-    /// (`WriteSource::TileAttachment`), and a tile pipeline whose descriptor gives the attachment
+-    /// another format is `InvalidDescriptor(ColorAttachment)`.
++    /// The tile function stages the texels of color attachment `color`, of pixel format `format`
++    /// (`LoweringInputs::tile_attachments`), whose conversions are that format's: a tile pipeline
++    /// whose descriptor gives the attachment another format is
++    /// `InvalidDescriptor(ColorAttachment)`. The consumer copies the attachment's texels to the
++    /// memory `PushField::TileAttachment` addresses before the dispatch, and where the function may
++    /// store the attachment (`stored`), back to it after: the memory holds every texel of the
++    /// render area then, the ones no tile of the dispatch covers as they were.
+     TileAttachmentFormat {
+         color: u32,
+         format: crate::metal::PixelFormat,
++        stored: bool,
+     },
+     /// The function's texels at the storage texture bound to the slot take the numeric type
+     /// (signed or unsigned) of its pixel format, which nothing in the function states: an integer
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 2ec924ab5da9d5ce077b89494445ce7e0887fa0a..a6c63be4fcb0f0be8bd2df3a1d11a542afcd5c3c 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -8948,6 +8948,7 @@ variant	metal2vulkan-runtime::DrawKind::StencilOutput	StencilOutput
+ variant	metal2vulkan-runtime::DrawKind::TileAttachment	TileAttachment
+ variant	metal2vulkan-runtime::DrawKind::TileSamples	TileSamples
+ variant	metal2vulkan-runtime::DrawKind::TileTexture	TileTexture
++variant	metal2vulkan-runtime::DrawKind::TileThreads	TileThreads
+ variant	metal2vulkan-runtime::DrawKind::VertexStride	VertexStride
+ variant	metal2vulkan-runtime::DrawKind::Viewport	Viewport
+ variant	metal2vulkan-runtime::DrawKind::Viewports	Viewports
+@@ -10792,7 +10793,7 @@ variant	metal2vulkan::pipeline::RuntimeFact::StencilBitDraws	StencilBitDraws
+ variant	metal2vulkan::pipeline::RuntimeFact::StorageTextureNumericType	StorageTextureNumericType { slot: SlotRef }
+ variant	metal2vulkan::pipeline::RuntimeFact::ThreadgroupMemoryLength	ThreadgroupMemoryLength { index: u32 }
+ variant	metal2vulkan::pipeline::RuntimeFact::ThreadsPerThreadgroup	ThreadsPerThreadgroup
+-variant	metal2vulkan::pipeline::RuntimeFact::TileAttachmentFormat	TileAttachmentFormat { color: u32, format: crate::metal::PixelFormat }
++variant	metal2vulkan::pipeline::RuntimeFact::TileAttachmentFormat	TileAttachmentFormat { color: u32, format: crate::metal::PixelFormat, stored: bool }
+ variant	metal2vulkan::pipeline::RuntimeFact::TileFunction	TileFunction
+ variant	metal2vulkan::pipeline::RuntimeFact::TileImageblock	TileImageblock { data_size: u32, alignment: u32 }
+ variant	metal2vulkan::pipeline::RuntimeFact::TileThreadgroup	TileThreadgroup { tile_sized: bool }
+diff --git a/docs/API.md b/docs/API.md
+index 2a33762ecedd22925f14417c246299f71fb19d87..260f5e9cfffc1f0d9d2767acc53eb605cbf65618 100644
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -1418,8 +1418,9 @@ a grid of up to 2^29 threadgroups on every device, the most Metal's GPU ran with
+ `Device::compile_tile_pipeline` compiles a `TileRenderPipelineDescriptor` (the tile function and the
+ render pass's color attachment formats) into a `ComputePipeline` that stands in for
+ `dispatchThreadsPerTile:`. Dispatch it as threadgroups over the render area, one threadgroup per
+-tile, and bind each attachment it reaches as a storage image at its `ResourceKind::TileAttachment`
+-binding.
++tile, over a copy of the texels of each attachment it reaches (`RuntimeFact::TileAttachmentFormat`),
++whose device address goes in `PushField::TileAttachment`, and copy those it may store (the fact's
++`stored`) back to the attachment after it.
+ Its threads are numbered as Metal's tile dispatch numbers them, for every threadgroup of even sides
+ up to 32x32 and the single thread; a threadgroup with an odd side, whose quads Metal leaves partly
+ empty, is refused. A tile function runs on a single-sample pass: a multisample
+diff --git a/docs/CONFORMANCE-COVERAGE.md b/docs/CONFORMANCE-COVERAGE.md
+index d9a3a03c8e817fc92d88d5d38541fbe0a7a5a3c6..efc156313e97c117c1d035b66eabc7f78c41e7db 100644
+--- a/docs/CONFORMANCE-COVERAGE.md
++++ b/docs/CONFORMANCE-COVERAGE.md
+@@ -31,7 +31,7 @@ Its limits, measured rather than asserted:
+ 
+ | | |
+ |---|---|
+-| implemented Metal items | 654 |
++| implemented Metal items | 674 |
+ | of those, unreachable: `objc2-metal` binds no name for them | 2 |
+ | so reachable by some case | 652 |
+ | of the reachable, exercised by the suite's Metal leg | 570 |
+@@ -363,9 +363,9 @@ Every container with an implemented item, by how much of it the suite reaches. *
+ | container | implemented | no binding | exercised | unexercised | families |
+ |---|---|---|---|---|---|
+ | `MTLArgument` | 17 | 0 | 0 | 17 |  |
++| `MTLRenderCommandEncoder` | 83 | 0 | 67 | 16 | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`… |
+ | `MTLRasterizationRateLayerDescriptor` | 9 | 0 | 2 | 7 | `rate_map_degenerate_forms`, `rate_map_sweeps`, `rate_maps` |
+-| `MTLRenderCommandEncoder` | 70 | 0 | 63 | 7 | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`… |
+-| `MTLDevice` | 29 | 1 | 22 | 6 | `alpha_coverage_pairs`, `argument_encoder_crossings`, `argument_encoders`, `astc_textures`… |
++| `MTLDevice` | 31 | 1 | 24 | 6 | `alpha_coverage_pairs`, `argument_encoder_crossings`, `argument_encoders`, `astc_textures`… |
+ | the header's free functions | 5 | 0 | 0 | 5 |  |
+ | `MTLComputeCommandEncoder` | 33 | 0 | 30 | 3 | `argument_encoders`, `astc_textures`, `attribute_formats`, `attribute_strides`… |
+ | `MTLFunctionConstantValues` | 5 | 0 | 2 | 3 | `function_constants_half3`, `function_facts`, `library_facts` |
+@@ -422,11 +422,11 @@ Every container with an implemented item, by how much of it the suite reaches. *
+ | `MTLRenderPassColorAttachmentDescriptor` | 2 | 0 | 2 | 0 | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`… |
+ | `MTLRenderPassColorAttachmentDescriptorArray` | 3 | 0 | 3 | 0 | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`… |
+ | `MTLRenderPassDepthAttachmentDescriptor` | 3 | 0 | 3 | 0 | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`… |
+-| `MTLRenderPassDescriptor` | 12 | 0 | 12 | 0 | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`… |
++| `MTLRenderPassDescriptor` | 14 | 0 | 14 | 0 | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`… |
+ | `MTLRenderPassStencilAttachmentDescriptor` | 3 | 0 | 3 | 0 | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`… |
+ | `MTLRenderPipelineColorAttachmentDescriptor` | 10 | 0 | 10 | 0 | `alpha_coverage_pairs`, `binary_archives`, `blend_interactions`, `blend_sweeps`… |
+ | `MTLRenderPipelineDescriptor` | 33 | 0 | 33 | 0 | `alpha_coverage_pairs`, `binary_archives`, `blend_interactions`, `blend_sweeps`… |
+-| `MTLRenderPipelineState` | 4 | 0 | 4 | 0 | `pipeline_facts`, `pipeline_handlers`, `pipeline_limits`, `tile_threadgroups`… |
++| `MTLRenderPipelineState` | 7 | 0 | 7 | 0 | `pipeline_facts`, `pipeline_handlers`, `pipeline_limits`, `tile_threadgroups`… |
+ | `MTLResource` | 2 | 0 | 2 | 0 | `alpha_coverage_pairs`, `argument_encoder_crossings`, `argument_encoders`, `astc_textures`… |
+ | `MTLSamplerDescriptor` | 16 | 0 | 16 | 0 | `argument_encoder_crossings`, `argument_encoders`, `border_swizzles`, `chroma_pairs`… |
+ | `MTLSamplerState` | 2 | 0 | 2 | 0 | `pixel_downscales`, `pixel_samplers`, `read_through`, `ycbcr_plane_samples` |
+@@ -454,11 +454,11 @@ A container is one Objective-C type; the SDK header it sits in is the family of
+ | header | implemented | exercised | unexercised |
+ |---|---|---|---|
+ | `MTLArgument.h` | 77 | 59 | 18 |
++| `MTLRenderCommandEncoder.h` | 83 | 67 | 16 |
+ | `MTLRasterizationRate.h` | 25 | 12 | 13 |
+-| `MTLDevice.h` | 39 | 31 | 8 |
+-| `MTLRenderCommandEncoder.h` | 70 | 63 | 7 |
++| `MTLDevice.h` | 41 | 33 | 8 |
+ | `MTLLibrary.h` | 40 | 35 | 5 |
+-| `MTLRenderPipeline.h` | 102 | 97 | 5 |
++| `MTLRenderPipeline.h` | 105 | 100 | 5 |
+ | `MTLComputeCommandEncoder.h` | 33 | 30 | 3 |
+ | `MTLFunctionConstantValues.h` | 5 | 2 | 3 |
+ | `MTLStageInputOutputDescriptor.h` | 21 | 18 | 3 |
+@@ -472,7 +472,7 @@ A container is one Objective-C type; the SDK header it sits in is the family of
+ | `MTLEvent.h` | 6 | 5 | 1 |
+ | `MTLFence.h` | 1 | 0 | 1 |
+ | `MTLPipeline.h` | 5 | 4 | 1 |
+-| `MTLRenderPass.h` | 35 | 34 | 1 |
++| `MTLRenderPass.h` | 37 | 36 | 1 |
+ | `MTLTexture.h` | 39 | 38 | 1 |
+ | `MTLTypes.h` | 1 | 0 | 1 |
+ | `MTLAllocation.h` | 1 | 1 | 0 |
+@@ -650,10 +650,10 @@ Each case module: the cases it holds, the `Side` methods it calls, and how many
+ | `pass_unattached_between` | 1 | 1 | every field | 115 |
+ | `pass_unattached_colors` | 1 | 1 | every field | 118 |
+ | `pipeline_descriptors` | 3 | 3 | every field | 75 |
+-| `pipeline_facts` | 9 | 9 | every field | 67 |
++| `pipeline_facts` | 9 | 9 | every field | 70 |
+ | `pipeline_functions` | 8 | 8 | every field | 5 |
+-| `pipeline_handlers` | 24 | 24 | every field | 83 |
+-| `pipeline_limits` | 27 | 27 | every field | 20 |
++| `pipeline_handlers` | 24 | 24 | every field | 88 |
++| `pipeline_limits` | 27 | 27 | every field | 21 |
+ | `pipeline_option_reflection` | 3 | 3 | every field | 64 |
+ | `pipeline_options` | 21 | 21 | every field | 76 |
+ | `pixel_downscales` | 7 | 7 | every field | 51 |
+@@ -671,7 +671,7 @@ Each case module: the cases it holds, the `Side` methods it calls, and how many
+ | `render_chains` | 3 | 3 | every field | 139 |
+ | `render_depth_stencil_state` | 3 | 3 | every field | 139 |
+ | `render_draw_forms` | 4 | 4 | every field | 126 |
+-| `render_pass_descriptors` | 12 | 12 | every field | 33 |
++| `render_pass_descriptors` | 12 | 12 | every field | 35 |
+ | `render_residency` | 2 | 2 | every field | 133 |
+ | `render_state` | 3 | 3 | every field | 159 |
+ | `resolve_then_load` | 1 | 1 | every field | 127 |
+@@ -1085,6 +1085,8 @@ One row per implemented item of the SDK, in the coverage map's order. *exercised
+ | `supportsTextureSampleCount:` | no | — | — |
+ | `minimumLinearTextureAlignmentForPixelFormat:` | yes | `device_queries` | 5 |
+ | `minimumTextureBufferAlignmentForPixelFormat:` | no | — | — |
++| `newRenderPipelineStateWithTileDescriptor:options:reflection:error:` | yes | `pipeline_handlers`, `tile_pipeline_reflection`, `tile_threadgroups` | 33 |
++| `newRenderPipelineStateWithTileDescriptor:options:completionHandler:` | yes | `pipeline_handlers` | 24 |
+ | `maxThreadgroupMemoryLength` | no | — | — |
+ | `programmableSamplePositionsSupported` | no | — | — |
+ | `getDefaultSamplePositions:count:` | no | — | — |
+@@ -1388,6 +1390,19 @@ One row per implemented item of the SDK, in the coverage map's order. *exercised
+ | `drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:` | no | — | — |
+ | `drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:` | yes | `tessellation_sweeps` | 7 |
+ | `drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:` | no | — | — |
++| `tileWidth` | no | — | — |
++| `tileHeight` | no | — | — |
++| `setTileBytes:length:atIndex:` | yes | `tile_threadgroups` | 8 |
++| `setTileBuffer:offset:atIndex:` | yes | `tile_threadgroups` | 8 |
++| `setTileBufferOffset:atIndex:` | no | — | — |
++| `setTileBuffers:offsets:withRange:` | no | — | — |
++| `setTileTexture:atIndex:` | yes | `tile_threadgroups` | 8 |
++| `setTileTextures:withRange:` | no | — | — |
++| `setTileSamplerState:atIndex:` | no | — | — |
++| `setTileSamplerStates:withRange:` | no | — | — |
++| `setTileSamplerState:lodMinClamp:lodMaxClamp:atIndex:` | no | — | — |
++| `setTileSamplerStates:lodMinClamps:lodMaxClamps:withRange:` | no | — | — |
++| `dispatchThreadsPerTile:` | yes | `tile_threadgroups` | 8 |
+ | `useResource:usage:` | yes | `render_residency` | 2 |
+ | `useResources:count:usage:` | yes | `render_residency` | 2 |
+ | `useResource:usage:stages:` | yes | `indirect_command_depth`, `indirect_commands`, `indirect_ranges`, `mesh_commands`, `render_residency` | 25 |
+@@ -1545,9 +1560,12 @@ One row per implemented item of the SDK, in the coverage map's order. *exercised
+ | item | exercised | families | cases Metal ran |
+ |---|---|---|---|
+ | `MTLRenderPipelineState` | yes | `pipeline_facts`, `pipeline_handlers`, `pipeline_limits`, `tile_threadgroups`, `visible_tables` | 86 |
++| `maxTotalThreadsPerThreadgroup` | yes | `pipeline_facts`, `pipeline_handlers`, `pipeline_limits`, `tile_threadgroups` | 68 |
++| `threadgroupSizeMatchesTileSize` | yes | `pipeline_facts`, `pipeline_handlers`, `tile_threadgroups` | 41 |
+ | `imageblockSampleLength` | yes | `pipeline_facts`, `pipeline_handlers`, `tile_threadgroups` | 41 |
+ | `imageblockMemoryLengthForDimensions:` | yes | `pipeline_facts`, `pipeline_handlers` | 33 |
+ | `supportIndirectCommandBuffers` | yes | `pipeline_facts`, `pipeline_handlers` | 33 |
++| `requiredThreadsPerTileThreadgroup` | yes | `pipeline_facts`, `pipeline_handlers` | 33 |
+ 
+ ### `MTLResource`
+ 
+@@ -1908,8 +1926,6 @@ An item the suite's Metal leg calls whose coverage-map status is not implemented
+ | `MTLDevice` `newRenderPipelineStateWithDescriptor:options:completionHandler:` | missing | a pipeline creation form metal2vulkan-runtime does not take | `pipeline_handlers` |
+ | `MTLDevice` `newRenderPipelineStateWithMeshDescriptor:options:completionHandler:` | missing | mesh render pipelines; metal2vulkan-runtime makes none | `pipeline_handlers` |
+ | `MTLDevice` `newRenderPipelineStateWithMeshDescriptor:options:reflection:error:` | missing | mesh render pipelines; metal2vulkan-runtime makes none | `indirect_commands`, `mesh_barriers`, `mesh_commands`, `mesh_draws`, `mesh_partial_barriers`, `mesh_pipeline_reflection`, `pipeline_handlers`, `pipeline_limits` |
+-| `MTLDevice` `newRenderPipelineStateWithTileDescriptor:options:completionHandler:` | missing | tile render pipelines; metal2vulkan-runtime makes none | `pipeline_handlers` |
+-| `MTLDevice` `newRenderPipelineStateWithTileDescriptor:options:reflection:error:` | missing | tile render pipelines; metal2vulkan-runtime makes none | `pipeline_handlers`, `tile_pipeline_reflection`, `tile_threadgroups` |
+ | `MTLDevice` `newSharedEventWithHandle:` | missing | texture and event handles shared across processes | `shared_events` |
+ | `MTLDevice` `newSharedTextureWithDescriptor:` | missing | texture and event handles shared across processes | `shared_creator_formats`, `texture_views` |
+ | `MTLDevice` `newSharedTextureWithHandle:` | missing | texture and event handles shared across processes | `shared_creator_formats`, `texture_views` |
+@@ -2009,7 +2025,6 @@ An item the suite's Metal leg calls whose coverage-map status is not implemented
+ | `MTLRasterizationRateMap` `physicalGranularity` | missing | rasterization rate maps; the render pass descriptor has no field for one | `rate_map_degenerate_forms`, `rate_map_sweeps`, `rate_maps` |
+ | `MTLRasterizationRateMap` `physicalSizeForLayer:` | missing | rasterization rate maps; the render pass descriptor has no field for one | `rate_map_degenerate_forms`, `rate_map_sweeps`, `rate_maps` |
+ | `MTLRasterizationRateMap` `screenSize` | missing | rasterization rate maps; the render pass descriptor has no field for one | `rate_map_degenerate_forms`, `rate_map_sweeps`, `rate_maps` |
+-| `MTLRenderCommandEncoder` `dispatchThreadsPerTile:` | missing | tile render pipelines; metal2vulkan-runtime makes none | `tile_threadgroups` |
+ | `MTLRenderCommandEncoder` `drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:` | missing | mesh render pipelines; metal2vulkan-runtime makes none | `mesh_barriers`, `mesh_draws`, `mesh_partial_barriers` |
+ | `MTLRenderCommandEncoder` `drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:` | missing | mesh render pipelines; metal2vulkan-runtime makes none | `mesh_barriers`, `mesh_draws` |
+ | `MTLRenderCommandEncoder` `drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:` | missing | mesh render pipelines; metal2vulkan-runtime makes none | `mesh_draws`, `mesh_partial_barriers` |
+@@ -2025,8 +2040,6 @@ An item the suite's Metal leg calls whose coverage-map status is not implemented
+ | `MTLRenderPassDescriptor` `imageblockSampleLength` | missing | a pass's imageblock memory, which tile functions use | `render_pass_descriptors` |
+ | `MTLRenderPassDescriptor` `rasterizationRateMap` | missing | rasterization rate maps | `render_pass_descriptors` |
+ | `MTLRenderPassDescriptor` `threadgroupMemoryLength` | missing | a pass's threadgroup memory, which tile functions use | `render_pass_descriptors` |
+-| `MTLRenderPassDescriptor` `tileHeight` | missing | tile render pipelines; metal2vulkan-runtime makes none | `render_pass_descriptors`, `tile_threadgroups` |
+-| `MTLRenderPassDescriptor` `tileWidth` | missing | tile render pipelines; metal2vulkan-runtime makes none | `render_pass_descriptors`, `tile_threadgroups` |
+ | `MTLRenderPipelineDescriptor` `binaryArchives` | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements) | `binary_archives`, `pipeline_descriptors` |
+ | `MTLRenderPipelineDescriptor` `label` | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements) | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `color_write_masks`, `compute_render_chains`, `depth_resolve_pairs`, `depth_stencil_space`, `discard_hoist`, `draw_state_changes`, `extended_range_blends`, `extended_range_fetch`, `extended_range_gamut`, `extended_range_gradients`, `extended_range_multiply`, `extended_range_plane_pair`, `extended_range_targets`, `fetch_ordered`, `frame_chains`, `half_output_blends`, `host_page_writes`, `indirect_command_depth`, `indirect_commands`, `int_attributes`, `layered_targets`, `line_multisample_coverage`, `padded_blends`, `pass_attachment_pairs`, `pass_bound_pairs`, `pass_sequence_actions`, `pass_start_reads`, `pass_unattached_between`, `pass_unattached_colors`, `pipeline_descriptors`, `pipeline_facts`, `pipeline_handlers`, `primitive_type_crossings`, `quad_helpers`, `reconvergence`, `render_chains`, `render_depth_stencil_state`, `render_draw_forms`, `render_residency`, `render_state`, `resolve_then_load`, `rotated_planes`, `rotated_targets`, `sample_positions`, `sampler_bind_clamps`, `shader_stencil`, `shared_exponent_draws`, `snorm_tile_store`, `srgb_fetch`, `srgb_storage_fragment_writes`, `stencil_resolve_pairs`, `stencil_resolved_sample`, `storage_alias_writes`, `tessellation_crossings`, `tessellation_rendered`, `tessellation_sweeps`, `topology_classes`, `two_plane_usages`, `unmatched_varyings`, `vertex_attachment_reads`, `vertex_attribute_strides`, `vertex_constant_step`, `vertex_fetch_reach`, `vertex_formats`, `vertex_step_rate`, `vertex_stride_binds`, `viewport_cuts`, `visibility`, `visibility_fetches`, `wide_int_attributes`, `wide_points`, `ycbcr_converted_targets`, `ycbcr_plane_targets` |
+ | `MTLRenderPipelineFunctionsDescriptor` `fragmentAdditionalBinaryFunctions` | missing | function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`) | `pipeline_functions` |
+@@ -2038,14 +2051,11 @@ An item the suite's Metal leg calls whose coverage-map status is not implemented
+ | `MTLRenderPipelineState` `maxTotalThreadgroupsPerMeshGrid` | missing | mesh render pipelines; metal2vulkan-runtime makes none | `pipeline_limits` |
+ | `MTLRenderPipelineState` `maxTotalThreadsPerMeshThreadgroup` | missing | mesh render pipelines; metal2vulkan-runtime makes none | `pipeline_limits` |
+ | `MTLRenderPipelineState` `maxTotalThreadsPerObjectThreadgroup` | missing | mesh render pipelines; metal2vulkan-runtime makes none | `pipeline_limits` |
+-| `MTLRenderPipelineState` `maxTotalThreadsPerThreadgroup` | missing | tile render pipelines; metal2vulkan-runtime makes none | `pipeline_facts`, `pipeline_handlers`, `pipeline_limits`, `tile_threadgroups` |
+ | `MTLRenderPipelineState` `meshThreadExecutionWidth` | missing | mesh render pipelines; metal2vulkan-runtime makes none | `pipeline_limits` |
+ | `MTLRenderPipelineState` `newVisibleFunctionTableWithDescriptor:stage:` | missing | function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`) | `visible_tables` |
+ | `MTLRenderPipelineState` `objectThreadExecutionWidth` | missing | mesh render pipelines; metal2vulkan-runtime makes none | `pipeline_limits` |
+ | `MTLRenderPipelineState` `requiredThreadsPerMeshThreadgroup` | missing | mesh render pipelines; metal2vulkan-runtime makes none | `pipeline_limits` |
+ | `MTLRenderPipelineState` `requiredThreadsPerObjectThreadgroup` | missing | mesh render pipelines; metal2vulkan-runtime makes none | `pipeline_limits` |
+-| `MTLRenderPipelineState` `requiredThreadsPerTileThreadgroup` | missing | tile render pipelines; metal2vulkan-runtime makes none | `pipeline_facts`, `pipeline_handlers` |
+-| `MTLRenderPipelineState` `threadgroupSizeMatchesTileSize` | missing | tile render pipelines; metal2vulkan-runtime makes none | `pipeline_facts`, `pipeline_handlers`, `tile_threadgroups` |
+ | `MTLResource` `cpuCacheMode` | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements) | `buffer_textures`, `compressed_render_targets`, `heap_facts`, `resource_facts`, `shared_creator_formats`, `texture_descriptor_pairs` |
+ | `MTLResource` `device` | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements) | `heap_facts`, `resource_facts`, `shared_creator_formats`, `texture_descriptor_pairs`, `visible_tables` |
+ | `MTLResource` `hazardTrackingMode` | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements) | `buffer_textures`, `compressed_render_targets`, `heap_facts`, `resource_facts`, `shared_creator_formats`, `texture_descriptor_pairs` |

@@ -1,0 +1,946 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:31:05 +0800
+Subject: [PATCH] Carry constant addresses and null pointers through a joined
+ aggregate
+
+A phi of aggregates refused two kinds of pointer members. RealityKit's surface shader meets
+one of them: its defaults are a constant struct that holds the addresses of three constant
+globals, a join carries it to the next block, and the pointers are taken out and read there.
+
+A member that one global's address reaches on every edge is now that address wherever it is
+taken out, as if no phi were between; the phi itself carries the offset. A member that only
+null and undefined pointers reach is held as zeros also where something reads it (behind a flag,
+as a rule), in the form its extractions have. Two addresses that meet in one member keep their
+refusal, and so do pointers of two forms.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../src/tests/aggregate_globals.rs            | 124 ++++++++-
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ .../metal2vulkan/src/lower/arith/aggregate.rs | 261 +++++++++++++-----
+ .../src/tests/engine_aggregate_refusals.rs    | 109 ++++++--
+ docs/CONFORMANCE-COVERAGE.md                  |  36 +--
+ docs/REFUSALS.md                              |  20 +-
+ 6 files changed, 431 insertions(+), 121 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/aggregate_globals.rs b/crates/metal2vulkan-runtime/src/tests/aggregate_globals.rs
+index 70b79ccaf624b157275a30faf8faee25b3195064..275a068d0861146c1b2e23c7f6587dc0eb351726 100644
+--- a/crates/metal2vulkan-runtime/src/tests/aggregate_globals.rs
++++ b/crates/metal2vulkan-runtime/src/tests/aggregate_globals.rs
+@@ -11,7 +11,14 @@
+ //! - `mixed`: a constant global whose bytes are read as words and as halves (the constant blob);
+ //! - `nested`: a constant global in a struct in a struct;
+ //! - `local`: a stack variable, which the kernel writes first;
+-//! - `group`: a threadgroup global, which each thread writes at its own place and reads back.
++//! - `group`: a threadgroup global, which each thread writes at its own place and reads back;
++//! - `carried`: the addresses of a constant global and of an element of another in a constant struct
++//!   that two blocks supply, through two joins, taken out into a struct of their own, as the
++//!   defaults of a material's parameters are;
++//! - `absent`: null pointers in a struct in a struct that two blocks supply, read only where the
++//!   flag beside them says they are there, as the parameter blocks of visionOS's materials carry
++//!   what a material lacks;
++//! - `absent_joined`: such a struct, or one that holds the output's address, by the thread.
+ //!
+ //! Every answer is the arithmetic of the kernel's own text. `llvm-as` assembles the kernels;
+ //! without it the test skips visibly.
+@@ -28,7 +35,7 @@ use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+ const THREADS: u32 = 16;
+ 
+ /// Each kernel's body between its `entry` label and its store of `%x`, and thread `t`'s answer.
+-const KERNELS: [(&str, &str, fn(u32) -> u32); 7] = [
++const KERNELS: [(&str, &str, fn(u32) -> u32); 10] = [
+     (
+         "scalar",
+         "  %a = insertvalue { ptr addrspace(2), i32 } poison, ptr addrspace(2) @word, 0
+@@ -133,6 +140,119 @@ next:
+ ",
+         |t| 11 * t,
+     ),
++    (
++        "carried",
++        "  %a = insertvalue { { ptr addrspace(2), ptr addrspace(2) }, i32 } { { ptr addrspace(2), ptr addrspace(2) } { ptr addrspace(2) @word, ptr addrspace(2) getelementptr inbounds ([16 x i32], ptr addrspace(2) @squares, i64 0, i64 3) }, i32 0 }, i32 %gid, 1
++  %m5 = mul i32 %gid, 5
++  %bit = and i32 %gid, 1
++  %odd = icmp ne i32 %bit, 0
++  br i1 %odd, label %make, label %join
++make:
++  %b = insertvalue { { ptr addrspace(2), ptr addrspace(2) }, i32 } %a, i32 %m5, 1
++  br label %join
++join:
++  %m = phi { { ptr addrspace(2), ptr addrspace(2) }, i32 } [ %a, %entry ], [ %b, %make ]
++  %bit2 = and i32 %gid, 2
++  %two = icmp ne i32 %bit2, 0
++  br i1 %two, label %other, label %last
++other:
++  %c = insertvalue { { ptr addrspace(2), ptr addrspace(2) }, i32 } %m, i32 7, 1
++  br label %last
++last:
++  %l = phi { { ptr addrspace(2), ptr addrspace(2) }, i32 } [ %m, %join ], [ %c, %other ]
++  %s = extractvalue { { ptr addrspace(2), ptr addrspace(2) }, i32 } %l, 0
++  %p = extractvalue { ptr addrspace(2), ptr addrspace(2) } %s, 0
++  %q = extractvalue { ptr addrspace(2), ptr addrspace(2) } %s, 1
++  %r0 = insertvalue { ptr addrspace(2), ptr addrspace(2) } poison, ptr addrspace(2) %q, 0
++  %r1 = insertvalue { ptr addrspace(2), ptr addrspace(2) } %r0, ptr addrspace(2) %p, 1
++  %i = extractvalue { { ptr addrspace(2), ptr addrspace(2) }, i32 } %l, 1
++  br label %read
++read:
++  %q1 = extractvalue { ptr addrspace(2), ptr addrspace(2) } %r1, 0
++  %p1 = extractvalue { ptr addrspace(2), ptr addrspace(2) } %r1, 1
++  %v0 = load i32, ptr addrspace(2) %p1, align 4
++  %v1 = load i32, ptr addrspace(2) %q1, align 4
++  %v = add i32 %v0, %v1
++  %x = add i32 %v, %i
++",
++        |t| 716 + match t & 3 {
++            0 => t,
++            1 => 5 * t,
++            _ => 7,
++        },
++    ),
++    (
++        "absent",
++        "  %a = insertvalue { { ptr addrspace(2), ptr addrspace(2) }, i32, i32 } zeroinitializer, i32 %gid, 2
++  %m5 = mul i32 %gid, 5
++  %bit = and i32 %gid, 1
++  %odd = icmp ne i32 %bit, 0
++  br i1 %odd, label %make, label %join
++make:
++  %b = insertvalue { { ptr addrspace(2), ptr addrspace(2) }, i32, i32 } { { ptr addrspace(2), ptr addrspace(2) } { ptr addrspace(2) null, ptr addrspace(2) poison }, i32 0, i32 0 }, i32 %m5, 2
++  br label %join
++join:
++  %m = phi { { ptr addrspace(2), ptr addrspace(2) }, i32, i32 } [ %a, %entry ], [ %b, %make ]
++  %s = extractvalue { { ptr addrspace(2), ptr addrspace(2) }, i32, i32 } %m, 0
++  %p = extractvalue { ptr addrspace(2), ptr addrspace(2) } %s, 0
++  %q = extractvalue { ptr addrspace(2), ptr addrspace(2) } %s, 1
++  %f = extractvalue { { ptr addrspace(2), ptr addrspace(2) }, i32, i32 } %m, 1
++  %i = extractvalue { { ptr addrspace(2), ptr addrspace(2) }, i32, i32 } %m, 2
++  %on = icmp ne i32 %f, 0
++  br i1 %on, label %read, label %last
++read:
++  %v0 = load i32, ptr addrspace(2) %p, align 4
++  %v1 = load i32, ptr addrspace(2) %q, align 4
++  %v = add i32 %v0, %v1
++  br label %last
++last:
++  %w = phi i32 [ 40, %join ], [ %v, %read ]
++  %x = add i32 %w, %i
++",
++        |t| 40 + if t & 1 == 0 { t } else { 5 * t },
++    ),
++    (
++        "absent_joined",
++        "  %at = zext i32 %gid to i64
++  %own = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %at
++  %m3 = mul i32 %gid, 3
++  store i32 %m3, ptr addrspace(1) %own, align 4
++  %a = insertvalue { ptr addrspace(1), i32, i32 } zeroinitializer, i32 %gid, 2
++  %b = insertvalue { ptr addrspace(1), i32, i32 } zeroinitializer, i32 %m3, 2
++  %bit = and i32 %gid, 1
++  %odd = icmp ne i32 %bit, 0
++  br i1 %odd, label %make, label %join
++make:
++  br label %join
++join:
++  %m = phi { ptr addrspace(1), i32, i32 } [ %a, %entry ], [ %b, %make ]
++  %c0 = insertvalue { ptr addrspace(1), i32, i32 } { ptr addrspace(1) poison, i32 1, i32 0 }, ptr addrspace(1) %own, 0
++  %c = insertvalue { ptr addrspace(1), i32, i32 } %c0, i32 %gid, 2
++  %bit2 = and i32 %gid, 2
++  %two = icmp ne i32 %bit2, 0
++  br i1 %two, label %other, label %pick
++other:
++  br label %pick
++pick:
++  %l = phi { ptr addrspace(1), i32, i32 } [ %m, %join ], [ %c, %other ]
++  %p = extractvalue { ptr addrspace(1), i32, i32 } %l, 0
++  %f = extractvalue { ptr addrspace(1), i32, i32 } %l, 1
++  %i = extractvalue { ptr addrspace(1), i32, i32 } %l, 2
++  %on = icmp ne i32 %f, 0
++  br i1 %on, label %read, label %last
++read:
++  %v = load i32, ptr addrspace(1) %p, align 4
++  br label %last
++last:
++  %w = phi i32 [ 0, %pick ], [ %v, %read ]
++  %x = add i32 %w, %i
++",
++        |t| match t & 3 {
++            0 => t,
++            1 => 3 * t,
++            _ => 4 * t,
++        },
++    ),
+ ];
+ 
+ /// The module of every kernel.
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index ebfe5b601b49fe7cbc81aff36e0313dc9dfc55bc..57e3fa99d82f0a084b2c3bf15f2f770822425b78 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2520;
++pub const SEMANTICS_VERSION: u32 = 2521;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/arith/aggregate.rs b/crates/metal2vulkan/src/lower/arith/aggregate.rs
+index efedb6f43fded510977fa797ec189fb5ef06e21c..59bc063b0c482c6cc966aa08c7cc22af1bf35705 100644
+--- a/crates/metal2vulkan/src/lower/arith/aggregate.rs
++++ b/crates/metal2vulkan/src/lower/arith/aggregate.rs
+@@ -62,15 +62,16 @@
+ //!   aggregate's own value; an extraction of a member that insertions supply member by member, or
+ //!   of a member that is no pointer of an undefined or null aggregate, where no member-wise phi
+ //!   holds it; a member-wise phi's pointer constant other than null or undefined (a constant
+-//!   global's address), and a null pointer of no representation (a threadgroup or private one); an
+-//!   incoming member that has no lowered value, or that a member-wise phi holds in another representation; and a
++//!   global's address) that is not the one supplier on every edge ([`one_address`]), and a null
++//!   pointer of no representation (a threadgroup or private one); an incoming member that has no
++//!   lowered value, or that a member-wise phi holds in another representation; and a
+ //!   pointer provenance did not reach;
+ //! - `Lowering(Access)`, `HandleClass`: an extraction of a handle of a class other than a
+ //!   texture's or a sampler's;
+ //! - `Lowering(Access)`, `PointerJoin`: a member-wise phi's pointer member that values of two
+-//!   representations reach, or only null and undefined pointers where something reads the member,
+-//!   and an extraction or incoming member whose value is in a representation other than the one
+-//!   it is read in;
++//!   representations reach, or only null and undefined pointers where extractions of two
++//!   representations read the member, and an extraction or incoming member whose value is in a
++//!   representation other than the one it is read in;
+ //! - `Lowering(Access)`, `PointerInAggregate`: a member-wise phi with a vector of pointers as a
+ //!   member;
+ //! - `AggregateSize`: a member-wise phi nested deeper than [`legal::MAX_DEPTH`] levels or of more
+@@ -136,6 +137,10 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<ArithStr
+     let src = match member(cx, *agg, indices)? {
+         Member::Value(v) => v,
+         Member::Const(c) => Value::Const(c),
++        Member::Phi { phi, path } if is_ptr => match one_address(cx, phi, &path)? {
++            Some(c) => Value::Const(c),
++            None => return member_extract(cx, at, inst, Member::Phi { phi, path }),
++        },
+         found => return member_extract(cx, at, inst, found),
+     };
+     // A null or undefined pointer constant is the null pointer in the result's representation,
+@@ -178,9 +183,10 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<ArithStr
+ }
+ 
+ /// The pointer that supplies `extractvalue` `inst` of an aggregate that holds pointers: the value
+-/// or constant its insertion chain inserted, `None` where there is no one such pointer (a
+-/// member-wise phi's member, an undefined one) or `inst` is no such `extractvalue`. The result
+-/// points where the supplied pointer does.
++/// or constant its insertion chain inserted, or the one address a member-wise phi's member has on
++/// every edge ([`one_address`]); `None` where there is no one such pointer (any other member of a
++/// member-wise phi, an undefined one) or `inst` is no such `extractvalue`. The result points where
++/// the supplied pointer does.
+ pub fn supplied(cx: &SelectCx<'_>, inst: &Inst) -> Result<Option<Value>, Error> {
+     let InstKind::ExtractValue { agg, indices } = &inst.kind else {
+         return Ok(None);
+@@ -191,6 +197,7 @@ pub fn supplied(cx: &SelectCx<'_>, inst: &Inst) -> Result<Option<Value>, Error>
+     Ok(match member(cx, *agg, indices)? {
+         Member::Value(v) => Some(v),
+         Member::Const(c) => Some(Value::Const(c)),
++        Member::Phi { phi, path } => one_address(cx, phi, &path)?.map(Value::Const),
+         _ => None,
+     })
+ }
+@@ -510,12 +517,14 @@ fn member_type(
+ }
+ 
+ /// The representation of pointer member `path` (of AIR type `ty`) of member-wise phi `phi`: the
+-/// one every value that can reach it has, through the incoming aggregates' insertion chains and
+-/// the member-wise phis they come from. A null or undefined pointer takes any representation
+-/// ([`Build::Zero`]). A member two representations reach is refused as a join of pointers no one
+-/// form holds (`PointerJoin`), and so is a member only null and undefined pointers reach, unless
+-/// nothing reads it ([`unread`]): it is then a narrow fat pointer that is always zero, as a
+-/// constant tagged union carries one for each texture its tag says it does not hold.
++/// one every value that can reach it has ([`reaching`]). A null or undefined pointer takes any
++/// representation ([`Build::Zero`]). A member two representations reach is refused as a join of
++/// pointers no one form holds (`PointerJoin`). A member one global's address reaches on every edge
++/// ([`one_address`]) is that offset. A member only null and undefined pointers reach is always
++/// zero, in the representation the extractions of it have ([`read_form`]), or a narrow fat pointer
++/// where nothing extracts it: a constant tagged union carries one for each texture its tag says it
++/// does not hold, and a parameter block null pointers for what its flags say is absent, which
++/// only the code behind the flags reads.
+ /// An intersection's primitive-data pointer has no value: the member carries zeros for it, which
+ /// nothing reads (its extraction is the ray tracing family's, which reads none), and a member only
+ /// primitive-data and null pointers reach is a narrow fat pointer that is always zero.
+@@ -526,10 +535,45 @@ fn pointer_member(
+     ty: TypeId,
+     m: &mut Meter,
+ ) -> Result<DemoteTy, Error> {
++    let reach = reaching(cx, phi, path, ty, m)?;
++    if let Some(d) = reach.form {
++        return Ok(d);
++    }
++    if one_address(cx, phi, path)?.is_some() {
++        return Ok(DemoteTy::ArenaOffset);
++    }
++    let read = match reach.valueless {
++        true => None,
++        false => read_form(cx, phi, path, m)?,
++    };
++    Ok(read.unwrap_or(DemoteTy::FatPtr))
++}
++
++/// What can reach one pointer member of a member-wise phi ([`reaching`]).
++struct Reach {
++    /// The representation of every value that reaches it, `None` where only null and undefined
++    /// pointers (and primitive-data pointers, which have no value) do.
++    form: Option<DemoteTy>,
++    /// Whether an intersection's primitive-data pointer reaches it.
++    valueless: bool,
++    /// Whether a pointer constant other than null or undefined (a global's address) reaches it.
++    address: bool,
++}
++
++/// What can reach pointer member `path` (of AIR type `ty`) of member-wise phi `phi`, through the
++/// incoming aggregates' insertion chains and the member-wise phis they come from.
++fn reaching(
++    cx: &SelectCx<'_>,
++    phi: InstId,
++    path: &[u32],
++    ty: TypeId,
++    m: &mut Meter,
++) -> Result<Reach, Error> {
+     let mut seen: HashSet<(InstId, Vec<u32>)> = HashSet::new();
+     let mut work: Vec<(InstId, Vec<u32>)> = vec![(phi, path.to_vec())];
+-    let mut found: Option<DemoteTy> = None;
++    let mut form: Option<DemoteTy> = None;
+     let mut valueless = false;
++    let mut address = false;
+     let mut steps = 0usize;
+     while let Some((p, path)) = work.pop() {
+         m.tick(1)?;
+@@ -548,43 +592,98 @@ fn pointer_member(
+                 Member::Value(x) if raytracing::is_primitive_data(cx, x) => valueless = true,
+                 Member::Value(x) => {
+                     let d = cx.lowered_repr(x, ty)?;
+-                    if found.as_ref().is_some_and(|f| *f != d) {
++                    if form.as_ref().is_some_and(|f| *f != d) {
+                         return Err(joined());
+                     }
+-                    found = Some(d);
++                    form = Some(d);
+                 }
+                 Member::Phi { phi: q, path: r } => work.push((q, r)),
+-                Member::Const(_) | Member::Undef | Member::Zero => {}
++                Member::Const(c) => address |= !undefined_or_null(cx, c),
++                Member::Undef | Member::Zero => {}
+                 Member::Opaque(cause) => return Err(refused(cause)),
+                 // A pointer has no members.
+                 Member::Parts => return Err(cx.invariant("a pointer supplied in parts")),
+             }
+         }
+     }
+-    let zero = valueless || (found.is_none() && unread(cx, phi, path, m)?);
+-    found
+-        .or(zero.then_some(DemoteTy::FatPtr))
+-        .ok_or_else(joined)
++    Ok(Reach {
++        form,
++        valueless,
++        address,
++    })
+ }
+ 
+-/// Whether nothing reads member `path` of member-wise phi `phi`: each use of the phi extracts
+-/// another member, neither one that holds `path` nor one it holds. A use of the whole value (the
+-/// phi it feeds, an insertion into it) reads the member here, whatever becomes of it there.
+-fn unread(cx: &SelectCx<'_>, phi: InstId, path: &[u32], m: &mut Meter) -> Result<bool, Error> {
+-    let whole = Value::Inst(phi);
+-    for inst in cx.body.insts.values() {
++/// Whether constant `c` is null or undefined.
++fn undefined_or_null(cx: &SelectCx<'_>, c: ConstId) -> bool {
++    matches!(
++        cx.entry.module.consts().get(c).map(|k| &k.value),
++        Some(Const::Null | Const::Undef | Const::Poison)
++    )
++}
++
++/// The one constant that reaches pointer member `path` of member-wise phi `phi` on every edge,
++/// through the member-wise phis it comes from, when it is a global's address with an offset of its
++/// own (`access::constant_address`); `None` for any other member. Each extraction of the member is
++/// then that address, wherever it is, as if no phi were between.
++fn one_address(cx: &SelectCx<'_>, phi: InstId, path: &[u32]) -> Result<Option<ConstId>, Error> {
++    let mut seen: HashSet<(InstId, Vec<u32>)> = HashSet::new();
++    let mut work: Vec<(InstId, Vec<u32>)> = vec![(phi, path.to_vec())];
++    let mut one = None;
++    let mut steps = 0usize;
++    while let Some((p, path)) = work.pop() {
++        steps += 1;
++        if steps > MAX_STEPS {
++            return Err(Error::LimitExceeded(Limit::WorkUnits));
++        }
++        if !seen.insert((p, path.clone())) {
++            continue;
++        }
++        let Some(InstKind::Phi { incoming, .. }) = cx.body.insts.get(p).map(|i| &i.kind) else {
++            return Err(cx.invariant("a member-wise phi that is no phi"));
++        };
++        for (v, _) in incoming.iter() {
++            match member(cx, *v, &path)? {
++                Member::Const(c) if one.is_none_or(|o| o == c) => one = Some(c),
++                Member::Phi { phi: q, path: r } => work.push((q, r)),
++                _ => return Ok(None),
++            }
++        }
++    }
++    Ok(match one {
++        Some(c) if access::constant_address(cx, Value::Const(c))?.is_some() => Some(c),
++        _ => None,
++    })
++}
++
++/// The representation the extractions of pointer member `path` of member-wise phi `phi` have, of
++/// the phi itself or of an aggregate taken out of it or built around it; `None` where nothing
++/// extracts it. Extractions of two representations are refused (`PointerJoin`).
++fn read_form(
++    cx: &SelectCx<'_>,
++    phi: InstId,
++    path: &[u32],
++    m: &mut Meter,
++) -> Result<Option<DemoteTy>, Error> {
++    let mut form: Option<DemoteTy> = None;
++    for (id, inst) in cx.body.insts.iter() {
+         m.tick(1)?;
+-        let mut uses = false;
+-        inst.kind.for_each_value(|v| uses |= v == whole);
+-        let apart = match &inst.kind {
+-            InstKind::ExtractValue { indices, .. } => indices.iter().zip(path).any(|(a, b)| a != b),
+-            _ => false,
++        let InstKind::ExtractValue { agg, indices } = &inst.kind else {
++            continue;
+         };
+-        if uses && !apart {
+-            return Ok(false);
++        if !matches!(cx.entry.module.types().get(inst.ty), Some(Type::Ptr { .. })) {
++            continue;
++        }
++        match member(cx, *agg, indices)? {
++            Member::Phi { phi: p, path: q } if p == phi && q == path => {}
++            _ => continue,
+         }
++        let d = cx.lowered_repr(Value::Inst(id), inst.ty)?;
++        if form.as_ref().is_some_and(|f| *f != d) {
++            return Err(joined());
++        }
++        form = Some(d);
+     }
+-    Ok(true)
++    Ok(form)
+ }
+ 
+ /// Plan every member-wise phi of the body before its instructions are selected (so a use in any
+@@ -647,6 +746,8 @@ pub enum Build {
+     Extract { phi: ValueId, path: Box<[u32]> },
+     /// A constant member.
+     Const(LoweredConst),
++    /// A pointer member that is a global's address: its offset into the object it points into.
++    Offset(u32),
+     /// A null or undefined member: the representation's zero (the null fat pointer, the null
+     /// handle, arena offset 0 for an undefined arena pointer, the arith zero).
+     Zero(DemoteTy),
+@@ -661,7 +762,7 @@ impl Build {
+             Build::Value(v) | Build::Bools { value: v, .. } | Build::Extract { phi: v, .. } => {
+                 out.push(*v)
+             }
+-            Build::Const(_) | Build::Zero(_) => {}
++            Build::Const(_) | Build::Offset(_) | Build::Zero(_) => {}
+             Build::Parts { parts, .. } => parts.iter().for_each(|p| p.reads(out)),
+         }
+     }
+@@ -689,17 +790,19 @@ pub fn plan_incoming(
+             if out.contains_key(&(phi, *from)) {
+                 continue;
+             }
+-            let b = build(cx, produced, *v, &mut Vec::new(), inst.ty, d, m).map_err(at)?;
++            let b = build(cx, produced, phi, *v, &mut Vec::new(), inst.ty, d, m).map_err(at)?;
+             out.insert((phi, *from), b);
+         }
+     }
+     Ok(out)
+ }
+ 
+-/// The assembly of member `path` (of AIR type `ty`, representation `want`) of aggregate `v`.
++/// The assembly of member `path` (of AIR type `ty`, representation `want`) of aggregate `v`, which
++/// enters member-wise phi `of`.
+ fn build(
+     cx: &SelectCx<'_>,
+     produced: &dyn Fn(Value) -> bool,
++    of: InstId,
+     v: Value,
+     path: &mut Vec<u32>,
+     ty: TypeId,
+@@ -726,11 +829,19 @@ fn build(
+                 _ => return Err(joined()),
+             }
+         }
+-        Member::Phi { phi, path: p } => {
+-            let whole = planned(cx, phi)?;
+-            if at_path(whole, &p) != Some(want) {
++        Member::Phi { phi, path: p } if at_path(planned(cx, phi)?, &p) != Some(want) => {
++            // The two phis hold the member differently: only a pointer no value reaches there may
++            // (`pointer_member`), which is null here too.
++            if !is_ptr {
++                return parts(cx, produced, of, v, path, ty, want, m);
++            }
++            let reach = reaching(cx, phi, &p, ty, m)?;
++            if reach.form.is_some() || reach.address {
+                 return Err(other());
+             }
++            zero(want)?
++        }
++        Member::Phi { phi, path: p } => {
+             let phi = cx
+                 .values
+                 .id(Value::Inst(phi))
+@@ -743,6 +854,13 @@ fn build(
+         Member::Const(c) if is_ptr => match cx.entry.module.consts().get(c).map(|k| &k.value) {
+             Some(Const::Undef | Const::Poison) => zero(want)?,
+             Some(Const::Null) if null_pointer(cx, ty) => zero(want)?,
++            // `path` is the member's in the phi too: the assembly starts at the whole value.
++            _ if one_address(cx, of, path)? == Some(c) => {
++                match access::constant_address(cx, Value::Const(c))? {
++                    Some(offset) => Build::Offset(offset),
++                    None => return Err(cx.invariant("an address without an offset")),
++                }
++            }
+             _ => return Err(other()),
+         },
+         Member::Const(c) => Build::Const(member_constant(cx, c, want).ok_or_else(other)?),
+@@ -750,29 +868,41 @@ fn build(
+         Member::Zero if !is_ptr || null_pointer(cx, ty) => zero(want)?,
+         Member::Zero => return Err(other()),
+         Member::Opaque(cause) => return Err(refused(cause)),
+-        // The phi's representation is built from the same AIR type, member by member.
+-        Member::Parts => {
+-            let DemoteTy::Composite(wants) = want else {
+-                return Err(cx.invariant("members in parts of a member of no composite"));
+-            };
+-            if member_count(cx, ty) != u32::try_from(wants.len()).ok() {
+-                return Err(cx.invariant("members in parts of another count"));
+-            }
+-            let mut parts = Vec::with_capacity(wants.len());
+-            for (i, w) in wants.iter().enumerate() {
+-                let i = u32::try_from(i).map_err(|_| cx.invariant("a member past a u32"))?;
+-                let t =
+-                    member_ty(cx, ty, i).ok_or_else(|| cx.invariant("a member past its count"))?;
+-                path.push(i);
+-                let b = build(cx, produced, v, path, t, w, m);
+-                path.pop();
+-                parts.push(b?);
+-            }
+-            Build::Parts {
+-                ty: want.clone(),
+-                parts: parts.into(),
+-            }
+-        }
++        Member::Parts => parts(cx, produced, of, v, path, ty, want, m)?,
++    })
++}
++
++/// The assembly of aggregate member `path` (of AIR type `ty`, representation `want`) of aggregate
++/// `v` from its members. The representation is built from the same AIR type, member by member.
++fn parts(
++    cx: &SelectCx<'_>,
++    produced: &dyn Fn(Value) -> bool,
++    of: InstId,
++    v: Value,
++    path: &mut Vec<u32>,
++    ty: TypeId,
++    want: &DemoteTy,
++    m: &mut Meter,
++) -> Result<Build, Error> {
++    // A member that holds no pointer is one value in both phis.
++    let DemoteTy::Composite(wants) = want else {
++        return Err(other());
++    };
++    if member_count(cx, ty) != u32::try_from(wants.len()).ok() {
++        return Err(cx.invariant("members in parts of another count"));
++    }
++    let mut parts = Vec::with_capacity(wants.len());
++    for (i, w) in wants.iter().enumerate() {
++        let i = u32::try_from(i).map_err(|_| cx.invariant("a member past a u32"))?;
++        let t = member_ty(cx, ty, i).ok_or_else(|| cx.invariant("a member past its count"))?;
++        path.push(i);
++        let b = build(cx, produced, of, v, path, t, w, m);
++        path.pop();
++        parts.push(b?);
++    }
++    Ok(Build::Parts {
++        ty: want.clone(),
++        parts: parts.into(),
+     })
+ }
+ 
+@@ -914,6 +1044,7 @@ fn emit_build(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, b: &Build) -> B
+             Some(x) => Ok(x),
+             None => Err(cx.fail("a member constant arith does not materialize")),
+         },
++        Build::Offset(offset) => k32(fb, *offset),
+         Build::Zero(d) => zero_value(cx, fb, d),
+         Build::Parts { ty, parts } => {
+             let mut xs = Vec::with_capacity(parts.len());
+diff --git a/crates/metal2vulkan/src/tests/engine_aggregate_refusals.rs b/crates/metal2vulkan/src/tests/engine_aggregate_refusals.rs
+index d6859abc0c737120f78f4b00e37668e51545f89b..0189e68dc4f6787782d9b793f00f4ea8df7b6d55 100644
+--- a/crates/metal2vulkan/src/tests/engine_aggregate_refusals.rs
++++ b/crates/metal2vulkan/src/tests/engine_aggregate_refusals.rs
+@@ -5,10 +5,9 @@
+ //! why: one kernel of our own per structure, in LLVM text below, compiled for moltenvk-m3 unless
+ //! named:
+ //!
+-//! - `k_phi_null`: a member-wise phi whose pointer member only an undefined and a null pointer
+-//!   reach, so no value gives it a form, and which the kernel reads: `Lowering(Access)`,
+-//!   `PointerJoin`, as a pointer phi whose sides the lowering cannot hold in one form;
+-//!   `k_phi_null_joined`: the same member, read by the phi the first one feeds;
++//! - `k_phi_two_forms`: a member-wise phi whose pointer member a texture and a buffer reach, which
++//!   nothing reads: `Lowering(Access)`, `PointerJoin`, as a pointer phi whose sides the lowering
++//!   cannot hold in one form;
+ //! - `k_phi_ptr_vector`: a member-wise phi with a vector of pointers as a member:
+ //!   `Lowering(Access)`, `PointerInAggregate`;
+ //! - `k_chain`: an extraction behind an insertion chain of more than 4096 links, past the bound on
+@@ -18,7 +17,8 @@
+ //!   `AggregateSize`;
+ //! - `k_phi_global`: a member-wise phi one of whose incoming aggregates is a constant holding a
+ //!   constant global's address as its pointer member, a constant the member has no form for:
+-//!   `Lowering(Arith)`, `PointerAggregateOther`;
++//!   `Lowering(Arith)`, `PointerAggregateOther`; `k_phi_globals`: such a member that the addresses
++//!   of two elements of the global reach, which no one constant stands for;
+ //! - `k_accel_handle`: an extraction of an acceleration structure out of an insertion chain, a
+ //!   handle of a class other than a texture's or a sampler's: `Lowering(Access)`, `HandleClass`,
+ //!   on amd-780m-radv, which answers the ray-query query (moltenvk-m3 refuses the acceleration
+@@ -28,6 +28,11 @@
+ //! `k_plain_wide` and `k_plain_deep`, a phi of an array of 300 `i32`s and of an `i32` nested in
+ //! 10 one-member structs, are refused as `Lowering(Arith)`, `AggregateSize`.
+ //!
++//! A member only null and undefined pointers reach has no value that gives it a form, and is held
++//! as zeros: unread (`k_phi_null_unread`), read by the kernel (`k_phi_null`), read by a phi the
++//! first one feeds (`k_phi_null_joined`), and read as a texture there, where the second phi joins
++//! it with one (`k_phi_null_texture`).
++//!
+ //! Each outcome is printed before any is judged, so one run names every structure.
+ //!
+ //! `llvm-as` assembles the module; without it the test skips visibly. No GPU is used.
+@@ -125,8 +130,48 @@ last:
+   %n = extractvalue {pack} %l, 1
+ {STORE}}}
+ 
++declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
++
++define void @k_phi_null_texture({PARAMS}) {{
++entry:
++  %odd = trunc i32 %gid to i1
++  br i1 %odd, label %make, label %join
++make:
++  br label %join
++join:
++  %m = phi {pack} [ {{ ptr addrspace(1) poison, i32 0 }}, %entry ], [ {{ ptr addrspace(1) null, i32 0 }}, %make ]
++  %a0 = insertvalue {pack} poison, ptr addrspace(1) %t0, 0
++  %a = insertvalue {pack} %a0, i32 1, 1
++  %two = icmp ugt i32 %gid, 1
++  br i1 %two, label %last, label %other
++other:
++  br label %last
++last:
++  %l = phi {pack} [ %m, %join ], [ %a, %other ]
++  %tag = extractvalue {pack} %l, 1
++  %t = extractvalue {pack} %l, 0
++  %there = icmp ne i32 %tag, 0
++  br i1 %there, label %read, label %end
++read:
++  %w = tail call i32 @air.get_width_texture_2d(ptr addrspace(1) %t, i32 0)
++  br label %end
++end:
++  %n = phi i32 [ 0, %last ], [ %w, %read ]
++{STORE}}}
++
+ "
+     );
++    text += &phi_kernel(
++        "k_phi_two_forms",
++        pack,
++        &format!(
++            "  %a0 = insertvalue {pack} poison, ptr addrspace(1) %t0, 0\n  %a = insertvalue {pack} %a0, i32 0, 1\n"
++        ),
++        &format!(
++            "  %b0 = insertvalue {pack} poison, ptr addrspace(1) %out, 0\n  %b = insertvalue {pack} %b0, i32 1, 1\n"
++        ),
++        "1",
++    );
+     let vector = "{ <2 x ptr addrspace(1)>, i32 }";
+     text += &phi_kernel(
+         "k_phi_ptr_vector",
+@@ -212,6 +257,25 @@ join:
+ 
+ "
+     );
++    let at = |k: u32| {
++        format!("getelementptr inbounds ([4 x float], ptr addrspace(2) @g, i64 0, i64 {k})")
++    };
++    text += &format!(
++        "define void @k_phi_globals({PARAMS}) {{
++entry:
++  %odd = trunc i32 %gid to i1
++  br i1 %odd, label %make, label %join
++make:
++  br label %join
++join:
++  %m = phi {constant} [ {{ ptr addrspace(2) {}, i32 0 }}, %entry ], [ {{ ptr addrspace(2) {}, i32 1 }}, %make ]
++  %n = extractvalue {constant} %m, 1
++{STORE}}}
++
++",
++        at(1),
++        at(2)
++    );
+     text += &format!(
+         "define void @k_accel_handle(ptr addrspace(1) %out, ptr addrspace(1) %h0, ptr addrspace(1) %h1, i32 %gid) {{
+ entry:
+@@ -234,7 +298,7 @@ join:
+     text
+ }
+ 
+-const METADATA: &str = r#"!air.kernel = !{!0, !1, !2, !3, !4, !5, !6, !7, !22, !23, !24, !25}
++const METADATA: &str = r#"!air.kernel = !{!0, !1, !2, !3, !4, !5, !6, !7, !22, !23, !24, !25, !26, !27, !28}
+ !air.version = !{!9}
+ !air.language_version = !{!10}
+ !0 = !{ptr @k_phi_null, !8, !11}
+@@ -249,6 +313,9 @@ const METADATA: &str = r#"!air.kernel = !{!0, !1, !2, !3, !4, !5, !6, !7, !22, !
+ !23 = !{ptr @k_plain_deep, !8, !11}
+ !24 = !{ptr @k_phi_null_unread, !8, !11}
+ !25 = !{ptr @k_phi_null_joined, !8, !11}
++!26 = !{ptr @k_phi_null_texture, !8, !11}
++!27 = !{ptr @k_phi_two_forms, !8, !11}
++!28 = !{ptr @k_phi_globals, !8, !11}
+ !8 = !{}
+ !9 = !{i32 2, i32 8, i32 0}
+ !10 = !{!"Metal", i32 4, i32 0, i32 0}
+@@ -323,14 +390,14 @@ fn each_aggregate_refusal_names_its_structure() {
+     let failed = judge(
+         &bitcode,
+         vec![
+-            ("k_phi_null", m3, access("PointerJoin")),
+-            ("k_phi_null_joined", m3, access("PointerJoin")),
++            ("k_phi_two_forms", m3, access("PointerJoin")),
+             ("k_phi_ptr_vector", m3, access("PointerInAggregate")),
+             ("k_chain", m3, work),
+             ("k_phi_deep", m3, arith("AggregateSize")),
+             ("k_phi_count", m3, arith("AggregateSize")),
+             ("k_phi_leaves", m3, arith("AggregateSize")),
+             ("k_phi_global", m3, arith("PointerAggregateOther")),
++            ("k_phi_globals", m3, arith("PointerAggregateOther")),
+             ("k_accel_handle", "amd-780m-radv", access("HandleClass")),
+         ],
+     );
+@@ -354,21 +421,23 @@ fn a_plain_aggregate_past_the_bounds_names_its_size() {
+     assert!(failed.is_empty(), "{}", failed.join("\n"));
+ }
+ 
+-/// A pointer member no value gives a form, which nothing reads, is held as zeros: the kernel
+-/// compiles. The same member read, by an extraction or by the phi its phi feeds, is refused
+-/// (`each_aggregate_refusal_names_its_structure`).
++/// A pointer member no value gives a form is held as zeros, read or not: each kernel compiles.
+ #[test]
+-fn an_unread_member_without_a_value_is_held() {
++fn a_member_without_a_value_is_held() {
+     let Some(bitcode) = assembled() else {
+         return;
+     };
+-    let compiled = "compiled".to_owned();
+-    let failed = judge(
+-        &bitcode,
+-        vec![
+-            ("k_phi_null_unread", "moltenvk-m3", compiled.clone()),
+-            ("k_phi_null_unread", "amd-780m-radv", compiled),
+-        ],
+-    );
++    let mut cases = Vec::new();
++    for entry in [
++        "k_phi_null_unread",
++        "k_phi_null",
++        "k_phi_null_joined",
++        "k_phi_null_texture",
++    ] {
++        for stem in ["moltenvk-m3", "amd-780m-radv"] {
++            cases.push((entry, stem, "compiled".to_owned()));
++        }
++    }
++    let failed = judge(&bitcode, cases);
+     assert!(failed.is_empty(), "{}", failed.join("\n"));
+ }
+diff --git a/docs/CONFORMANCE-COVERAGE.md b/docs/CONFORMANCE-COVERAGE.md
+index 16225be84f61aa7a25147ce0bc8f66539fcc1aad..fd2945af58f2f945599a090dabbb92787cb6b850 100644
+--- a/docs/CONFORMANCE-COVERAGE.md
++++ b/docs/CONFORMANCE-COVERAGE.md
+@@ -33,17 +33,17 @@ Its limits, measured rather than asserted:
+ |---|---|
+ | implemented Metal items | 681 |
+ | of those, unreachable: `objc2-metal` binds no name for them | 2 |
+-| so reachable by some case | 652 |
+-| of the reachable, exercised by the suite's Metal leg | 570 |
+-| of the reachable, not exercised | 82 |
+-| share of the reachable exercised | 87% |
+-| of those exercised, no case reaching it loosens anything | 346 |
++| so reachable by some case | 679 |
++| of the reachable, exercised by the suite's Metal leg | 583 |
++| of the reachable, not exercised | 96 |
++| share of the reachable exercised | 86% |
++| of those exercised, no case reaching it loosens anything | 359 |
+ | of those exercised, a case reaching it loosens some site | 224 |
+ | case modules | 217 |
+ | committed recordings | 1572 |
+ | distinct SDK items the Metal leg reaches, of any status | 814 |
+ | of those, reached only where this cannot name the family | 3 |
+-| ledger rows (a case whose gap is recorded) | 9541 |
++| ledger rows (a case whose gap is recorded) | 9532 |
+ | declared crossings of the option space (pairs put to Metal at once) | 26 |
+ | declared crossings that are no pair of it (a boolean or numeric field, or one type in two slots) | 30 |
+ 
+@@ -724,8 +724,8 @@ Each case module: the cases it holds, the `Side` methods it calls, and how many
+ | `textures` | 77 | 77 | every field | 10 |
+ | `threadgroup_start` | 1 | 1 | every field | 24 |
+ | `tile_pipeline_descriptors` | 3 | 3 | every field | 31 |
+-| `tile_pipeline_reflection` | 1 | 1 | every field | 77 |
+-| `tile_threadgroups` | 8 | 8 | every field | 49 |
++| `tile_pipeline_reflection` | 1 | 1 | every field | 78 |
++| `tile_threadgroups` | 8 | 8 | every field | 58 |
+ | `tiled_textures` | 21 | 0 | every field | 0 |
+ | `topology_classes` | 2 | 2 | every field | 117 |
+ | `two_plane_copies` | 3 | 1 | every field | 43 |
+@@ -1471,6 +1471,8 @@ One row per implemented item of the SDK, in the coverage map's order. *exercised
+ | `stencilAttachment` | yes | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`, `buffer_depth_samples`, `buffer_target_clears`, `color_write_masks`, `compute_render_chains`, `depth_resolve_pairs`, `depth_stencil_space`, `discard_hoist`, `draw_state_changes`, `extended_range_blends`, `extended_range_fetch`, `extended_range_gamut`, `extended_range_gradients`, `extended_range_multiply`, `extended_range_plane_pair`, `extended_range_targets`, `fetch_ordered`, `frame_chains`, `half_output_blends`, `host_page_writes`, `indirect_command_depth`, `indirect_commands`, `int_attributes`, `layered_targets`, `line_multisample_coverage`, `padded_blends`, `pass_attachment_pairs`, `pass_bound_pairs`, `pass_sequence_actions`, `pass_start_reads`, `pass_unattached_between`, `pass_unattached_colors`, `primitive_type_crossings`, `quad_helpers`, `reconvergence`, `render_chains`, `render_depth_stencil_state`, `render_draw_forms`, `render_pass_descriptors`, `render_residency`, `render_state`, `resolve_then_load`, `rotated_planes`, `rotated_targets`, `sample_positions`, `sampler_bind_clamps`, `shader_stencil`, `shared_exponent_draws`, `snorm_tile_store`, `srgb_fetch`, `srgb_storage_fragment_writes`, `stencil_resolve_pairs`, `stencil_resolved_sample`, `storage_alias_writes`, `tessellation_crossings`, `tessellation_rendered`, `tessellation_sweeps`, `texture_view_casts`, `topology_classes`, `two_plane_usages`, `unmatched_varyings`, `vertex_attachment_reads`, `vertex_attribute_strides`, `vertex_constant_step`, `vertex_fetch_reach`, `vertex_formats`, `vertex_step_rate`, `vertex_stride_binds`, `viewport_cuts`, `visibility`, `visibility_fetches`, `wide_int_attributes`, `wide_points`, `ycbcr_converted_targets`, `ycbcr_plane_targets` | 504 |
+ | `visibilityResultBuffer` | yes | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`, `buffer_target_clears`, `color_write_masks`, `compute_render_chains`, `depth_resolve_pairs`, `depth_stencil_space`, `discard_hoist`, `draw_state_changes`, `extended_range_blends`, `extended_range_fetch`, `extended_range_gamut`, `extended_range_gradients`, `extended_range_multiply`, `extended_range_plane_pair`, `extended_range_targets`, `fetch_ordered`, `frame_chains`, `half_output_blends`, `host_page_writes`, `indirect_command_depth`, `indirect_commands`, `int_attributes`, `layered_targets`, `line_multisample_coverage`, `padded_blends`, `pass_attachment_pairs`, `pass_bound_pairs`, `pass_sequence_actions`, `pass_start_reads`, `pass_unattached_between`, `pass_unattached_colors`, `primitive_type_crossings`, `quad_helpers`, `reconvergence`, `render_chains`, `render_depth_stencil_state`, `render_draw_forms`, `render_pass_descriptors`, `render_residency`, `render_state`, `resolve_then_load`, `rotated_planes`, `rotated_targets`, `sample_positions`, `sampler_bind_clamps`, `shader_stencil`, `shared_exponent_draws`, `snorm_tile_store`, `srgb_fetch`, `srgb_storage_fragment_writes`, `stencil_resolve_pairs`, `stencil_resolved_sample`, `storage_alias_writes`, `tessellation_crossings`, `tessellation_rendered`, `tessellation_sweeps`, `texture_view_casts`, `topology_classes`, `two_plane_usages`, `unmatched_varyings`, `vertex_attachment_reads`, `vertex_attribute_strides`, `vertex_constant_step`, `vertex_fetch_reach`, `vertex_formats`, `vertex_step_rate`, `vertex_stride_binds`, `viewport_cuts`, `visibility`, `visibility_fetches`, `wide_int_attributes`, `wide_points`, `ycbcr_converted_targets`, `ycbcr_plane_targets` | 499 |
+ | `renderTargetArrayLength` | yes | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`, `buffer_target_clears`, `color_write_masks`, `compute_render_chains`, `depth_resolve_pairs`, `depth_stencil_space`, `discard_hoist`, `draw_state_changes`, `extended_range_blends`, `extended_range_fetch`, `extended_range_gamut`, `extended_range_gradients`, `extended_range_multiply`, `extended_range_plane_pair`, `extended_range_targets`, `fetch_ordered`, `frame_chains`, `half_output_blends`, `host_page_writes`, `indirect_command_depth`, `indirect_commands`, `int_attributes`, `layered_targets`, `line_multisample_coverage`, `padded_blends`, `pass_attachment_pairs`, `pass_bound_pairs`, `pass_sequence_actions`, `pass_start_reads`, `pass_unattached_between`, `pass_unattached_colors`, `primitive_type_crossings`, `quad_helpers`, `reconvergence`, `render_chains`, `render_depth_stencil_state`, `render_draw_forms`, `render_pass_descriptors`, `render_residency`, `render_state`, `resolve_then_load`, `rotated_planes`, `rotated_targets`, `sample_positions`, `sampler_bind_clamps`, `shader_stencil`, `shared_exponent_draws`, `snorm_tile_store`, `srgb_fetch`, `srgb_storage_fragment_writes`, `stencil_resolve_pairs`, `stencil_resolved_sample`, `storage_alias_writes`, `tessellation_crossings`, `tessellation_rendered`, `tessellation_sweeps`, `texture_view_casts`, `topology_classes`, `two_plane_usages`, `unmatched_varyings`, `vertex_attachment_reads`, `vertex_attribute_strides`, `vertex_constant_step`, `vertex_fetch_reach`, `vertex_formats`, `vertex_step_rate`, `vertex_stride_binds`, `viewport_cuts`, `visibility`, `visibility_fetches`, `wide_int_attributes`, `wide_points`, `ycbcr_converted_targets`, `ycbcr_plane_targets` | 499 |
++| `tileWidth` | yes | `render_pass_descriptors`, `tile_threadgroups` | 20 |
++| `tileHeight` | yes | `render_pass_descriptors`, `tile_threadgroups` | 20 |
+ | `renderTargetWidth` | yes | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`, `buffer_target_clears`, `color_write_masks`, `compute_render_chains`, `depth_resolve_pairs`, `depth_stencil_space`, `discard_hoist`, `draw_state_changes`, `extended_range_blends`, `extended_range_fetch`, `extended_range_gamut`, `extended_range_gradients`, `extended_range_multiply`, `extended_range_plane_pair`, `extended_range_targets`, `fetch_ordered`, `frame_chains`, `half_output_blends`, `host_page_writes`, `indirect_command_depth`, `indirect_commands`, `int_attributes`, `layered_targets`, `line_multisample_coverage`, `padded_blends`, `pass_attachment_pairs`, `pass_bound_pairs`, `pass_sequence_actions`, `pass_start_reads`, `pass_unattached_between`, `pass_unattached_colors`, `primitive_type_crossings`, `quad_helpers`, `reconvergence`, `render_chains`, `render_depth_stencil_state`, `render_draw_forms`, `render_pass_descriptors`, `render_residency`, `render_state`, `resolve_then_load`, `rotated_planes`, `rotated_targets`, `sample_positions`, `sampler_bind_clamps`, `shader_stencil`, `shared_exponent_draws`, `snorm_tile_store`, `srgb_fetch`, `srgb_storage_fragment_writes`, `stencil_resolve_pairs`, `stencil_resolved_sample`, `storage_alias_writes`, `tessellation_crossings`, `tessellation_rendered`, `tessellation_sweeps`, `texture_view_casts`, `topology_classes`, `two_plane_usages`, `unmatched_varyings`, `vertex_attachment_reads`, `vertex_attribute_strides`, `vertex_constant_step`, `vertex_fetch_reach`, `vertex_formats`, `vertex_step_rate`, `vertex_stride_binds`, `viewport_cuts`, `visibility`, `visibility_fetches`, `wide_int_attributes`, `wide_points`, `ycbcr_converted_targets`, `ycbcr_plane_targets` | 499 |
+ | `renderTargetHeight` | yes | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`, `buffer_target_clears`, `color_write_masks`, `compute_render_chains`, `depth_resolve_pairs`, `depth_stencil_space`, `discard_hoist`, `draw_state_changes`, `extended_range_blends`, `extended_range_fetch`, `extended_range_gamut`, `extended_range_gradients`, `extended_range_multiply`, `extended_range_plane_pair`, `extended_range_targets`, `fetch_ordered`, `frame_chains`, `half_output_blends`, `host_page_writes`, `indirect_command_depth`, `indirect_commands`, `int_attributes`, `layered_targets`, `line_multisample_coverage`, `padded_blends`, `pass_attachment_pairs`, `pass_bound_pairs`, `pass_sequence_actions`, `pass_start_reads`, `pass_unattached_between`, `pass_unattached_colors`, `primitive_type_crossings`, `quad_helpers`, `reconvergence`, `render_chains`, `render_depth_stencil_state`, `render_draw_forms`, `render_pass_descriptors`, `render_residency`, `render_state`, `resolve_then_load`, `rotated_planes`, `rotated_targets`, `sample_positions`, `sampler_bind_clamps`, `shader_stencil`, `shared_exponent_draws`, `snorm_tile_store`, `srgb_fetch`, `srgb_storage_fragment_writes`, `stencil_resolve_pairs`, `stencil_resolved_sample`, `storage_alias_writes`, `tessellation_crossings`, `tessellation_rendered`, `tessellation_sweeps`, `texture_view_casts`, `topology_classes`, `two_plane_usages`, `unmatched_varyings`, `vertex_attachment_reads`, `vertex_attribute_strides`, `vertex_constant_step`, `vertex_fetch_reach`, `vertex_formats`, `vertex_step_rate`, `vertex_stride_binds`, `viewport_cuts`, `visibility`, `visibility_fetches`, `wide_int_attributes`, `wide_points`, `ycbcr_converted_targets`, `ycbcr_plane_targets` | 499 |
+ | `setSamplePositions:count:` | yes | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`, `buffer_target_clears`, `color_write_masks`, `compute_render_chains`, `depth_resolve_pairs`, `depth_stencil_space`, `discard_hoist`, `draw_state_changes`, `extended_range_blends`, `extended_range_fetch`, `extended_range_gamut`, `extended_range_gradients`, `extended_range_multiply`, `extended_range_plane_pair`, `extended_range_targets`, `fetch_ordered`, `frame_chains`, `half_output_blends`, `host_page_writes`, `indirect_command_depth`, `indirect_commands`, `int_attributes`, `layered_targets`, `line_multisample_coverage`, `padded_blends`, `pass_attachment_pairs`, `pass_bound_pairs`, `pass_sequence_actions`, `pass_start_reads`, `pass_unattached_between`, `pass_unattached_colors`, `primitive_type_crossings`, `quad_helpers`, `reconvergence`, `render_chains`, `render_depth_stencil_state`, `render_draw_forms`, `render_pass_descriptors`, `render_residency`, `render_state`, `resolve_then_load`, `rotated_planes`, `rotated_targets`, `sample_positions`, `sampler_bind_clamps`, `shader_stencil`, `shared_exponent_draws`, `snorm_tile_store`, `srgb_fetch`, `srgb_storage_fragment_writes`, `stencil_resolve_pairs`, `stencil_resolved_sample`, `storage_alias_writes`, `tessellation_crossings`, `tessellation_rendered`, `tessellation_sweeps`, `texture_view_casts`, `topology_classes`, `two_plane_usages`, `unmatched_varyings`, `vertex_attachment_reads`, `vertex_attribute_strides`, `vertex_constant_step`, `vertex_fetch_reach`, `vertex_formats`, `vertex_step_rate`, `vertex_stride_binds`, `viewport_cuts`, `visibility`, `visibility_fetches`, `wide_int_attributes`, `wide_points`, `ycbcr_converted_targets`, `ycbcr_plane_targets` | 499 |
+@@ -2039,9 +2041,6 @@ An item the suite's Metal leg calls whose coverage-map status is not implemented
+ | `MTLRenderCommandEncoder` `setObjectBuffer:offset:atIndex:` | missing | mesh render pipelines; metal2vulkan-runtime makes none | `mesh_barriers`, `mesh_draws`, `mesh_partial_barriers` |
+ | `MTLRenderCommandEncoder` `setObjectBytes:length:atIndex:` | missing | mesh render pipelines; metal2vulkan-runtime makes none | `mesh_draws`, `mesh_partial_barriers` |
+ | `MTLRenderCommandEncoder` `setTessellationFactorScale:` | missing | a tessellation factor scale; a state that enables one is refused (`RenderPipelineKind::Tessellation`) | `tessellation_crossings`, `tessellation_sweeps` |
+-| `MTLRenderCommandEncoder` `setTileBuffer:offset:atIndex:` | missing | tile render pipelines; metal2vulkan-runtime makes none | `tile_threadgroups` |
+-| `MTLRenderCommandEncoder` `setTileBytes:length:atIndex:` | missing | tile render pipelines; metal2vulkan-runtime makes none | `tile_threadgroups` |
+-| `MTLRenderCommandEncoder` `setTileTexture:atIndex:` | missing | tile render pipelines; metal2vulkan-runtime makes none | `tile_threadgroups` |
+ | `MTLRenderPassAttachmentDescriptor` `storeActionOptions` | missing | store action options, whose one option needs more than one sample | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`, `buffer_target_clears`, `color_write_masks`, `compute_render_chains`, `depth_resolve_pairs`, `depth_stencil_space`, `discard_hoist`, `draw_state_changes`, `extended_range_blends`, `extended_range_fetch`, `extended_range_gamut`, `extended_range_gradients`, `extended_range_multiply`, `extended_range_plane_pair`, `extended_range_targets`, `fetch_ordered`, `frame_chains`, `half_output_blends`, `host_page_writes`, `indirect_command_depth`, `indirect_commands`, `int_attributes`, `layered_targets`, `line_multisample_coverage`, `padded_blends`, `pass_attachment_pairs`, `pass_bound_pairs`, `pass_sequence_actions`, `pass_start_reads`, `pass_unattached_between`, `pass_unattached_colors`, `primitive_type_crossings`, `quad_helpers`, `reconvergence`, `render_chains`, `render_depth_stencil_state`, `render_draw_forms`, `render_pass_descriptors`, `render_residency`, `render_state`, `resolve_then_load`, `rotated_planes`, `rotated_targets`, `sample_positions`, `sampler_bind_clamps`, `shader_stencil`, `shared_exponent_draws`, `snorm_tile_store`, `srgb_fetch`, `srgb_storage_fragment_writes`, `stencil_resolve_pairs`, `stencil_resolved_sample`, `storage_alias_writes`, `tessellation_crossings`, `tessellation_rendered`, `tessellation_sweeps`, `texture_view_casts`, `topology_classes`, `two_plane_usages`, `unmatched_varyings`, `vertex_attachment_reads`, `vertex_attribute_strides`, `vertex_constant_step`, `vertex_fetch_reach`, `vertex_formats`, `vertex_step_rate`, `vertex_stride_binds`, `viewport_cuts`, `visibility`, `visibility_fetches`, `wide_int_attributes`, `wide_points`, `ycbcr_converted_targets`, `ycbcr_plane_targets` |
+ | `MTLRenderPassDescriptor` `defaultRasterSampleCount` | missing | a pass with no attachment, which is refused (`RenderPassKind::NoAttachment`) | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`, `buffer_target_clears`, `color_write_masks`, `compute_render_chains`, `depth_resolve_pairs`, `depth_stencil_space`, `discard_hoist`, `draw_state_changes`, `extended_range_blends`, `extended_range_fetch`, `extended_range_gamut`, `extended_range_gradients`, `extended_range_multiply`, `extended_range_plane_pair`, `extended_range_targets`, `fetch_ordered`, `frame_chains`, `half_output_blends`, `host_page_writes`, `indirect_command_depth`, `indirect_commands`, `int_attributes`, `layered_targets`, `line_multisample_coverage`, `padded_blends`, `pass_attachment_pairs`, `pass_bound_pairs`, `pass_sequence_actions`, `pass_start_reads`, `pass_unattached_between`, `pass_unattached_colors`, `primitive_type_crossings`, `quad_helpers`, `reconvergence`, `render_chains`, `render_depth_stencil_state`, `render_draw_forms`, `render_pass_descriptors`, `render_residency`, `render_state`, `resolve_then_load`, `rotated_planes`, `rotated_targets`, `sample_positions`, `sampler_bind_clamps`, `shader_stencil`, `shared_exponent_draws`, `snorm_tile_store`, `srgb_fetch`, `srgb_storage_fragment_writes`, `stencil_resolve_pairs`, `stencil_resolved_sample`, `storage_alias_writes`, `tessellation_crossings`, `tessellation_rendered`, `tessellation_sweeps`, `texture_view_casts`, `topology_classes`, `two_plane_usages`, `unmatched_varyings`, `vertex_attachment_reads`, `vertex_attribute_strides`, `vertex_constant_step`, `vertex_fetch_reach`, `vertex_formats`, `vertex_step_rate`, `vertex_stride_binds`, `viewport_cuts`, `visibility`, `visibility_fetches`, `wide_int_attributes`, `wide_points`, `ycbcr_converted_targets`, `ycbcr_plane_targets` |
+ | `MTLRenderPassDescriptor` `imageblockSampleLength` | missing | a pass's imageblock memory, which tile functions use | `render_pass_descriptors` |
+@@ -2049,9 +2048,9 @@ An item the suite's Metal leg calls whose coverage-map status is not implemented
+ | `MTLRenderPassDescriptor` `threadgroupMemoryLength` | missing | a pass's threadgroup memory, which tile functions use | `render_pass_descriptors` |
+ | `MTLRenderPipelineDescriptor` `binaryArchives` | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements) | `binary_archives`, `pipeline_descriptors` |
+ | `MTLRenderPipelineDescriptor` `label` | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements) | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `color_write_masks`, `compute_render_chains`, `depth_resolve_pairs`, `depth_stencil_space`, `discard_hoist`, `draw_state_changes`, `extended_range_blends`, `extended_range_fetch`, `extended_range_gamut`, `extended_range_gradients`, `extended_range_multiply`, `extended_range_plane_pair`, `extended_range_targets`, `fetch_ordered`, `frame_chains`, `half_output_blends`, `host_page_writes`, `indirect_command_depth`, `indirect_commands`, `int_attributes`, `layered_targets`, `line_multisample_coverage`, `padded_blends`, `pass_attachment_pairs`, `pass_bound_pairs`, `pass_sequence_actions`, `pass_start_reads`, `pass_unattached_between`, `pass_unattached_colors`, `pipeline_descriptors`, `pipeline_facts`, `pipeline_handlers`, `primitive_type_crossings`, `quad_helpers`, `reconvergence`, `render_chains`, `render_depth_stencil_state`, `render_draw_forms`, `render_residency`, `render_state`, `resolve_then_load`, `rotated_planes`, `rotated_targets`, `sample_positions`, `sampler_bind_clamps`, `shader_stencil`, `shared_exponent_draws`, `snorm_tile_store`, `srgb_fetch`, `srgb_storage_fragment_writes`, `stencil_resolve_pairs`, `stencil_resolved_sample`, `storage_alias_writes`, `tessellation_crossings`, `tessellation_rendered`, `tessellation_sweeps`, `topology_classes`, `two_plane_usages`, `unmatched_varyings`, `vertex_attachment_reads`, `vertex_attribute_strides`, `vertex_constant_step`, `vertex_fetch_reach`, `vertex_formats`, `vertex_step_rate`, `vertex_stride_binds`, `viewport_cuts`, `visibility`, `visibility_fetches`, `wide_int_attributes`, `wide_points`, `ycbcr_converted_targets`, `ycbcr_plane_targets` |
+-| `MTLRenderPipelineFunctionsDescriptor` `fragmentAdditionalBinaryFunctions` | missing | function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`) | `pipeline_functions` |
+-| `MTLRenderPipelineFunctionsDescriptor` `tileAdditionalBinaryFunctions` | missing | function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`) | `pipeline_functions` |
+-| `MTLRenderPipelineFunctionsDescriptor` `vertexAdditionalBinaryFunctions` | missing | function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`) | `pipeline_functions` |
++| `MTLRenderPipelineFunctionsDescriptor` `fragmentAdditionalBinaryFunctions` | missing | binary functions, dynamic libraries and function tables of tile functions | `pipeline_functions` |
++| `MTLRenderPipelineFunctionsDescriptor` `tileAdditionalBinaryFunctions` | missing | binary functions, dynamic libraries and function tables of tile functions | `pipeline_functions` |
++| `MTLRenderPipelineFunctionsDescriptor` `vertexAdditionalBinaryFunctions` | missing | binary functions, dynamic libraries and function tables of tile functions | `pipeline_functions` |
+ | `MTLRenderPipelineState` `device` | missing | a query or call metal2vulkan-runtime does not answer | `pipeline_facts`, `pipeline_handlers` |
+ | `MTLRenderPipelineState` `label` | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements) | `pipeline_facts`, `pipeline_handlers` |
+ | `MTLRenderPipelineState` `maxTotalThreadgroupsPerMeshGrid` | missing | mesh render pipelines; metal2vulkan-runtime makes none | `pipeline_limits` |
+@@ -10185,15 +10184,6 @@ A case whose difference from Metal is recorded rather than compared away. The le
+ | `visibility-counting-accumulate-revisit` | Metal's own refusal (Refusal::VisibilityResultOffsetTaken): Apple's page for setVisibilityResultMode(_:offset:) says "You can set a specific offset value only o… |
+ | `visibility-counting-revisit` | Metal's own refusal (Refusal::VisibilityResultOffsetTaken): Apple's page for setVisibilityResultMode(_:offset:) says "You can set a specific offset value only o… |
+ | `visibility-counting-revisit-after-disabled` | Metal's own refusal (Refusal::VisibilityResultOffsetTaken): Apple's page for setVisibilityResultMode(_:offset:) says "You can set a specific offset value only o… |
+-| `visible-tables-stage-fragment` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no visible function table). rt refuses it (a ren… |
+-| `visible-tables-stage-mesh` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no visible function table). rt refuses it (a ren… |
+-| `visible-tables-stage-object` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no visible function table). rt refuses it (a ren… |
+-| `visible-tables-stage-tile` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no visible function table). rt refuses it (a ren… |
+-| `visible-tables-stage-vertex` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no visible function table). rt refuses it (a ren… |
+-| `visible-tables-stage-vertex-and-fragment` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no visible function table). rt refuses it (a ren… |
+-| `xr-blend-bgr10xr-srgb-add` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatBGR10_XR_sRG… |
+-| `xr-blend-bgr10xr-srgb-one-zero` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatBGR10_XR_sRG… |
+-| `xr-blend-bgr10xr-srgb-premul` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatBGR10_XR_sRG… |
+ | `xr-blend-bgra10xr-srgb-add` | refused: no stream uses it yet (rt play-report census 11-19: 158 rt reports across the matrix streams, no render pipeline refused for framebuffer fetch). The tr… |
+ | `xr-blend-bgra10xr-srgb-add` | refused: no stream uses it yet (rt play-report census 11-19: 158 rt reports across the matrix streams, no render pipeline refused for framebuffer fetch). The tr… |
+ | `xr-blend-bgra10xr-srgb-add` | refused: no stream uses it yet (rt play-report census 11-19: 158 rt reports across the matrix streams, no render pipeline refused for framebuffer fetch). The tr… |
+diff --git a/docs/REFUSALS.md b/docs/REFUSALS.md
+index 367c77433641459ddf7dcfe7042abcf066d42fe2..ac64677ee4a2b82b3ba4965b6550ce79c4790f6e 100644
+--- a/docs/REFUSALS.md
++++ b/docs/REFUSALS.md
+@@ -108,7 +108,7 @@ Columns:
+ | `VertexAmplification` | Vertex amplification | devices short of a Vulkan feature the site names; devices without VkFeature::Multiview; devices without VkFeature::MultiviewTessellationShader; every device (not implemented) | `ours` | 4: `crates/metal2vulkan/src/lower/stage_io/plan.rs (index_store)`, `crates/metal2vulkan/src/lower/tessellation/mod.rs (select_param)` (+2) | `rare`: vertex amplification |
+ | `LayeredRendering` | Layered rendering (`render_target_array_index`, `viewport_array_index`) | devices short of a Vulkan feature the site names; devices without VkFeature::ShaderOutputLayer; devices without VkFeature::ShaderOutputViewportIndex | `device` | 3: `crates/metal2vulkan/src/lower/mesh/mod.rs (target_index, 2 sites)`, `crates/metal2vulkan/src/lower/stage_io/plan.rs (index_store)` | `rare`: layered rendering on a device without its features |
+ | `ClipDistance` | Clip or cull distances | devices without VkFeature::ShaderClipDistance; devices without VkLimit::MaxClipDistances | `device` | 2: `crates/metal2vulkan/src/lower/mesh/mod.rs (select, 2 sites)` | `rare`: clip distances on a device without them |
+-| `DualSourceBlending` | Dual-source blending | devices without VkFeature::DualSrcBlend; devices without VkLimit::MaxFragmentDualSrcAttachments | `device` | 5: `crates/metal2vulkan-runtime/src/render.rs (bare_dual_source_is_specific_to_the_extended_range_unorm_formats)`, `crates/metal2vulkan/src/metal/state.rs (blend_factor)` (+3) | `rare`: dual-source blending on a device without it |
++| `DualSourceBlending` | Dual-source blending | devices short of a device limit the site names; devices without VkFeature::DualSrcBlend; devices without VkLimit::MaxFragmentDualSrcAttachments | `device` | 6: `crates/metal2vulkan-runtime/src/render.rs (bare_dual_source_is_specific_to_the_extended_range_unorm_formats, 2 sites)`, `crates/metal2vulkan/src/metal/state.rs (blend_factor)` (+3) | `rare`: dual-source blending on a device without it |
+ | `Barycentrics` | Barycentric coordinates | devices without VkFeature::FragmentShaderBarycentric | `device` | 2: `crates/metal2vulkan/src/device/metal.rs (unsupported_features)`, `crates/metal2vulkan/src/lower/stage_io/plan.rs (param)` | `rare`: barycentric coordinates |
+ | `StencilExport` | Stencil export | devices without VkExtension::ExtShaderStencilExport | `device` | 1: `crates/metal2vulkan/src/lower/stage_io/plan.rs (stencil_export_refused)` | `rare`: stencil from the shader |
+ | `SampleRateShading` | Per-sample shading | devices without VkFeature::SampleRateShading; devices without a capability the site computes (`needs`); every device (not implemented) | `ours` | 3: `crates/metal2vulkan/src/pipeline/link/graphics.rs (sample_invocations, 3 sites)` | `rare`: per-sample shading |
+@@ -172,7 +172,7 @@ Columns:
+ | `OutputBlocks` | Structurizer output blocks, `4(n+e)+1024` | every device (a deterministic cap) | `ours` | 4: `crates/metal2vulkan/src/structurize/irreducible.rs (round)`, `crates/metal2vulkan/src/structurize/mod.rs (structure_loops)` (+2) | `rare`: very large control flow |
+ | `IrreducibleDepth` | Irreducible nesting depth | every device (a deterministic cap) | `ours` | 4: `crates/metal2vulkan-air/src/graph/loops.rs (compute_in)`, `crates/metal2vulkan/src/structurize/structurizer_properties/mod.rs (check_within_depth)` (+1) | `none`: deeply nested irreducible loops |
+ | `SpirvWords` | Emitted SPIR-V words | every device (a deterministic cap) | `ours` | 1: `crates/metal2vulkan/src/pipeline/compile.rs (lower_bounded)` | `rare`: very large output modules |
+-| `WorkUnits` | Deterministic work units of one attempt | every device (a deterministic cap) | `ours` | 3: `crates/metal2vulkan-air/src/budget/mod.rs (counted)`, `crates/metal2vulkan/src/lower/arith/aggregate.rs (member)` (+1) | `rare`: very large shaders |
++| `WorkUnits` | Deterministic work units of one attempt | every device (a deterministic cap) | `ours` | 4: `crates/metal2vulkan-air/src/budget/mod.rs (counted)`, `crates/metal2vulkan/src/lower/arith/aggregate.rs (member)` (+2) | `rare`: very large shaders |
+ | `LedgerBytes` | Ledger bytes of one attempt | every device (a deterministic cap) | `ours` | 9: `crates/metal2vulkan-air/src/bitstream/mod.rs (count)`, `crates/metal2vulkan-air/src/budget/mod.rs (charge)` (+5) | `rare`: very large shaders |
+ | `TypeCount` | Types in the bitcode type table | every device (a deterministic cap) | `ours` | 3: `crates/metal2vulkan-air/src/bitcode/types.rs (decode)`, `crates/metal2vulkan-air/src/bitcode/types.rs (id)` (+1) | `none`: a type table past the cap |
+ | `MetadataNodes` | Metadata nodes | every device (a deterministic cap) | `ours` | 6: `crates/metal2vulkan-air/src/bitcode/function.rs (metadata)`, `crates/metal2vulkan-air/src/bitcode/metadata.rs (keep_old_values, 3 sites)` (+2) | `none`: metadata past the cap |
+@@ -360,11 +360,11 @@ Columns:
+ | `NoStageInRegion` | A dispatch of a kernel that reads the stage-in region (`[[grid_origin]]`, `[[grid_size]]`, a `[[stage_in]]` attribute of a thread-position step)... | every device (a public call's own check of its arguments) | `ours`: no replay stream dispatches such a kernel without setting a region | 1: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)` | `-` |
+ | `IndirectPrivateArena` | `dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:` of a kernel whose private memory lives in the runtime's... | every device (a public call's own check of its arguments) | `ours`: no replay stream dispatches such a kernel indirectly | 1: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)` | `-` |
+ | `TextureBufferSwizzle` | A texture buffer (`MTLTextureTypeTextureBuffer`) made with a swizzle (`Buffer::new_texture`), or a view of one made with one... | every device (a public call's own check of its arguments) | `ours`: a texel buffer view has no component mapping, and a texture buffer's resource ID carries no swizzle to the shader | 1: `crates/metal2vulkan-runtime/src/texture.rs (texel_swizzle)` | `-` |
+-| `TextureFormat` | A texture of a pixel format the runtime makes no image of on this device for the descriptor's usage, `cause` naming the step that answered no | every device (a public call's own check of its arguments) | `ours`: the device's format query, or the identity domains' shaders read every texture through its view alone | 10: `crates/metal2vulkan-runtime/src/texture.rs (attachment_view)`, `crates/metal2vulkan-runtime/src/texture.rs (check_float_handles)` (+8) | `-` |
++| `TextureFormat` | A texture of a pixel format the runtime makes no image of on this device for the descriptor's usage, `cause` naming the step that answered no | every device (a public call's own check of its arguments) | `ours`: the device's format query, or the identity domains' shaders read every texture through its view alone | 11: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)`, `crates/metal2vulkan-runtime/src/texture.rs (attachment_view)` (+9) | `-` |
+ | `ChromaPairsUse` | A texture of `GBGR422` or `BGRG422` asked for a use the runtime does not build, `cause` naming it | every device (a public call's own check of its arguments) | `ours`: Metal's render pipelines refuse the formats as colour attachments, and the runtime builds reads, samples, gathers and copies of them, but for a copy of rows closer than the region's, `ChromaPairsGap::CloseRows` | 4: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`, `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)` (+2) | `-` |
+ | `TwoPlaneUse` | A texture of a format Metal holds in two planes (`YCBCR10_420_2P`, `RGB10A8_2P_XR10`), whose second plane is its element of set 2, asked for a use... | every device (a public call's own check of its arguments) | `ours`: the runtime builds the reads the functions it lowers make, and a copy at a layout of 2-byte texels that the color words do not fill, `TwoPlaneGap::TexelPitch`, is not built | 4: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`, `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)` (+2) | `-` |
+ | `YCbCrPlanes` | A texture of a two-plane YCbCr format held as its planes (`Buffer::new_ycbcr_texture`) asked for a use the runtime does not build, `cause` naming it | every device (a public call's own check of its arguments) | `ours`: the runtime builds the texture's reads and samples through its slots and handles, and the render passes of those five formats, a converted texture's where the device's linear tiling of its planes' formats keeps the store's storage and a 4:2:0 one's of an even width and height, and nothing else of it | 5: `crates/metal2vulkan-runtime/src/pass.rs (check)`, `crates/metal2vulkan-runtime/src/texture.rs (new_ycbcr_texture)` (+3) | `-` |
+-| `MipmapFilter` | `BlitCommandEncoder::generate_mipmaps` of a texture whose image the device's blits do not filter | every device (a public call's own check of its arguments) | `ours`: the device's format query; the levels are the device's blit chain alone | 2: `crates/metal2vulkan-runtime/src/blit.rs (generate_mipmaps)`, `crates/metal2vulkan-runtime/src/texture.rs (tiled_levels)` | `-` |
++| `MipmapFilter` | `BlitCommandEncoder::generate_mipmaps` of a texture whose image the device's blits do not filter | every device (a public call's own check of its arguments) | `ours`: the device's format query; the levels are the device's blit chain alone | 3: `crates/metal2vulkan-runtime/src/blit.rs (generate_mipmaps)`, `crates/metal2vulkan-runtime/src/blit/mips.rs (generate_extended_mipmaps)` (+1) | `-` |
+ | `TextureBytes` | `Texture::replace_region`, `Texture::get_bytes` or a blit copy between a buffer and a texture (`BlitCommandEncoder::copy_from_buffer`) of bytes... | every device (a public call's own check of its arguments) | `ours`: no copy between such an image and bytes is built | 5: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`, `crates/metal2vulkan-runtime/src/blit.rs (with_option)` (+3) | `-` |
+ | `TextureCopy` | `BlitCommandEncoder::copy_from_texture` that the floor's `vkCmdCopyImage` does not make | every device (a public call's own check of its arguments) | `ours`: Vulkan 1.3 copies none of these with one command; each is built when a replay stream makes one | 1: `crates/metal2vulkan-runtime/src/blit.rs (texture_copy)` | `-` |
+ | `OverlappingCopy` | A blit copy whose source and destination share memory where no copy command orders it as from the source before the copy, which Metal leaves... | every device (a public call's own check of its arguments) | `ours`: no copy command reads bytes it writes, `VUID-vkCmdCopyImage-pRegions-00124` and its twins, and the device's layout of two heap textures leaves no cut; rows of two pitches that cross are built, in an order of rows from where they cross, when a replay stream or a walk counts one; the whole level between two heap textures is built through an image of the runtime's, counted, when a guest's run counts one | 2: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`, `crates/metal2vulkan-runtime/src/blit.rs (copy_from_texture)` | `-` |
+@@ -381,7 +381,7 @@ Columns:
+ | `BicubicTexels` | A dispatch or a draw whose function samples texture slot `slot` through a constexpr sampler with Metal's bicubic filter (`filter::bicubic`), where... | every device (a public call's own check of its arguments) | `ours`: each refused format's treatment is built when a guest binds one | 2: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)`, `crates/metal2vulkan-runtime/src/render_encoder.rs (find)` | `-` |
+ | `TextureView` | `Texture::new_texture_view` of a kind Metal makes and the runtime does not build | every device (a public call's own check of its arguments) | `ours`: the replay streams' views that compute binds are same-format views of every slice, 2D views of one slice of a 2D array, and level subranges, swizzled or not; each other kind is built when a replay stream binds one | 2: `crates/metal2vulkan-runtime/src/texture.rs (texel_view)`, `crates/metal2vulkan-runtime/src/texture.rs (view)` | `-` |
+ | `RenderPass` | A render pass of something the runtime does not build yet (`CommandBuffer::render_command_encoder`) | every device (a public call's own check of its arguments) | `ours`: the replay streams' passes render into one to two color attachments and a stencil or a depth attachment, each a level of a 2D texture of one sample, with no resolve and a clear depth of 1, none naming two textures for its depth and stencil; each other kind is built when a replay stream makes one; `DepthStencilViews` and `ClearDepth` are what Vulkan's rendering under the floor takes no form of | 10: `crates/metal2vulkan-runtime/src/pass.rs (check)`, `crates/metal2vulkan-runtime/src/pass.rs (ops)` (+8) | `-` |
+-| `Draw` | A draw or render encoder state the runtime does not build yet (`RenderCommandEncoder`) | every device (a public call's own check of its arguments) | `ours`: the replay streams draw lines and triangles through one viewport Vulkan's is, with pipeline states of their pass's formats, filled and clipped; each other kind is built when a replay stream draws one), and device for [`DrawKind::DividedBaseInstance`] (a device that does not report `supportsNonZeroFirstInstance` | 13: `crates/metal2vulkan-runtime/src/mesh_draw.rs (of)`, `crates/metal2vulkan-runtime/src/render.rs (folded)` (+10) | `-` |
++| `Draw` | A draw or render encoder state the runtime does not build yet (`RenderCommandEncoder`) | every device (a public call's own check of its arguments) | `ours`: the replay streams draw lines and triangles through one viewport Vulkan's is, with pipeline states of their pass's formats, filled and clipped; each other kind is built when a replay stream draws one), and device for [`DrawKind::DividedBaseInstance`] (a device that does not report `supportsNonZeroFirstInstance` | 18: `crates/metal2vulkan-runtime/src/mesh_draw.rs (of)`, `crates/metal2vulkan-runtime/src/render.rs (finish_draw_form)` (+15) | `-` |
+ | `StageSize` | A pipeline the device does not make for its heaviest stage's weight, for what `cause` names | at the device's limit | `device`: on the Iris Xe of RPL-P, ANV, Mesa 26.2.6, the consumer's helper compiles of entry weights 186,065 to 424,132 passed its 3 GiB cap; a driver whose helper's compile met its cap or time, or that keeps no pipeline cache data, gives no data to make the pipeline from | 3: `crates/metal2vulkan-runtime/src/pipeline.rs (past_stage_bound)`, `crates/metal2vulkan-runtime/src/render.rs (compiled)` (+1) | `-` |
+ 
+ ## Appendix: every site
+@@ -444,7 +444,7 @@ Each refusal's sites, with the function that builds it.
+ - `feature::VertexAmplification`: `crates/metal2vulkan/src/lower/stage_io/plan.rs (index_store)`; `crates/metal2vulkan/src/lower/tessellation/mod.rs (select_param)`; `crates/metal2vulkan/src/pipeline/link/graphics.rs (vertex_amplification)`; `crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs (control_plan)`
+ - `feature::LayeredRendering`: `crates/metal2vulkan/src/lower/mesh/mod.rs (target_index, 2 sites)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (index_store)`
+ - `feature::ClipDistance`: `crates/metal2vulkan/src/lower/mesh/mod.rs (select, 2 sites)`
+-- `feature::DualSourceBlending`: `crates/metal2vulkan-runtime/src/render.rs (bare_dual_source_is_specific_to_the_extended_range_unorm_formats)`; `crates/metal2vulkan/src/metal/state.rs (blend_factor)`; `crates/metal2vulkan/src/pipeline/extended_blend.rs (extended_blend_with)`; `crates/metal2vulkan/src/pipeline/link/graphics.rs (check_outputs)`; `crates/metal2vulkan/src/pipeline/rotated_blend.rs (rotated_blend)`
++- `feature::DualSourceBlending`: `crates/metal2vulkan-runtime/src/render.rs (bare_dual_source_is_specific_to_the_extended_range_unorm_formats, 2 sites)`; `crates/metal2vulkan/src/metal/state.rs (blend_factor)`; `crates/metal2vulkan/src/pipeline/extended_blend.rs (extended_blend_with)`; `crates/metal2vulkan/src/pipeline/link/graphics.rs (check_outputs)`; `crates/metal2vulkan/src/pipeline/rotated_blend.rs (rotated_blend)`
+ - `feature::Barycentrics`: `crates/metal2vulkan/src/device/metal.rs (unsupported_features)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (param)`
+ - `feature::StencilExport`: `crates/metal2vulkan/src/lower/stage_io/plan.rs (stencil_export_refused)`
+ - `feature::SampleRateShading`: `crates/metal2vulkan/src/pipeline/link/graphics.rs (sample_invocations, 3 sites)`
+@@ -503,7 +503,7 @@ Each refusal's sites, with the function that builds it.
+ - `limit::OutputBlocks`: `crates/metal2vulkan/src/structurize/irreducible.rs (round)`; `crates/metal2vulkan/src/structurize/mod.rs (structure_loops)`; `crates/metal2vulkan/src/structurize/structurizer_properties/mod.rs (output_cap_is_checked_before_allocating)`; `crates/metal2vulkan/src/structurize/structurizer_properties/trees.rs (the_output_cap_is_checked_before_emission)`
+ - `limit::IrreducibleDepth`: `crates/metal2vulkan-air/src/graph/loops.rs (compute_in)`; `crates/metal2vulkan/src/structurize/structurizer_properties/mod.rs (check_within_depth)`; `crates/metal2vulkan/src/structurize/structurizer_properties/mod.rs (irreducible_nesting_beyond_the_cap_is_refused, 2 sites)`
+ - `limit::SpirvWords`: `crates/metal2vulkan/src/pipeline/compile.rs (lower_bounded)`
+-- `limit::WorkUnits`: `crates/metal2vulkan-air/src/budget/mod.rs (counted)`; `crates/metal2vulkan/src/lower/arith/aggregate.rs (member)`; `crates/metal2vulkan/src/lower/arith/aggregate.rs (pointer_member)`
++- `limit::WorkUnits`: `crates/metal2vulkan-air/src/budget/mod.rs (counted)`; `crates/metal2vulkan/src/lower/arith/aggregate.rs (member)`; `crates/metal2vulkan/src/lower/arith/aggregate.rs (one_address)`; `crates/metal2vulkan/src/lower/arith/aggregate.rs (reaching)`
+ - `limit::LedgerBytes`: `crates/metal2vulkan-air/src/bitstream/mod.rs (count)`; `crates/metal2vulkan-air/src/budget/mod.rs (charge)`; `crates/metal2vulkan-air/src/budget/mod.rs (grow, 2 sites)`; `crates/metal2vulkan-air/src/budget/mod.rs (reserve)`; `crates/metal2vulkan-air/src/budget/mod.rs (reserve_exact, 2 sites)`; `crates/metal2vulkan-air/src/graph/mod.rs (grow)`; `crates/metal2vulkan/src/spirv/verify/mod.rs (with_capacity)`
+ - `limit::TypeCount`: `crates/metal2vulkan-air/src/bitcode/types.rs (decode)`; `crates/metal2vulkan-air/src/bitcode/types.rs (id)`; `crates/metal2vulkan-air/src/ir/types.rs (intern)`
+ - `limit::MetadataNodes`: `crates/metal2vulkan-air/src/bitcode/function.rs (metadata)`; `crates/metal2vulkan-air/src/bitcode/metadata.rs (keep_old_values, 3 sites)`; `crates/metal2vulkan-air/src/bitcode/metadata.rs (push)`; `crates/metal2vulkan-air/src/bitcode/metadata.rs (strings)`
+@@ -661,11 +661,11 @@ Each refusal's sites, with the function that builds it.
+ - `rt:Gap::NoStageInRegion`: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)`
+ - `rt:Gap::IndirectPrivateArena`: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)`
+ - `rt:Gap::TextureBufferSwizzle`: `crates/metal2vulkan-runtime/src/texture.rs (texel_swizzle)`
+-- `rt:Gap::TextureFormat`: `crates/metal2vulkan-runtime/src/texture.rs (attachment_view)`; `crates/metal2vulkan-runtime/src/texture.rs (check_float_handles)`; `crates/metal2vulkan-runtime/src/texture.rs (conversion_gap)`; `crates/metal2vulkan-runtime/src/texture.rs (form)`; `crates/metal2vulkan-runtime/src/texture.rs (new_ycbcr_texture)`; `crates/metal2vulkan-runtime/src/texture.rs (plane_plan)`; `crates/metal2vulkan-runtime/src/texture.rs (planned)`; `crates/metal2vulkan-runtime/src/texture.rs (second_plane)`; `crates/metal2vulkan-runtime/src/texture.rs (texel_form)`; `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)`
++- `rt:Gap::TextureFormat`: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)`; `crates/metal2vulkan-runtime/src/texture.rs (attachment_view)`; `crates/metal2vulkan-runtime/src/texture.rs (check_float_handles)`; `crates/metal2vulkan-runtime/src/texture.rs (conversion_gap)`; `crates/metal2vulkan-runtime/src/texture.rs (form)`; `crates/metal2vulkan-runtime/src/texture.rs (new_ycbcr_texture)`; `crates/metal2vulkan-runtime/src/texture.rs (plane_plan)`; `crates/metal2vulkan-runtime/src/texture.rs (planned)`; `crates/metal2vulkan-runtime/src/texture.rs (second_plane)`; `crates/metal2vulkan-runtime/src/texture.rs (texel_form)`; `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)`
+ - `rt:Gap::ChromaPairsUse`: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`; `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (bind_content)`; `crates/metal2vulkan-runtime/src/texture.rs (chroma_pairs_use)`
+ - `rt:Gap::TwoPlaneUse`: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`; `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (bind_content)`; `crates/metal2vulkan-runtime/src/texture.rs (plane_read)`
+ - `rt:Gap::YCbCrPlanes`: `crates/metal2vulkan-runtime/src/pass.rs (check)`; `crates/metal2vulkan-runtime/src/texture.rs (new_ycbcr_texture)`; `crates/metal2vulkan-runtime/src/texture.rs (view)`; `crates/metal2vulkan-runtime/src/texture.rs (ycbcr_floats)`; `crates/metal2vulkan-runtime/src/texture.rs (ycbcr_store_run)`
+-- `rt:Gap::MipmapFilter`: `crates/metal2vulkan-runtime/src/blit.rs (generate_mipmaps)`; `crates/metal2vulkan-runtime/src/texture.rs (tiled_levels)`
++- `rt:Gap::MipmapFilter`: `crates/metal2vulkan-runtime/src/blit.rs (generate_mipmaps)`; `crates/metal2vulkan-runtime/src/blit/mips.rs (generate_extended_mipmaps)`; `crates/metal2vulkan-runtime/src/texture.rs (tiled_levels)`
+ - `rt:Gap::TextureBytes`: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`; `crates/metal2vulkan-runtime/src/blit.rs (with_option)`; `crates/metal2vulkan-runtime/src/blit/samples.rs (aspect)`; `crates/metal2vulkan-runtime/src/blit/samples.rs (check)`; `crates/metal2vulkan-runtime/src/texture.rs (copy)`
+ - `rt:Gap::TextureCopy`: `crates/metal2vulkan-runtime/src/blit.rs (texture_copy)`
+ - `rt:Gap::OverlappingCopy`: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`; `crates/metal2vulkan-runtime/src/blit.rs (copy_from_texture)`
+@@ -682,6 +682,6 @@ Each refusal's sites, with the function that builds it.
+ - `rt:Gap::BicubicTexels`: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (find)`
+ - `rt:Gap::TextureView`: `crates/metal2vulkan-runtime/src/texture.rs (texel_view)`; `crates/metal2vulkan-runtime/src/texture.rs (view)`
+ - `rt:Gap::RenderPass`: `crates/metal2vulkan-runtime/src/pass.rs (check)`; `crates/metal2vulkan-runtime/src/pass.rs (ops)`; `crates/metal2vulkan-runtime/src/pass.rs (planes)`; `crates/metal2vulkan-runtime/src/pass.rs (resolve)`; `crates/metal2vulkan-runtime/src/positions.rs (locations)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (later_store)`; `crates/metal2vulkan-runtime/src/texture.rs (attachment)`; `crates/metal2vulkan-runtime/src/texture.rs (attachment_view)`; `crates/metal2vulkan-runtime/src/texture.rs (resolve_attachment)`; `crates/metal2vulkan-runtime/src/texture.rs (stand_in)`
+-- `rt:Gap::Draw`: `crates/metal2vulkan-runtime/src/mesh_draw.rs (of)`; `crates/metal2vulkan-runtime/src/render.rs (folded)`; `crates/metal2vulkan-runtime/src/render.rs (for_pass)`; `crates/metal2vulkan-runtime/src/render.rs (pipeline, 2 sites)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (attachment_read)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (attachment_reads)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (checked)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_part)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (find)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_scissor_rects)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_triangle_fill_mode)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_viewports)`
++- `rt:Gap::Draw`: `crates/metal2vulkan-runtime/src/mesh_draw.rs (of)`; `crates/metal2vulkan-runtime/src/render.rs (finish_draw_form)`; `crates/metal2vulkan-runtime/src/render.rs (folded)`; `crates/metal2vulkan-runtime/src/render.rs (for_colors)`; `crates/metal2vulkan-runtime/src/render.rs (for_pass)`; `crates/metal2vulkan-runtime/src/render.rs (pipeline, 2 sites)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (attachment_read)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (attachment_reads)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (bind_content)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (checked)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_part)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (find)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_scissor_rects)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_triangle_fill_mode)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_vertex_amplification_count)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_viewports)`; `crates/metal2vulkan-runtime/src/render_encoder/tile.rs (dispatch_tiles)`
+ - `rt:Gap::StageSize`: `crates/metal2vulkan-runtime/src/pipeline.rs (past_stage_bound)`; `crates/metal2vulkan-runtime/src/render.rs (compiled)`; `crates/metal2vulkan-runtime/src/stage.rs (gap)`
+ 

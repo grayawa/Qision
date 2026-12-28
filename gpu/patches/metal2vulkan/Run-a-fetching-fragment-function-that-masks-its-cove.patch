@@ -1,0 +1,870 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:56:57 +0800
+Subject: [PATCH] Run a fetching fragment function that masks its coverage once
+ per sample
+
+visionOS's layer material (fsCALayer in CoreRE's library) reads its color
+attachment and [[sample_mask]] in passes of four samples. Metal runs it once
+per covered sample and hands every run the pixel's whole coverage, which no
+Vulkan invocation under sample shading sees, so its pipelines were refused as
+PixelCoverageAtSampleRate.
+
+It uses the coverage only to mask its [[sample_mask]] output. A sample is kept
+by its own run's bit of that output, so where each bit of the output comes
+from the same bit of the coverage and nothing else reads the coverage, the one
+bit Vulkan hands each invocation is enough. Prove that over the canonical body
+(bitwise operations, the arms of select and phi, members of aggregates) and
+keep such a function under sample shading (CoverageLoop::OwnSample). Any other
+use of the coverage stays refused.
+
+This is exact, not an approximation: an Apple M6 under macOS 27.2.1 gives each
+of the 256 samples of the new runtime test's draw the value the test expects,
+in pixels that hold two colours included.
+
+Bump SEMANTICS_VERSION to 2495 to retire the cached refusals.
+
+Upstream-Status: Pending
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   3 +
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   2 +
+ .../src/tests/own_coverage.rs                 | 329 ++++++++++++++++++
+ crates/metal2vulkan/src/cache/codec.rs        |   2 +-
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ crates/metal2vulkan/src/error/mod.rs          |   4 +-
+ .../src/lower/fragment/coverage.rs            | 115 +++++-
+ .../src/pipeline/link/graphics.rs             |   6 +-
+ crates/metal2vulkan/src/pipeline/stage_io.rs  |   5 +
+ .../src/tests/engine_coverage_loop.rs         | 188 +++++++++-
+ docs/API.md                                   |   7 +-
+ 11 files changed, 656 insertions(+), 7 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/own_coverage.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index a6efcb56cb59f556e5a420ce5ef4cbdc526d322e..2ed99e14e2bccfc9f8dcce2faa1c3b71e269d6ae 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -464,6 +464,9 @@ labels! {
+     ExportSubmits = "export_submits",
+     ExportedOvers = "exported_overs",
+     ExtendedRangeArgumentBuffer = "extended_range_argument_buffer",
++    OwnCoverage = "own_coverage",
++    PaddedPhotoPlanes = "padded_photo_planes",
++    PaddedPhotoHeap = "padded_photo_heap",
+     ExtendedRangeKernels = "extended_range_kernels",
+     ExtendedRangeMipmaps = "extended_range_mipmaps",
+     ExtendedRangeSrgbBlends = "extended_range_srgb_blends",
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index 247181f6582cac1445516801000c45a4b2e76d64..968a058a69f5a1bb193e05c025657c18b51e7780 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -169,6 +169,8 @@ mod over_aliases;
+ mod over_attachment_backs;
+ mod over_causes;
+ mod over_reads;
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod own_coverage;
+ mod pass;
+ mod pass_counts;
+ mod patch;
+diff --git a/crates/metal2vulkan-runtime/src/tests/own_coverage.rs b/crates/metal2vulkan-runtime/src/tests/own_coverage.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..47ebb2dd80d3cba440ca1adb31a01cfe4c215063
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/own_coverage.rs
+@@ -0,0 +1,329 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! A fragment function that reads its color attachment and `[[sample_mask]]` in a pass of four
++//! samples, on every device of the cfg's kind (`metal2vulkan`'s `lower::fragment::coverage`,
++//! `CoverageLoop::OwnSample`), the shape of visionOS's layer material: `own_bits` blends over the
++//! color it reads and keeps `pattern & coverage`, discarding some pixels. It is drawn over two
++//! colors that meet inside pixels it covers, so each sample tells whether its own color was read
++//! and its own bit kept.
++//!
++//! The model is Metal's own answer: an Apple M6 under macOS 27.2.1 gives every one of the 256
++//! samples of this draw the model's value. `own_count`, which stores the coverage as a color, reads
++//! the pixel's whole coverage there, which no invocation under sample shading has: its state is
++//! refused, naming `PixelCoverageAtSampleRate`.
++//!
++//! `llvm-as` assembles the functions; without it the test skips visibly.
++
++use crate::tests::command::on_device::each_device;
++use crate::tests::draw::on_device::{floats, run, state, Buffers};
++use crate::tests::labels::Label;
++use crate::{
++    ClearColor, ColorAttachmentDescriptor, ComputePipelineDescriptor, CullMode, DispatchType,
++    Error, FunctionDescriptor, IndexClass, Library, LoadAction, PixelFormat, PrimitiveType,
++    RenderPassDescriptor, RenderPipelineDescriptor, StageSource, StorageMode, StoreAction,
++    TextureDescriptor, TextureType, TextureUsage,
++};
++use metal2vulkan::error::{Feature, Needs};
++use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
++
++/// The target's side in pixels, and its samples.
++const SIDE: u32 = 8;
++const SAMPLES: u32 = 4;
++
++/// Metal's and Vulkan's standard places of four samples in a pixel.
++const PLACES: [[f32; 2]; 4] = [
++    [0.375, 0.125],
++    [0.875, 0.375],
++    [0.125, 0.625],
++    [0.625, 0.875],
++];
++
++/// The two triangles in pixels: `own_under`'s, and the fetching function's over it. No edge
++/// passes through a sample.
++const UNDER: [[f32; 2]; 3] = [[-1.0, -3.3], [9.7, 4.1], [-2.0, 14.0]];
++const OVER: [[f32; 2]; 3] = [[1.3, -0.7], [12.0, 5.2], [0.4, 9.6]];
++
++/// The colors the target holds before the fetching draw: cleared, and under `own_under`.
++const CLEAR: [f32; 4] = [2.0, 2.0, 2.0, 0.0];
++const BELOW: [f32; 4] = [4.0, 8.0, 16.0, 1.0];
++
++/// From MSL, by Metal 32023.928 without fast math:
++///
++/// ```text
++/// fragment O own_bits(float4 position [[position]], float4 before [[color(0)]],
++///                     uint covered [[sample_mask]])
++/// {
++///     uint2 p = uint2(position.xy);
++///     uint keep = p.x * 5u + p.y * 3u;
++///     if ((p.x ^ p.y) == 7u) discard_fragment();
++///     O o;
++///     o.color = float4(float(p.x), float(p.y), 32.0f, 1.0f) + before * 0.5f;
++///     o.mask = keep & covered;
++///     return o;
++/// }
++/// ```
++const FUNCTIONS: &str = r#"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++define <{ <4 x float> }> @own_vertex(i32 noundef %0, ptr addrspace(2) noundef readonly "air-buffer-no-alias" %1) {
++  %3 = zext i32 %0 to i64
++  %4 = getelementptr inbounds <2 x float>, ptr addrspace(2) %1, i64 %3
++  %5 = load <2 x float>, ptr addrspace(2) %4, align 8
++  %6 = shufflevector <2 x float> %5, <2 x float> poison, <4 x i32> <i32 0, i32 1, i32 poison, i32 poison>
++  %7 = shufflevector <4 x float> %6, <4 x float> <float poison, float poison, float 0.000000e+00, float 1.000000e+00>, <4 x i32> <i32 0, i32 1, i32 6, i32 7>
++  %8 = insertvalue <{ <4 x float> }> undef, <4 x float> %7, 0
++  ret <{ <4 x float> }> %8
++}
++
++define <4 x float> @own_under() {
++  ret <4 x float> <float 4.000000e+00, float 8.000000e+00, float 1.600000e+01, float 1.000000e+00>
++}
++
++define <{ <4 x float>, i32 }> @own_bits(<4 x float> noundef %0, <4 x float> noundef %1, i32 noundef %2) {
++  %4 = shufflevector <4 x float> %0, <4 x float> poison, <2 x i32> <i32 0, i32 1>
++  %5 = tail call <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float> %4)
++  %6 = extractelement <2 x i32> %5, i64 0
++  %7 = extractelement <2 x i32> %5, i64 1
++  %8 = xor i32 %6, %7
++  %9 = icmp eq i32 %8, 7
++  br i1 %9, label %10, label %11
++
++10:
++  tail call void @air.discard_fragment()
++  br label %11
++
++11:
++  %12 = mul i32 %6, 5
++  %13 = mul i32 %7, 3
++  %14 = add i32 %12, %13
++  %15 = tail call float @air.convert.f.f32.u.i32(i32 %6)
++  %16 = tail call float @air.convert.f.f32.u.i32(i32 %7)
++  %17 = insertelement <4 x float> <float poison, float poison, float 3.200000e+01, float 1.000000e+00>, float %15, i64 0
++  %18 = insertelement <4 x float> %17, float %16, i64 1
++  %19 = tail call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %1, <4 x float> splat (float 5.000000e-01), <4 x float> %18)
++  %20 = and i32 %14, %2
++  %21 = insertvalue <{ <4 x float>, i32 }> undef, <4 x float> %19, 0
++  %22 = insertvalue <{ <4 x float>, i32 }> %21, i32 %20, 1
++  ret <{ <4 x float>, i32 }> %22
++}
++
++define <4 x float> @own_count(<4 x float> noundef %0, i32 noundef %1) {
++  %3 = extractelement <4 x float> %0, i64 0
++  %4 = fadd float %3, 1.000000e+00
++  %5 = insertelement <4 x float> undef, float %4, i64 0
++  %6 = tail call float @air.convert.f.f32.u.i32(i32 %1)
++  %7 = insertelement <4 x float> %5, float %6, i64 1
++  %8 = shufflevector <4 x float> %7, <4 x float> %0, <4 x i32> <i32 0, i32 1, i32 6, i32 7>
++  ret <4 x float> %8
++}
++
++define void @own_read(ptr addrspace(1) readonly %0, ptr addrspace(1) noundef writeonly "air-buffer-no-alias" %1, <3 x i32> noundef %2) {
++  %4 = shufflevector <3 x i32> %2, <3 x i32> poison, <2 x i32> <i32 0, i32 1>
++  %5 = extractelement <3 x i32> %2, i64 2
++  %6 = tail call ptr addrspace(2) @air.get_read_sampler()
++  %7 = tail call { <4 x float>, i8 } @air.read_texture_2d_ms.v4f32(ptr addrspace(1) readonly %0, ptr addrspace(2) %6, <2 x i32> %4, i32 %5, i32 1)
++  %8 = extractvalue { <4 x float>, i8 } %7, 0
++  %9 = extractelement <3 x i32> %2, i64 1
++  %10 = shl i32 %9, 3
++  %11 = extractelement <3 x i32> %2, i64 0
++  %12 = add i32 %10, %11
++  %13 = shl i32 %12, 2
++  %14 = add i32 %13, %5
++  %15 = zext i32 %14 to i64
++  %16 = getelementptr inbounds <4 x float>, ptr addrspace(1) %1, i64 %15
++  store <4 x float> %8, ptr addrspace(1) %16, align 16
++  ret void
++}
++
++declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>) #0
++declare float @air.convert.f.f32.u.i32(i32) #0
++declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>) #0
++declare void @air.discard_fragment()
++declare ptr addrspace(2) @air.get_read_sampler() #0
++declare { <4 x float>, i8 } @air.read_texture_2d_ms.v4f32(ptr addrspace(1) readonly, ptr addrspace(2), <2 x i32>, i32, i32)
++
++attributes #0 = { nounwind willreturn memory(none) }
++
++!air.vertex = !{!0}
++!air.fragment = !{!6, !10, !18}
++!air.kernel = !{!22}
++!air.compile_options = !{!27, !28, !29}
++!air.version = !{!30}
++!air.language_version = !{!31}
++
++!0 = !{ptr @own_vertex, !1, !3}
++!1 = !{!2}
++!2 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
++!3 = !{!4, !5}
++!4 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"v"}
++!5 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"float2", !"air.arg_name", !"at"}
++!6 = !{ptr @own_under, !7, !9}
++!7 = !{!8}
++!8 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!9 = !{}
++!10 = !{ptr @own_bits, !11, !14}
++!11 = !{!12, !13}
++!12 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
++!13 = !{!"air.sample_mask", !"air.arg_type_name", !"uint", !"air.arg_name", !"mask"}
++!14 = !{!15, !16, !17}
++!15 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
++!16 = !{i32 1, !"air.render_target", i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"before"}
++!17 = !{i32 2, !"air.sample_mask_in", !"air.arg_type_name", !"uint", !"air.arg_name", !"covered"}
++!18 = !{ptr @own_count, !7, !19}
++!19 = !{!20, !21}
++!20 = !{i32 0, !"air.render_target", i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"before"}
++!21 = !{i32 1, !"air.sample_mask_in", !"air.arg_type_name", !"uint", !"air.arg_name", !"covered"}
++!22 = !{ptr @own_read, !9, !23}
++!23 = !{!24, !25, !26}
++!24 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d_ms<float, read>", !"air.arg_name", !"t"}
++!25 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
++!26 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"g"}
++!27 = !{!"air.compile.denorms_disable"}
++!28 = !{!"air.compile.fast_math_disable"}
++!29 = !{!"air.compile.framebuffer_fetch_enable"}
++!30 = !{i32 2, i32 8, i32 0}
++!31 = !{!"Metal", i32 3, i32 2, i32 0}
++"#;
++
++/// The samples of pixel `(x, y)` that `triangle` covers, a bit each.
++fn coverage(triangle: &[[f32; 2]; 3], x: u32, y: u32) -> u32 {
++    (PLACES.iter().enumerate())
++        .filter(|(_, place)| {
++            let p = [x as f32 + place[0], y as f32 + place[1]];
++            let sides = [0, 1, 2].map(|i| {
++                let (a, b) = (triangle[i], triangle[(i + 1) % 3]);
++                (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) > 0.0
++            });
++            sides == [true; 3] || sides == [false; 3]
++        })
++        .map(|(sample, _)| 1 << sample)
++        .sum()
++}
++
++/// `triangle`'s corners in clip space.
++fn corners(triangle: &[[f32; 2]; 3]) -> Vec<u8> {
++    let half = SIDE as f32 / 2.0;
++    let clip = triangle.map(|[x, y]| [x / half - 1.0, 1.0 - y / half]);
++    floats(clip.as_flattened())
++}
++
++#[test]
++fn every_device_keeps_each_sample_by_its_own_bit_of_the_coverage() {
++    let library = match llvm_assemble_text(FUNCTIONS) {
++        Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED: {why}");
++            return;
++        }
++        Err(error) => panic!("own_coverage: {error:?}"),
++    };
++    let function = |name| {
++        StageSource::Function(FunctionDescriptor::new(
++            library.function(name).expect("the function"),
++        ))
++    };
++    let descriptor = |fragment| {
++        let mut d = RenderPipelineDescriptor::new(function("own_vertex"));
++        d.fragment = Some(function(fragment));
++        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
++        d.raster_sample_count = SAMPLES;
++        d
++    };
++    each_device(Label::OwnCoverage, |name, _, device| {
++        let ok = |r: Result<(), Error>| r.unwrap_or_else(|e| panic!("{name}: {e}"));
++        // The whole coverage beside a read of the attachment is refused.
++        let counted = (device)
++            .new_render_pipeline_state(
++                &descriptor("own_count"),
++                crate::tests::no_constexpr_samplers,
++            )
++            .and_then(|state| state.finish_pipeline().map(|_| ()));
++        match counted {
++            Err(Error::Translation {
++                error: metal2vulkan::error::Error::Unsupported(u),
++                ..
++            }) => assert_eq!(
++                (u.feature, u.needs),
++                (Feature::PixelCoverageAtSampleRate, Needs::NotRepresentable),
++                "{name}"
++            ),
++            other => panic!("{name}: own_count: {other:?}"),
++        }
++        let under = state(name, &device, &descriptor("own_under"));
++        let over = state(name, &device, &descriptor("own_bits"));
++        (device.grant_indices(IndexClass::Texture, 1, 1))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++        let read = (device.new_compute_pipeline_state(
++            &ComputePipelineDescriptor::new(function("own_read")),
++            |samplers| Ok(vec![0; samplers.len()]),
++        ))
++        .unwrap_or_else(|error| panic!("{name}: {error}"));
++        let kind = TextureType::Type2DMultisample;
++        let mut td = TextureDescriptor::new(kind, PixelFormat::RGBA16Float, SIDE, SIDE);
++        td.sample_count = SAMPLES;
++        td.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
++        td.storage_mode = StorageMode::Private;
++        let target =
++            (device.new_texture(&td, Some(1))).unwrap_or_else(|error| panic!("{name}: {error}"));
++        let count = (SIDE * SIDE * SAMPLES) as usize;
++        let mut buffers = Buffers::sized(&device, 16 * count as u64);
++        let out = buffers.of(&device, &vec![0xff; 16 * count]);
++        let draws = [(&under, &UNDER), (&over, &OVER)]
++            .map(|(state, triangle)| (state, buffers.of(&device, &corners(triangle))));
++        let mut p = RenderPassDescriptor::default();
++        let color = &mut p.color_attachments[0];
++        color.texture = Some(target.clone());
++        color.load_action = LoadAction::Clear;
++        color.store_action = StoreAction::Store;
++        let [r, g, b, a] = CLEAR.map(f64::from);
++        color.clear_color = ClearColor::new(r, g, b, a);
++        let queue = device.new_command_queue(2).expect("a queue");
++        let command_buffer = queue.command_buffer().expect("a command buffer");
++        let mut encoder = (command_buffer.render_command_encoder(&p))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++        encoder.set_cull_mode(CullMode::None);
++        for (state, corners) in &draws {
++            ok(encoder.set_render_pipeline_state(state));
++            ok(encoder.set_vertex_buffer(Some(corners), 0, 0));
++            ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++        }
++        encoder.end_encoding();
++        let mut compute =
++            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
++        ok(compute.set_compute_pipeline_state(&read));
++        ok(compute.set_texture(Some(&target), 0));
++        ok(compute.set_buffer(Some(&out), 0, 0));
++        ok(compute.dispatch_threads([SIDE, SIDE, SAMPLES], [SIDE, SIDE, 1]));
++        compute.end_encoding();
++        run(name, &command_buffer);
++        let contents = out.contents().expect("a Shared buffer");
++        // SAFETY: the buffer holds four `float`s for each sample, which the finished dispatch
++        // wrote and whose writes reach the host.
++        let got =
++            unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<[f32; 4]>(), count) };
++        let (mut kept, mut mixed) = (0, 0);
++        for (i, got) in got.iter().enumerate() {
++            let i = i as u32;
++            let (x, y) = (i / SAMPLES % SIDE, i / SAMPLES / SIDE);
++            let bit = 1 << (i % SAMPLES);
++            let (below, covered) = (coverage(&UNDER, x, y), coverage(&OVER, x, y));
++            let before = if below & bit == 0 { CLEAR } else { BELOW };
++            mixed += u32::from(below & covered != 0 && below & covered != covered);
++            let mut want = before;
++            if (x * 5 + y * 3) & covered & bit != 0 && x ^ y != 7 {
++                let source = [x as f32, y as f32, 32.0, 1.0];
++                want = std::array::from_fn(|k| source[k] + before[k] * 0.5);
++                kept += 1;
++            }
++            assert_eq!(
++                *got,
++                want,
++                "{name}: pixel ({x}, {y}), sample {}",
++                i % SAMPLES
++            );
++        }
++        // The draw keeps some samples, and covers pixels that hold both colors.
++        assert_eq!((kept, mixed), (82, 3 * SAMPLES), "{name}");
++        println!("{name}: {count} samples as Metal's, {kept} of them written");
++    });
++}
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 09ddd0444de78b0b7eab6b5b95e5115275ed9f2e..dd4b728eb65695288e4886b2a7cc5450fdcb91c2 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -1174,7 +1174,7 @@ codec_enum! {
+     }
+     IoInterpolation { Flat, Smooth { sampling, perspective } }
+     IoSampling { Center, Centroid, Sample, Interpolant { center, centroid, sample } }
+-    CoverageLoop { NotNeeded, Looped, Unlooped, Refused(f0) }
++    CoverageLoop { NotNeeded, Looped, Unlooped, Refused(f0), OwnSample }
+     ChannelWrite {
+         Unorm { bits }, Snorm { bits, blended }, Srgb, FloatTowardZero { mantissa, signed }, Device,
+         FloatNearestEven { mantissa, signed }, BlendedNearestEven { mantissa, signed },
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index b66b2796d6174ecc1fe1087810edaee8fe477111..3ccdec2cb6bbfb00d7ee15ed707e221cf6a42371 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2510;
++pub const SEMANTICS_VERSION: u32 = 2511;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/error/mod.rs b/crates/metal2vulkan/src/error/mod.rs
+index 7a8aebe2a1c4cb7cc09f7b698b68058f5793b341..09303edbfc7b6390c8b10bf2795b49ff0a741ad5 100644
+--- a/crates/metal2vulkan/src/error/mod.rs
++++ b/crates/metal2vulkan/src/error/mod.rs
+@@ -837,7 +837,9 @@ pub enum Feature {
+     /// The pixel's coverage (`[[sample_mask]]` read) in a fragment function that runs once per
+     /// sample: Metal hands every invocation the whole pixel's coverage, while a Vulkan invocation
+     /// under sample shading sees only the bits of the samples it shades, and nothing gathers a
+-    /// pixel's sample invocations.
++    /// pixel's sample invocations. A function that reads the coverage only to mask its
++    /// `[[sample_mask]]` output bit by bit needs no more than its own bit and is lowered
++    /// (`CoverageLoop::OwnSample`).
+     PixelCoverageAtSampleRate,
+     /// Too many interface components or locations.
+     InterfaceComponents,
+diff --git a/crates/metal2vulkan/src/lower/fragment/coverage.rs b/crates/metal2vulkan/src/lower/fragment/coverage.rs
+index c3b2af36d3803940efb86ca0ddb17f6d55845016..36c7974014ad922bc1b502f60384f73c73addfaf 100644
+--- a/crates/metal2vulkan/src/lower/fragment/coverage.rs
++++ b/crates/metal2vulkan/src/lower/fragment/coverage.rs
+@@ -47,6 +47,18 @@
+ //! shading only its own sample's bit of the coverage, so no form runs each sample's pass in its
+ //! own invocation and reads the pixel's coverage.
+ //!
++//! **A function that reads its color attachment.** Metal also runs a function once per covered
++//! sample where it reads a color attachment, each run its own sample's color, and the translator
++//! runs one so where it blends an attachment itself (`fragment::fetch::plan_sample`). The loop does
++//! not fit it. But where each bit of its `[[sample_mask]]` output depends on the same bit of the
++//! coverage alone, and nothing else of the function on the coverage ([`own_bits`]), it needs no
++//! other sample's bit: a sample is kept by its own run's bit of that output, in Metal and in Vulkan,
++//! so it runs under sample shading with the one bit Vulkan hands it (`CoverageLoop::OwnSample`),
++//! exactly as Metal's (an Apple M6 under macOS 27.2.1: every sample of a draw that keeps
++//! `pattern & coverage` over two colors). That is a dither or a stencil masking its coverage, as
++//! visionOS's layer material does. Any other use of the coverage, a count or a comparison, is
++//! refused: `Unsupported{PixelCoverageAtSampleRate, NotRepresentable}`.
++//!
+ //! A function the loop does not fit is refused ([`CoverageLoopRefusal`]): by link in a pipeline of
+ //! more than one sample, from the reason its interface records (`StageIo::coverage_loop`), or,
+ //! compiled for a multisampled pipeline once its body showed the reason, by the compile layer.
+@@ -61,7 +73,7 @@
+ use crate::air::abi::{
+     Builtin, Interpolation as AirInterp, ParamRole, Sampling as AirSampling, Stage as AirStage,
+ };
+-use crate::air::ir::{ArgIdx, Body, Value};
++use crate::air::ir::{ArgIdx, BinOp as AirBinOp, Body, InstKind, Value};
+ use crate::device::requirements::VkFeature;
+ use crate::error::{Error, InternalError, InternalKind};
+ use crate::lower::arith::legal::form_on;
+@@ -76,6 +88,7 @@ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::{FuncId, GlobalId};
+ use crate::spirv::ir::{BinOp, ConstBits, Constant, GlslOp, MemAccess, StorageClass, Type};
++use std::collections::{BTreeMap, BTreeSet};
+ 
+ /// The fragment family's plan for a function that reads `[[sample_mask]]` and that Metal runs
+ /// once per covered sample.
+@@ -264,6 +277,10 @@ pub(super) fn most_samples(limits: &crate::device::Limits) -> u32 {
+ /// (`StageIo::coverage_loop`).
+ pub(super) fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     let Some(plan) = cx.families.fragment.coverage else {
++        // Per sample through its own read of a color attachment alone ([module docs](self)).
++        if cx.families.fragment.fetch_sample.is_some() && own_bits(cx) {
++            cx.families.stage_io.interface.coverage_loop = CoverageLoop::OwnSample;
++        }
+         return Ok(());
+     };
+     let late = if !cx.families.fragment.discards.is_empty() {
+@@ -289,6 +306,102 @@ pub(super) fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     Ok(())
+ }
+ 
++/// Whether the function reads `[[sample_mask]]`, and each bit of its `[[sample_mask]]` output
++/// depends on no bit of that coverage but the same one, and nothing else it does on any: the
++/// coverage reaches bitwise operations, the arms of a `select` or `phi`, and the output's member of
++/// the returned value alone. The post-depth coverage is not read so.
++fn own_bits(cx: &SelectCx<'_>) -> bool {
++    let (e, body) = (cx.entry, cx.body);
++    let mut taints = Taints::new();
++    for b in &e.ep.params {
++        if !arg_used(body, b.param) {
++            continue;
++        }
++        match b.role {
++            ParamRole::Builtin(Builtin::SampleMaskIn) => {
++                let whole = BTreeSet::from([Vec::new()]);
++                taints.insert(Value::Arg(ArgIdx::new(b.param)), whole);
++            }
++            ParamRole::Builtin(Builtin::PostDepthCoverage) => return false,
++            _ => {}
++        }
++    }
++    if taints.is_empty() {
++        return false;
++    }
++    // Each pass only adds places, and a value has as many as its type has members.
++    loop {
++        let mut grew = false;
++        for (id, inst) in body.insts.iter() {
++            let Some(places) = places(&inst.kind, &taints) else {
++                return false;
++            };
++            if !places.is_empty() {
++                let at = taints.entry(Value::Inst(id)).or_default();
++                let before = at.len();
++                at.extend(places);
++                grew |= at.len() != before;
++            }
++        }
++        if !grew {
++            break;
++        }
++    }
++    let mask = (e.ep.outputs.iter())
++        .find(|o| matches!(o.role, crate::air::abi::OutputRole::SampleMask))
++        .map(|o| o.field);
++    body.insts.values().all(|inst| {
++        let InstKind::Ret(Some(v)) = &inst.kind else {
++            return true;
++        };
++        (taints.get(v).into_iter().flatten()).all(|place| match (mask, place.as_slice()) {
++            (Some(0), []) => e.ep.outputs.len() == 1,
++            (Some(field), [member]) => *member == field,
++            _ => false,
++        })
++    })
++}
++
++/// The members of a value that hold bits of the coverage, each in its own place: the index path of
++/// a member of an aggregate, the empty path for a value that is itself such a word.
++type Places = BTreeSet<Vec<u32>>;
++
++/// The values that hold bits of the coverage.
++type Taints = BTreeMap<Value, Places>;
++
++/// The places of `kind`'s result that hold bits of the coverage in their own places, given those of
++/// its operands: none where it reads none of them, and `None` where it uses one otherwise.
++fn places(kind: &InstKind, taints: &Taints) -> Option<Places> {
++    let of = |v: &Value| taints.get(v).cloned().unwrap_or_default();
++    match kind {
++        InstKind::BinOp {
++            op: AirBinOp::And | AirBinOp::Or | AirBinOp::Xor,
++            a,
++            b,
++            ..
++        } => Some(&of(a) | &of(b)),
++        InstKind::Freeze(v) => Some(of(v)),
++        InstKind::Select { c, t, f, .. } => (!taints.contains_key(c)).then(|| &of(t) | &of(f)),
++        InstKind::Phi { incoming, .. } => Some(incoming.iter().flat_map(|(v, _)| of(v)).collect()),
++        InstKind::InsertValue { agg, val, indices } => {
++            let mut places = of(agg);
++            places.retain(|place| !place.starts_with(indices));
++            places.extend(of(val).into_iter().map(|p| [&indices[..], &p[..]].concat()));
++            Some(places)
++        }
++        InstKind::ExtractValue { agg, indices } => {
++            let inner = |p: Vec<u32>| p.strip_prefix(&indices[..]).map(<[u32]>::to_vec);
++            Some(of(agg).into_iter().filter_map(inner).collect())
++        }
++        InstKind::Ret(_) => Some(Places::new()),
++        other => {
++            let mut used = false;
++            other.for_each_value(|v| used |= taints.contains_key(&v));
++            (!used).then(Places::new)
++        }
++    }
++}
++
+ /// Declare the `Private u32` the loop hands each pass its sample index in.
+ pub(super) fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<Option<GlobalId>> {
+     if !plan.families.fragment.coverage.is_some_and(|c| c.looped) {
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index 3c892036080048aab07301ab7f0a073132bc4f12..eabb00e271722d6eb7c408f96d666f823923e68a 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -93,7 +93,10 @@
+ //!   (`StageIo::coverage_loop`), its outputs the last pass's
+ //!   (`PrecisionNote::LoopedSampleOutputs`); compiled without `multisampled` it is
+ //!   `NeedsInput(Multisampled)`, and one the loop does not fit is refused for the reason its
+-//!   interface records (`CoverageLoopRefusal`). A per-sample function reads the pixel values Vulkan
++//!   interface records (`CoverageLoopRefusal`). One that is per sample only through its own read
++//!   of a color attachment, and that uses the coverage only bit by bit in its `[[sample_mask]]`
++//!   output, stays under sample shading: each invocation's own bit is all its sample's output takes
++//!   (`CoverageLoop::OwnSample`). A per-sample function reads the pixel values Vulkan
+ //!   has no pixel form for where Vulkan evaluates them, as a pixel-rate function does:
+ //!   `[[position]]`'s z and w (the interpolated depth and `1/w`, at a position Vulkan does not
+ //!   state), `[[point_coord]]` ("the fragment center, or the location of a sample"),
+@@ -973,6 +976,7 @@ fn sample_invocations(
+                     Unsupported::not_representable(Feature::PixelCoverageAtSampleRate).into(),
+                 )
+             }
++            CoverageLoop::OwnSample => {}
+         }
+     }
+     // Compiled for a multisampled pipeline, the function reads `[[position]]`'s x and y and
+diff --git a/crates/metal2vulkan/src/pipeline/stage_io.rs b/crates/metal2vulkan/src/pipeline/stage_io.rs
+index cab84d6ae20d5245fb35cca48aceacec2aa934de..a09252e7a5ff53bdf80e97a601797959df75118b 100644
+--- a/crates/metal2vulkan/src/pipeline/stage_io.rs
++++ b/crates/metal2vulkan/src/pipeline/stage_io.rs
+@@ -426,6 +426,11 @@ pub enum CoverageLoop {
+     /// The function cannot loop over its covered samples: link refuses it in a pipeline of more
+     /// than one sample for this reason.
+     Refused(CoverageLoopRefusal),
++    /// The function runs once per covered sample only through its own read of a color attachment
++    /// (a fetch, or a blend it does itself), and each bit of its `[[sample_mask]]` output comes
++    /// from the same bit of the coverage it reads, which nothing else reads: under sample shading
++    /// each invocation reads its own sample's bit and writes it, and needs no loop.
++    OwnSample,
+ }
+ 
+ /// Why a fragment function that reads `[[sample_mask]]` and runs once per sample on Metal has no
+diff --git a/crates/metal2vulkan/src/tests/engine_coverage_loop.rs b/crates/metal2vulkan/src/tests/engine_coverage_loop.rs
+index bfb4ceaa90c47d0855b3a73beeb107ed1fe6a998..7c68be98e243cb13f8dc2b58f096dea221c7c4a2 100644
+--- a/crates/metal2vulkan/src/tests/engine_coverage_loop.rs
++++ b/crates/metal2vulkan/src/tests/engine_coverage_loop.rs
+@@ -30,6 +30,10 @@
+ //! - The looping functions' sample-qualified varyings are read at every sample a pipeline of the
+ //!   device may have, by constant, before the loop, where the whole quad runs, on every profile.
+ //!
++//! - A function that is per sample only through its read of a color attachment stays under sample
++//!   shading where the coverage reaches nothing but its own bits of the `[[sample_mask]]` output
++//!   (`CoverageLoop::OwnSample`), and is refused where anything else reads it.
++//!
+ //! Every pipeline that compiles passes L3 (`spirv-val` and requirements within the profile).
+ //! `llvm-as` assembles the fixtures; a missing tool skips visibly. No GPU is used.
+ 
+@@ -46,7 +50,7 @@ use crate::pipeline::descriptor::{
+ };
+ use crate::pipeline::lower_inputs::LoweringInputs;
+ use crate::pipeline::stage_io::{CoverageLoop, CoverageLoopRefusal};
+-use crate::pipeline::testing::{engine_dir, llvm_assemble, AssembleError};
++use crate::pipeline::testing::{engine_dir, llvm_assemble, llvm_assemble_text, AssembleError};
+ use crate::pipeline::RenderPipeline;
+ use crate::spirv::testing::check_words_valid;
+ 
+@@ -768,3 +772,185 @@ fn coverage_reading_color_writers_run_as_the_device_runs_them() {
+     }
+     assert!(plain >= 12, "{plain} compiled as written");
+ }
++
++/// A module of one fragment function, `own`, that reads color attachment 0 (`%0`), the coverage
++/// (`%1`) and a flat word (`%2`), and returns a color and a sample mask: `body` ends with the mask in
++/// `%mask` and the color in `%color`. `rest` is what else the module defines.
++fn own_module(body: &str, rest: &str) -> String {
++    format!(
++        r#"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++{rest}
++define <{{ <4 x float>, i32 }}> @own(<4 x float> %0, i32 %1, i32 %2) {{
++{body}
++  %a = insertvalue <{{ <4 x float>, i32 }}> undef, <4 x float> %color, 0
++  %b = insertvalue <{{ <4 x float>, i32 }}> %a, i32 %mask, 1
++  ret <{{ <4 x float>, i32 }}> %b
++}}
++
++declare float @air.convert.f.f32.u.i32(i32)
++declare i32 @air.popcount.i32(i32)
++
++!air.fragment = !{{!0}}
++!air.compile_options = !{{!8, !9, !10}}
++!air.version = !{{!11}}
++!air.language_version = !{{!12}}
++!0 = !{{ptr @own, !1, !4}}
++!1 = !{{!2, !3}}
++!2 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}}
++!3 = !{{!"air.sample_mask", !"air.arg_type_name", !"uint", !"air.arg_name", !"mask"}}
++!4 = !{{!5, !6, !7}}
++!5 = !{{i32 0, !"air.render_target", i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"before"}}
++!6 = !{{i32 1, !"air.sample_mask_in", !"air.arg_type_name", !"uint", !"air.arg_name", !"covered"}}
++!7 = !{{i32 2, !"air.primitive_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"word"}}
++!8 = !{{!"air.compile.denorms_disable"}}
++!9 = !{{!"air.compile.fast_math_disable"}}
++!10 = !{{!"air.compile.framebuffer_fetch_enable"}}
++!11 = !{{i32 2, i32 8, i32 0}}
++!12 = !{{!"Metal", i32 3, i32 2, i32 0}}
++"#
++    )
++}
++
++/// The color `own` returns where the coverage does not reach it.
++const COLOR: &str = "  %color = fadd <4 x float> %0, splat (float 1.0)\n";
++
++/// Whether a function per sample through its read of a color attachment runs under sample shading
++/// beside `[[sample_mask]]`: where each bit of the mask it returns comes from the same bit of the
++/// coverage and nothing else reads the coverage, through bitwise operations, a `select`'s or
++/// `phi`'s arms, and a member of a value a helper returns (visionOS's layer material); with a
++/// `SampleId`, no loop, and every sample's own bit. A shift, a sum, a count, a comparison, a
++/// narrowing, a branch on it, a store of it as a color, and its return through the wrong member are
++/// refused, as the pixel's coverage at sample rate.
++#[test]
++fn a_fetching_function_keeps_its_own_sample_bit() {
++    let whole = |color: &str, mask: &str| own_module(&format!("{color}{mask}"), "");
++    let mask = |mask: &str| whole(COLOR, mask);
++    let helper = r#"
++define internal { <4 x float>, i32 } @stencil(<4 x float> %0, i32 %1, i32 %2) {
++  %4 = icmp ugt i32 %2, 7
++  br i1 %4, label %5, label %8
++5:
++  %6 = and i32 %2, %1
++  %7 = fmul <4 x float> %0, splat (float 2.0)
++  br label %8
++8:
++  %9 = phi <4 x float> [ %7, %5 ], [ %0, %3 ]
++  %10 = phi i32 [ %6, %5 ], [ %1, %3 ]
++  %11 = insertvalue { <4 x float>, i32 } poison, <4 x float> %9, 0
++  %12 = insertvalue { <4 x float>, i32 } %11, i32 %10, 1
++  ret { <4 x float>, i32 } %12
++}
++"#;
++    // The helper's color alone, its mask, or both.
++    let called = |color: u32, extra: &str| {
++        own_module(
++            &format!(
++                "  %h = call {{ <4 x float>, i32 }} @stencil(<4 x float> %0, i32 %1, i32 %2)\n  \
++                 %color = extractvalue {{ <4 x float>, i32 }} %h, {color}\n{extra}"
++            ),
++            helper,
++        )
++    };
++    let own = [
++        ("and", mask("  %mask = and i32 %1, %2\n")),
++        ("as it is", mask("  %mask = or i32 %1, 0\n")),
++        ("the rest", mask("  %mask = xor i32 %1, -1\n")),
++        (
++            "select",
++            mask("  %c = icmp ugt i32 %2, 3\n  %mask = select i1 %c, i32 -1, i32 %1\n"),
++        ),
++        ("a helper's color", called(0, "  %mask = and i32 %1, 5\n")),
++        (
++            "a helper's mask",
++            called(
++                0,
++                "  %m = extractvalue { <4 x float>, i32 } %h, 1\n  %mask = and i32 %m, %2\n",
++            ),
++        ),
++    ];
++    let other = [
++        ("shift", mask("  %mask = shl i32 %1, 1\n")),
++        ("sum", mask("  %mask = add i32 %1, %2\n")),
++        (
++            "count",
++            mask("  %mask = call i32 @air.popcount.i32(i32 %1)\n"),
++        ),
++        (
++            "comparison",
++            mask("  %c = icmp eq i32 %1, 15\n  %mask = select i1 %c, i32 -1, i32 %2\n"),
++        ),
++        (
++            "narrowing",
++            mask("  %n = trunc i32 %1 to i8\n  %mask = zext i8 %n to i32\n"),
++        ),
++        (
++            "branch",
++            mask(
++                "  %c = icmp eq i32 %1, 15\n  br i1 %c, label %t, label %e\nt:\n  br label %e\n\
++                 e:\n  %mask = phi i32 [ %2, %t ], [ 5, %3 ]\n",
++            ),
++        ),
++        (
++            "color",
++            whole(
++                "  %f = call float @air.convert.f.f32.u.i32(i32 %1)\n  \
++                 %color = insertelement <4 x float> %0, float %f, i64 0\n",
++                "  %mask = and i32 %1, %2\n",
++            ),
++        ),
++    ];
++    let Some(cover) = library("rt6_attachmentless") else {
++        return;
++    };
++    let assembled = |what: &str, text: &str| {
++        let bitcode = llvm_assemble_text(text).unwrap_or_else(|e| panic!("{what}: {e:?}"));
++        Library::from_air(&bitcode).expect("library")
++    };
++    let pipeline = |dev: &Device, lib: &Library, samples| {
++        let mut d = render(&cover, function(lib, "own"), samples, false);
++        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
++        dev.compile_render_pipeline(&d, &Budget::standard())
++    };
++    let (mut kept, mut without) = (0, 0);
++    for stem in stems() {
++        let dev = device(&stem);
++        // A device that has no form of the fetch at four samples has none beside the coverage.
++        let plain = assembled("plain", &mask("  %mask = or i32 %2, 0\n"));
++        if pipeline(&dev, &plain, 4).is_err() {
++            without += 1;
++            continue;
++        }
++        for (what, text) in &own {
++            let p = pipeline(&dev, &assembled(what, text), 4)
++                .unwrap_or_else(|e| panic!("{stem}: {what}: {e}"));
++            l3(&dev, &p, &format!("{stem}: {what}"));
++            let s = shape(fragment_words(&p));
++            assert!(
++                s.sample_id && s.sample_mask && !s.loops,
++                "{stem}: {what}: {s:?}"
++            );
++            assert!(
++                !noted(&p, PrecisionNote::LoopedSampleOutputs),
++                "{stem}: {what}"
++            );
++            kept += 1;
++        }
++        for (what, text) in &other {
++            let lib = assembled(what, text);
++            match pipeline(&dev, &lib, 4).map(|_| ()) {
++                Err(Error::Unsupported(u)) => assert_eq!(
++                    (u.feature, u.needs),
++                    (Feature::PixelCoverageAtSampleRate, Needs::NotRepresentable),
++                    "{stem}: {what}"
++                ),
++                r => panic!("{stem}: {what}: {r:?}"),
++            }
++            // At one sample the coverage is the sample's.
++            pipeline(&dev, &lib, 1).unwrap_or_else(|e| panic!("{stem}: {what} at one: {e}"));
++        }
++    }
++    println!("{kept} pipelines keep their own bit; {without} profiles fetch at no four samples");
++    assert!(kept > 0);
++}
+diff --git a/docs/API.md b/docs/API.md
+index cb3d8c159f582088516bba89921c682c73883418..dcd57a71d305033c6e4e08167252a0354c4c9e15 100644
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -2898,7 +2898,12 @@ category, and says what makes an operation carry the note and what may differ. E
+   every device. The samples Metal writes are written, but each with the last
+   pass's outputs, where Metal writes each sample's from that sample's run: equal where every pass
+   computes the same outputs. Vulkan hands an invocation under sample shading only its own sample's
+-  bit of the coverage.
++  bit of the coverage. A function that runs once per sample because it reads a color attachment
++  (`[[color(n)]]`, or a blend it does itself) does not loop. It runs under sample shading, exactly
++  as on Metal and without this note, where each bit of its `[[sample_mask]]` output comes from the
++  same bit of the coverage and nothing else reads the coverage (a dither or a stencil masking it,
++  `CoverageLoop::OwnSample`); any other use of the coverage there is refused
++  (`Unsupported{PixelCoverageAtSampleRate}`, `NotRepresentable`).
+ - `metal2vulkan-degrade-half-output-fast-math-blend` (precision).
+   `PrecisionNote::HalfOutputFastMathBlend`: A fragment function of a module compiled with fast math
+   (`air.compile.fast_math_enable`) returns a `half` color output to an attachment the pipeline has

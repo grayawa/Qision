@@ -1,0 +1,711 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 03:01:16 +0800
+Subject: [PATCH] Frames in flight share a large transient target
+
+A program that makes its multisampled Memoryless colour target again for
+each frame, as visionOS does, makes the next while the last still
+renders. Each lay in lazily allocated memory of its own, which an Adreno
+commits whole once a draw reads its colour in place, so two and three
+frames' targets were backed at a time: 211 MiB of 105.8 each on a PICO
+at rest, 317 to 528 at moments.
+
+The texels live inside one pass, and a pass's attachments wait for every
+command before it, so passes over one image follow each other as passes
+over two do. A multisampled colour target of 16 MiB or more now takes
+the image another texture of its form still holds, once a submission has
+moved that image to its home layout. The gauge counts it once, and the
+last texture gives it back. Two of one pass get an image each as the
+pass begins, and their form is shared no more.
+
+The test of the kept targets now runs without the attachment feedback
+loop too: with it lavapipe makes no such target, and the test checked
+nothing there.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/metal2vulkan-runtime/README.md         |   7 +-
+ crates/metal2vulkan-runtime/src/device.rs     |   2 +-
+ crates/metal2vulkan-runtime/src/pass.rs       |  14 ++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   3 +
+ .../src/tests/memoryless.rs                   | 222 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/texture.rs    |  46 +++-
+ crates/metal2vulkan-runtime/src/transient.rs  | 180 ++++++++++++--
+ 7 files changed, 440 insertions(+), 34 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index e1d48bece5b8fb8eb9e4cb23093fd5d36f93f8ec..4cf8ced13cadfc8a59dbbc754ab10179edbe18a5 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -3213,7 +3213,12 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+   105.8 MiB, so a pass's set 3 takes only the colours its draws read in place, and a target with
+   pages committed is kept, image and memory, once its work retired, for the next one of its form:
+   at most 256 MiB of them, but always the newest, freed by the idle rule (`crate::transient`, test
+-  `every_device_keeps_a_lazily_allocated_target_for_the_next_frame`). On devices without a lazily allocated memory type (lavapipe, the RX 550, the RX 7900
++  `every_device_keeps_a_lazily_allocated_target_for_the_next_frame`). A multisampled colour target
++  of 16 MiB or more takes the image another texture of its form still holds, once a submission has
++  moved that home, so frames in flight share one: their passes follow each other and none reads what
++  another left. Two of one pass get an image each, and their form is shared no more
++  (`Targets::take`, test `every_device_shares_a_large_target_between_frames`). On
++  devices without a lazily allocated memory type (lavapipe, the RX 550, the RX 7900
+   XTX, the Radeon 780M, the Iris Xe and the RTX 3090), for heap-placed memoryless textures, for
+   textures with other usages or views, or after a transient allocation fallback, it holds device
+   memory, a Private texture's image, where Metal's on an Apple GPU holds none: Metal keeps its
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index c1ca8b17384990f8a08c03cce5c1eb9d012f04f0..1daa9d5f188a0d92855dd2bf2b6696357a7094e5 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1423,7 +1423,7 @@ impl Device {
+             coherence,
+             device_local,
+             lazily_allocated,
+-            transients: crate::transient::Targets::default(),
++            transients: crate::transient::Targets::new(),
+             unified_memory,
+             adreno_two_subpasses,
+             rebinds_arrays,
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 2e565d5c81a0ea3fdfffe23109622bd8911e6a87..ae035d838ed41cd412ab5914857885aabc02d1c7 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1660,6 +1660,20 @@ impl Pass {
+                 break;
+             }
+         }
++        // Two `Memoryless` targets whose textures share one image (`crate::transient`): the later
++        // one takes an image of its own.
++        for i in 1..self.colors.len() {
++            let (before, rest) = self.colors.split_at_mut(i);
++            let Some(t) = &mut rest[0] else { continue };
++            if (before.iter().flatten()).any(|other| t.texture.shares_target(&other.texture)) {
++                let own = t.texture.parted(device)?;
++                let (level, layer, layers) =
++                    (t.attachment.level, t.attachment.layer, t.attachment.layers);
++                t.attachment = own.attachment(level, layer, None, layers)?;
++                t.layout = rendered_in(t.attachment.home);
++                t.texture = own;
++            }
++        }
+         self.formats = Formats::of(&self.colors, &self.planes);
+         self.input_layouts(device.core().use_inputs(self.samples.as_raw()));
+         Ok(())
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 5713ede982e94aa53617aaaabe199bcd6bef4b57..2649268e28efda05a51426d551ba62f8edc84d6d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -806,11 +806,14 @@ labels! {
+     MemorylessMsaaResolve = "memoryless_msaa_resolve",
+     MemorylessRefusals = "memoryless_refusals",
+     MemorylessLayers = "memoryless_layers",
++    MemorylessShared = "memoryless_shared",
++    MemorylessSharedWithoutLoop = "memoryless_shared_without_loop",
+     MemorylessStores = "memoryless_stores",
+     MemorylessTransient = "memoryless_transient",
+     MemorylessTransientFetch = "memoryless_transient_fetch",
+     MemorylessTransientFetchWithoutLoop = "memoryless_transient_fetch_without_loop",
+     MemorylessTransientKept = "memoryless_transient_kept",
++    MemorylessTransientKeptWithoutLoop = "memoryless_transient_kept_without_loop",
+     MemorylessUses = "memoryless_uses",
+     MeshCosts = "mesh_costs",
+     MeshDepthRange = "mesh_depth_range",
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+index ca1147f451a558cc274ac1902f8e1d103fad6ee3..ab78ac6daeabf252d1d73881b394907784b67f25 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+@@ -413,14 +413,15 @@ mod on_device {
+     /// texture holds stays within the bound, and goes once a call asks for idle memory.
+     #[test]
+     fn every_device_keeps_a_lazily_allocated_target_for_the_next_frame() {
++        use crate::tests::command::on_device::each_device_with;
+         use crate::tests::draw::on_device::{
+             descriptor, examples, read, run, state, target as shared_target, texels, vertices,
+             GREEN, SIDE,
+         };
+         use crate::transient::IDLE_BYTES;
+         use crate::{
+-            ClearColor, CullMode, LoadAction, PrimitiveType, RenderPassDescriptor, StoreAction,
+-            Texture,
++            ClearColor, CullMode, Device, DeviceOptions, Instance, LoadAction, PrimitiveType,
++            RenderPassDescriptor, StoreAction, Texture,
+         };
+         use std::sync::atomic::Ordering;
+         use std::time::{Duration, Instant};
+@@ -429,7 +430,7 @@ mod on_device {
+         };
+         let mut pd = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+         pd.raster_sample_count = 4;
+-        each_device(Label::MemorylessTransientKept, |name, _, device| {
++        let checked = |name: &str, _: &Instance, device: Device| {
+             let core = device.core();
+             (core.simulate_lazily_allocated).store(true, Ordering::Relaxed);
+             // Ordinary memory stands in for the lazily allocated kind, all of it committed.
+@@ -530,11 +531,224 @@ mod on_device {
+                 "{name}: the ask is answered"
+             );
+             assert_eq!(core.transients.counts().0, 0, "{name}: targets left idle");
++            if stands_in && !core.feedback_loop {
++                assert_eq!(kept, 3, "{name}: each frame takes the last one's target");
++            }
+             println!(
+                 "memoryless kept: {name}: stands in {stands_in}: {kept} of 3 frames took the last \
+                  one's target, at most {most} bytes idle"
+             );
+-        });
++        };
++        each_device(Label::MemorylessTransientKept, checked);
++        let without_loop = || DeviceOptions {
++            without: crate::floor::ATTACHMENT_READ_EXTENSIONS,
++            ..Default::default()
++        };
++        each_device_with(
++            Label::MemorylessTransientKeptWithoutLoop,
++            without_loop,
++            checked,
++        );
++    }
++
++    /// A large multisampled `Memoryless` target made while another of its form lives takes its
++    /// image, once a submission moved that home: frames in flight on the two, committed with no
++    /// wait between them and two in one command buffer, resolve what each drew. A target of
++    /// another form, of one sample or below [`SHARED_LEAST`] shares none. The image outlives the
++    /// texture that made it while the other holds it, and is idle once both are gone. Two in one
++    /// pass keep their colours, and the next of the form has an image of its own.
++    #[test]
++    fn every_device_shares_a_large_target_between_frames() {
++        use crate::tests::command::on_device::each_device_with;
++        use crate::tests::draw::on_device::{examples, run, vertices, GREEN};
++        use crate::transient::SHARED_LEAST;
++        use crate::{
++            ClearColor, CullMode, Device, DeviceOptions, Instance, LoadAction, Region,
++            RenderPassDescriptor, StoreAction, Texture,
++        };
++        use std::sync::atomic::Ordering;
++        use std::time::{Duration, Instant};
++        // 4 samples of 4 bytes: 16 MiB and a little.
++        const LARGE: u32 = 1040;
++        assert!(u64::from(LARGE * LARGE) * 16 > SHARED_LEAST);
++        let Some(library) = examples() else {
++            return;
++        };
++        let mut pd = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
++        pd.raster_sample_count = 4;
++        let checked = |name: &str, _: &Instance, device: Device| {
++            let core = device.core();
++            (core.simulate_lazily_allocated).store(true, Ordering::Relaxed);
++            let drawn = state(name, &device, &pd);
++            let made = |side: u32, samples: u32| {
++                let ty = match samples {
++                    1 => TextureType::Type2D,
++                    _ => TextureType::Type2DMultisample,
++                };
++                let mut td = TextureDescriptor::new(ty, PixelFormat::RGBA8Unorm, side, side);
++                td.sample_count = samples;
++                td.usage = TextureUsage::RENDER_TARGET;
++                td.storage_mode = StorageMode::Memoryless;
++                (device.new_texture_for_views(&td)).unwrap_or_else(|e| panic!("{name}: {e}"))
++            };
++            let resolved = || {
++                let (ty, format) = (TextureType::Type2D, PixelFormat::RGBA8Unorm);
++                let mut td = TextureDescriptor::new(ty, format, LARGE, LARGE);
++                td.usage = TextureUsage::RENDER_TARGET;
++                td.storage_mode = StorageMode::Shared;
++                (device.new_texture_for_views(&td)).unwrap_or_else(|e| panic!("{name}: {e}"))
++            };
++            // The texel in the middle of the upper half, and that of the lower.
++            let halves = |texture: &Texture| {
++                [LARGE / 4, 3 * LARGE / 4].map(|y| {
++                    let mut bytes = [0; 4];
++                    let region = Region {
++                        origin: [LARGE / 2, y, 0],
++                        size: [1, 1, 1],
++                    };
++                    (texture.get_bytes(&mut bytes, 4, 4, region, 0, 0)).expect("get_bytes");
++                    bytes
++                })
++            };
++            let green = GREEN.map(|c| (c * 255.0) as u8);
++            let mut buffers = Buffers::new(&device);
++            let (positions, colors) = vertices(&device, &mut buffers);
++            let queue = device.new_command_queue(16).unwrap();
++            // A pass over `target`, cleared to `red`, its upper half drawn in green.
++            let frame = |command: &CommandBuffer, target: &Texture, red: u8, into: &Texture| {
++                let mut pass = RenderPassDescriptor::default();
++                let c = &mut pass.color_attachments[0];
++                c.texture = Some(target.clone());
++                c.load_action = LoadAction::Clear;
++                c.clear_color = ClearColor::new(f64::from(red) / 255.0, 0.0, 0.0, 1.0);
++                c.store_action = StoreAction::MultisampleResolve;
++                c.resolve_texture = Some(into.clone());
++                let mut encoder = command.render_command_encoder(&pass).unwrap();
++                encoder.set_cull_mode(CullMode::None);
++                encoder.set_render_pipeline_state(&drawn).unwrap();
++                encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
++                encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
++                encoder
++                    .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                    .unwrap();
++                encoder.end_encoding();
++            };
++            let first = made(LARGE, 4);
++            if !(TextureObject::object(&first).image_usage())
++                .contains(ash::vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
++            {
++                // With the attachment feedback loop such a target is an ordinary image; without
++                // it every device here makes one.
++                assert!(core.feedback_loop, "{name}: no transient target");
++                println!("memoryless shared: {name}: no transient target of this form");
++                return;
++            }
++            // Not moved home yet: the next of the form has an image of its own.
++            let early = made(LARGE, 4);
++            assert_eq!(core.transients.shared(), (2, 0), "{name}: before a commit");
++            drop(early);
++            let one = resolved();
++            let command = queue.command_buffer().unwrap();
++            frame(&command, &first, 10, &one);
++            run(name, &command);
++            assert_eq!(halves(&one), [green, [10, 0, 0, 255]], "{name}: the first");
++            // The early one is idle or freed, whatever the reaper's pace; the first is held.
++            let second = made(LARGE, 4);
++            let (_, shared) = core.transients.shared();
++            assert_eq!(shared, 1, "{name}: the second takes the first's image");
++            assert!(second.shares_target(&first), "{name}: one image");
++            for (side, samples) in [(LARGE + 16, 4), (LARGE, 1), (SIDE, 4)] {
++                let a = made(side, samples);
++                // A pass that clears it carries its move home.
++                let mut pass = RenderPassDescriptor::default();
++                let c = &mut pass.color_attachments[0];
++                (c.texture, c.load_action) = (Some(a.clone()), LoadAction::Clear);
++                c.store_action = StoreAction::DontCare;
++                let command = queue.command_buffer().unwrap();
++                (command.render_command_encoder(&pass).unwrap()).end_encoding();
++                run(name, &command);
++                let b = made(side, samples);
++                let same = side == LARGE + 16;
++                assert_eq!(
++                    b.shares_target(&a),
++                    same,
++                    "{name}: {side}, {samples} samples"
++                );
++            }
++            // Six frames in flight on the two by turns, the last two in one command buffer.
++            let into: Vec<Texture> = (0..6).map(|_| resolved()).collect();
++            let mut flying = Vec::new();
++            let mut command = queue.command_buffer().unwrap();
++            for (i, into) in into.iter().enumerate() {
++                let target = [&first, &second][i % 2];
++                frame(&command, target, 20 + i as u8, into);
++                if i != 4 {
++                    command.commit().unwrap();
++                    flying.push(std::mem::replace(
++                        &mut command,
++                        queue.command_buffer().unwrap(),
++                    ));
++                }
++            }
++            for command in &flying {
++                finished(name, command);
++                assert_eq!(command.error(), None, "{name}");
++            }
++            for (i, into) in into.iter().enumerate() {
++                let want = [green, [20 + i as u8, 0, 0, 255]];
++                assert_eq!(halves(into), want, "{name}: frame {i}");
++            }
++            // The image outlives the texture that made it.
++            drop((flying, first));
++            let command = queue.command_buffer().unwrap();
++            frame(&command, &second, 40, &one);
++            run(name, &command);
++            assert_eq!(halves(&one), [green, [40, 0, 0, 255]], "{name}: alone");
++            // Two of one pass.
++            let third = made(LARGE, 4);
++            assert!(third.shares_target(&second), "{name}: the third");
++            let other = resolved();
++            let mut pass = RenderPassDescriptor::default();
++            for (i, (target, into)) in [(&second, &one), (&third, &other)].into_iter().enumerate() {
++                let c = &mut pass.color_attachments[i];
++                c.texture = Some(target.clone());
++                c.load_action = LoadAction::Clear;
++                c.clear_color = ClearColor::new(i as f64, 1.0, 0.0, 1.0);
++                c.store_action = StoreAction::MultisampleResolve;
++                c.resolve_texture = Some(into.clone());
++            }
++            let command = queue.command_buffer().unwrap();
++            (command.render_command_encoder(&pass).unwrap()).end_encoding();
++            run(name, &command);
++            assert_eq!(halves(&one), [[0, 255, 0, 255]; 2], "{name}: one of two");
++            assert_eq!(
++                halves(&other),
++                [[255, 255, 0, 255]; 2],
++                "{name}: two of two"
++            );
++            let fourth = made(LARGE, 4);
++            for held in [&second, &third] {
++                assert!(!fourth.shares_target(held), "{name}: the form is parted");
++            }
++            drop((command, pass, second, third, fourth));
++            let until = Instant::now() + Duration::from_secs(5);
++            while core.transients.shared().0 > 0 && Instant::now() < until {
++                std::thread::sleep(Duration::from_millis(1));
++            }
++            assert_eq!(core.transients.shared().0, 0, "{name}: none is held");
++            assert!(
++                (core.pool).free_idle_now(Instant::now() + Duration::from_secs(10)),
++                "{name}: the ask is answered"
++            );
++            assert_eq!(core.transients.counts().0, 0, "{name}: none is left idle");
++            println!("memoryless shared: {name}: checked");
++        };
++        each_device(Label::MemorylessShared, checked);
++        let without_loop = || DeviceOptions {
++            without: crate::floor::ATTACHMENT_READ_EXTENSIONS,
++            ..Default::default()
++        };
++        each_device_with(Label::MemorylessSharedWithoutLoop, without_loop, checked);
+     }
+ 
+     /// A pass over `Memoryless` samples of an eye's size, its colour resolved and its depth and
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 3dfc4d2a68f593f33cbc2baed2526d5083578cfd..18bbdbc677bb46f678d5dc54a43b8b29c4872f29 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1556,6 +1556,7 @@ impl Image {
+         if self.surface() || self.homed.swap(true, Ordering::Relaxed) {
+             return None;
+         }
++        self.core.transients.moved(self.image);
+         // A drawable's image moves home at each acquire: from the present layout after a present.
+         // The consumer waited for the acquire's fence, so the presentation engine's reads are
+         // done and nothing earlier needs waiting for.
+@@ -3136,7 +3137,10 @@ impl Device {
+             let end = planed_end.unwrap_or(bytes).max(bytes);
+             Placement::new(heap, at, at.saturating_add(end), Some(moved))
+         });
+-        let unmoved = place.as_ref().is_some_and(|place| place.unmoved());
++        // Nor does an upload move the image another transient target holds: one moved it before
++        // (`crate::transient`).
++        let unmoved = place.as_ref().is_some_and(|place| place.unmoved())
++            || is_transient && core.transients.at_home(image);
+         if let Some(plane) = plane.as_ref().filter(|_| unmoved) {
+             plane.homed.store(true, Ordering::Relaxed);
+         }
+@@ -7143,11 +7147,12 @@ impl Made {
+         // one (`crate::transient`).
+         let form =
+             matches!(bind, Bind::Transient).then(|| TargetForm::of(&info, plan.listed_formats()));
+-        if let Some((image, memory, size)) =
+-            (form.as_ref()).and_then(|form| core.transients.take(form))
+-        {
+-            let backing = Backing::Own(memory, size, 0);
+-            core.counters.rise_by(Gauge::TextureOwnBytes, size);
++        if let Some(taken) = (form.as_ref()).and_then(|form| core.transients.take(form)) {
++            let (image, size) = (taken.image, taken.size);
++            let backing = Backing::Own(taken.memory, size, 0);
++            if !taken.shared {
++                core.counters.rise_by(Gauge::TextureOwnBytes, size);
++            }
+             (self.image, self.backing) = (Some(image), Some(backing));
+             // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
+             let (sampled, storage) = unsafe { self.views(core, image, shape, plan, info.usage) }?;
+@@ -7292,7 +7297,7 @@ impl Made {
+                 .rise_by(Gauge::TextureOwnBytes, requirements.size);
+             // A transient target may stay for the next one of its form (`crate::transient`).
+             if let Some(form) = form {
+-                core.transients.made(image, form, requirements.size);
++                core.transients.made(image, memory, form, requirements.size);
+             }
+             (Backing::Own(memory, requirements.size, spilled), memory, 0)
+         };
+@@ -7371,7 +7376,10 @@ impl Made {
+                 device.destroy_image_view(view, None);
+             }
+             if let Some(image) = self.image {
+-                core.transients.forget(image);
++                if core.transients.forget(image) {
++                    // Another texture holds the image and its memory (`crate::transient`).
++                    return;
++                }
+                 device.destroy_image(image, None);
+             }
+             match self.backing {
+@@ -12609,6 +12617,28 @@ impl Texture {
+         Ok(fallback)
+     }
+ 
++    /// Whether this texture and `other` are two whose images are one (`crate::transient`).
++    pub(crate) fn shares_target(&self, other: &Texture) -> bool {
++        let (Body::Image(own), Body::Image(theirs)) = (&self.inner.body, &other.inner.body) else {
++            return false;
++        };
++        own.image == theirs.image && !Arc::ptr_eq(own, theirs)
++    }
++
++    /// In the place of this `Memoryless` target in a pass that another texture of its image is a
++    /// target of too, a texture of its form with an image of its own (`crate::transient`): its
++    /// fallback where draws may read it through its index, else one no index reaches. What either
++    /// holds before the pass is undefined.
++    ///
++    /// Err: [`Error::Vulkan`] where it cannot be made.
++    pub(crate) fn parted(&self, device: &Device) -> Result<Texture, Error> {
++        self.inner.core.transients.part(self.inner.imaged().image);
++        match self.needs_transient_fetch() {
++            true => self.transient_fetch_fallback(device),
++            false => device.texture(&self.inner.descriptor, Reach::Views, Source::Plain, None),
++        }
++    }
++
+     /// For the device tests: whether this transient `Memoryless` colour target has lazily created
+     /// its non-transient fallback.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+diff --git a/crates/metal2vulkan-runtime/src/transient.rs b/crates/metal2vulkan-runtime/src/transient.rs
+index e9f8ec03243f17905c77c3395872d2e567d2a781..e87832771bacd3e394bdb99c613035d7c8c6b9ce 100644
+--- a/crates/metal2vulkan-runtime/src/transient.rs
++++ b/crates/metal2vulkan-runtime/src/transient.rs
+@@ -15,6 +15,15 @@
+ //! that used it retired, and the next target of the same form takes it. One with no page
+ //! committed is freed as before: a new one is as good. What a kept one held is lost, as a new
+ //! one's texels are undefined: its next texture begins in the undefined layout.
++//!
++//! A frame's target is made while the frame before still renders, so two of them, or with a third
++//! frame three, would be committed at a time, for texels that live inside one pass each. A pass's
++//! attachments wait for every command before it (`crate::record::Reach::Fragments` at least), and
++//! no pass of a `Memoryless` target keeps its texels past its end, so passes over one image follow
++//! each other as passes over two do. A large multisampled colour target therefore takes the image
++//! another texture of its form still holds ([`Targets::take`]), once a submission has moved that
++//! image home. Two targets of one pass are the exception: the pass gives one of them an image of
++//! its own as it begins, and the form is shared no more ([`Targets::part`]).
+ 
+ use crate::counters::Gauge;
+ use crate::device::{lock, Core};
+@@ -31,8 +40,13 @@ use std::sync::Mutex;
+ /// ([`memory::idle_due`]), or once the device is quiet ([`memory::QUIET_NANOS`]).
+ pub(crate) const IDLE_BYTES: u64 = 256 << 20;
+ 
++/// The least size of a target whose image another texture takes while one holds it: one of the
++/// screen's size and 4 samples is far past it, and a small one is not worth a pass that has to part
++/// two of them.
++pub(crate) const SHARED_LEAST: u64 = 16 << 20;
++
+ /// What an image was made of: one of the same form serves the next texture as a new one would.
+-#[derive(PartialEq, Eq)]
++#[derive(Clone, PartialEq, Eq)]
+ pub(crate) struct Form {
+     flags: vk::ImageCreateFlags,
+     ty: vk::ImageType,
+@@ -61,6 +75,34 @@ impl Form {
+             listed: listed.to_vec(),
+         }
+     }
++
++    /// Whether textures may share one image of `size` bytes of it: a multisampled colour target,
++    /// which no pass resolves into, so two of one pass are two of its colour attachments.
++    fn shares(&self, size: u64) -> bool {
++        size >= SHARED_LEAST
++            && self.samples != vk::SampleCountFlags::TYPE_1
++            && (self.usage).contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
++    }
++}
++
++/// A target textures hold.
++struct Held {
++    form: Form,
++    memory: vk::DeviceMemory,
++    size: u64,
++    /// The textures that hold it.
++    users: u32,
++    /// A submission has moved it to its home layout, ahead of every pass of a later texture.
++    moved: bool,
++}
++
++/// The image a new texture takes ([`Targets::take`]).
++pub(crate) struct Taken {
++    pub(crate) image: vk::Image,
++    pub(crate) memory: vk::DeviceMemory,
++    pub(crate) size: u64,
++    /// Another texture holds it too: it is at home already, and counted.
++    pub(crate) shared: bool,
+ }
+ 
+ /// An image in lazily allocated memory of its own, which no texture holds.
+@@ -95,57 +137,148 @@ impl Target {
+ 
+ #[derive(Default)]
+ struct State {
+-    /// The form and size of each image textures hold.
+-    held: HashMap<vk::Image, (Form, u64)>,
++    /// Each image textures hold.
++    held: HashMap<vk::Image, Held>,
++    /// The forms two targets of one pass were of: each texture takes an image of its own.
++    parted: Vec<Form>,
+     /// Those none holds, the oldest first.
+     idle: Vec<Target>,
+     /// For the device tests: how often a texture took an idle one.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     taken: u64,
++    /// For the device tests: how often one took an image another holds.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    shared: u64,
++}
++
++impl State {
++    /// One texture lets go of `image`: the target where it was the last (`Some(Some)`), none where
++    /// another holds it still (`Some(None)`); `None` for an image that is no target.
++    fn let_go(&mut self, image: vk::Image) -> Option<Option<Held>> {
++        let held = self.held.get_mut(&image)?;
++        held.users -= 1;
++        match held.users {
++            0 => Some(self.held.remove(&image)),
++            _ => Some(None),
++        }
++    }
+ }
+ 
+ /// A device's lazily allocated targets.
+-#[derive(Default)]
+ pub(crate) struct Targets(Mutex<State>);
+ 
+ impl Targets {
+-    /// A texture was made of `image`, of `form` and `size`, in lazily allocated memory of its own.
+-    pub(crate) fn made(&self, image: vk::Image, form: Form, size: u64) {
+-        lock(&self.0).held.insert(image, (form, size));
++    /// None yet.
++    pub(crate) fn new() -> Targets {
++        Targets(Mutex::default())
+     }
+ 
+-    /// The newest idle target of `form`, the texture's from now, if there is one: no pending work
+-    /// uses it, and what it holds is undefined.
+-    pub(crate) fn take(&self, form: &Form) -> Option<(vk::Image, vk::DeviceMemory, u64)> {
++    /// A texture was made of `image`, of `form` and `size`, in `memory`, lazily allocated and its
++    /// own.
++    pub(crate) fn made(&self, image: vk::Image, memory: vk::DeviceMemory, form: Form, size: u64) {
++        let held = Held {
++            form,
++            memory,
++            size,
++            users: 1,
++            moved: false,
++        };
++        lock(&self.0).held.insert(image, held);
++    }
++
++    /// The image a new texture of `form` takes, if there is one: that of another texture, where the
++    /// form's are shared; else the newest idle one, which no pending work uses. What it holds is
++    /// undefined.
++    pub(crate) fn take(&self, form: &Form) -> Option<Taken> {
+         let mut state = lock(&self.0);
++        let state = &mut *state;
++        if !state.parted.contains(form) {
++            // The one most textures hold, so where there are two of a form one runs out of them.
++            let other = (state.held.iter_mut())
++                .filter(|(_, held)| held.moved && held.form == *form && form.shares(held.size))
++                .max_by_key(|(_, held)| held.users);
++            if let Some((&image, held)) = other {
++                held.users += 1;
++                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++                {
++                    state.shared += 1;
++                }
++                return Some(Taken {
++                    image,
++                    memory: held.memory,
++                    size: held.size,
++                    shared: true,
++                });
++            }
++        }
+         let at = state.idle.iter().rposition(|target| target.form == *form)?;
+         let target = state.idle.remove(at);
+-        (state.held).insert(target.image, (target.form, target.size));
++        let held = Held {
++            form: target.form,
++            memory: target.memory,
++            size: target.size,
++            users: 1,
++            moved: false,
++        };
++        state.held.insert(target.image, held);
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         {
+             state.taken += 1;
+         }
+-        Some((target.image, target.memory, target.size))
++        Some(Taken {
++            image: target.image,
++            memory: target.memory,
++            size: target.size,
++            shared: false,
++        })
++    }
++
++    /// A submission moves `image` to its home layout, under the work lock: a texture made from now
++    /// on is first used in a later one. Nothing for an image that is no target of these.
++    pub(crate) fn moved(&self, image: vk::Image) {
++        if let Some(held) = lock(&self.0).held.get_mut(&image) {
++            held.moved = true;
++        }
+     }
+ 
+-    /// `image` is destroyed by its maker, whose later step failed.
+-    pub(crate) fn forget(&self, image: vk::Image) {
+-        lock(&self.0).held.remove(&image);
++    /// Whether `image`, a new texture's, is at home already, as another texture holds it.
++    pub(crate) fn at_home(&self, image: vk::Image) -> bool {
++        (lock(&self.0).held.get(&image)).is_some_and(|held| held.moved)
++    }
++
++    /// Two targets of one pass share `image`: its form is shared no more.
++    pub(crate) fn part(&self, image: vk::Image) {
++        let mut state = lock(&self.0);
++        let form = state.held.get(&image).map(|held| held.form.clone());
++        if let Some(form) = form.filter(|form| !state.parted.contains(form)) {
++            state.parted.push(form);
++        }
++    }
++
++    /// The maker of a texture of `image`, whose later step failed, lets go of it: true where
++    /// another texture holds it still, else the maker destroys it.
++    pub(crate) fn forget(&self, image: vk::Image) -> bool {
++        lock(&self.0)
++            .let_go(image)
++            .is_some_and(|last| last.is_none())
+     }
+ 
+     /// Takes back the texture image `image` of `backing`, whose views are destroyed: true where it
+-    /// is the store's now. False for any image that is no lazily allocated target, and for one the
+-    /// device committed no page to, which its caller destroys.
++    /// is the store's now, or another texture holds it still. False for any image that is no lazily
++    /// allocated target, and for one the device committed no page to, which its caller destroys.
+     ///
+     /// # Safety
+     ///
+-    /// No pending work uses the image, and nothing else holds it.
++    /// No pending work of the texture uses the image, and nothing but another texture of these
++    /// holds it.
+     pub(crate) unsafe fn give_back(&self, core: &Core, image: vk::Image, backing: Backing) -> bool {
+         let Backing::Own(memory, bytes, 0) = backing else {
+             return false;
+         };
+-        let Some((form, size)) = lock(&self.0).held.remove(&image) else {
+-            return false;
++        let Held { form, size, .. } = match lock(&self.0).let_go(image) {
++            Some(Some(last)) => last,
++            Some(None) => return true,
++            None => return false,
+         };
+         let committed = match core.lazily_allocated {
+             // The device tests' ordinary memory in its place (`Core::simulate_lazily_allocated`).
+@@ -219,4 +352,11 @@ impl Targets {
+         let bytes = state.idle.iter().map(|target| target.committed).sum();
+         (state.idle.len(), bytes, state.taken)
+     }
++
++    /// For the device tests: the images textures hold, and how often one took another's.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn shared(&self) -> (usize, u64) {
++        let state = lock(&self.0);
++        (state.held.len(), state.shared)
++    }
+ }

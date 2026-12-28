@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:58:25 +0800
+Subject: [PATCH] Say whether a pass resolves the depth of a combined texture
+ alone
+
+A pass over one combined depth-stencil texture of several samples may resolve
+its depth and drop its stencil. Metal does so on every device. The runtime
+refuses it where the device has no independentResolveNone, or not the depth
+filter's resolve mode. Device::resolves_depth_alone answers that before a pass
+is made, so a caller that joined a depth and a stencil texture can choose
+between that pass, one that resolves both planes by sample 0, and a resolve
+after the pass.
+
+The new test resolves a combined 4-sample texture's depth from Private and
+Memoryless storage (transient and not): beside its stencil by sample 0 on every
+device, and alone by each filter where the device answers yes. lavapipe answers
+no, so there the alone rows check the refusal.
+
+The public API gains one method. Nothing breaks for a consumer.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     |  14 ++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ .../metal2vulkan-runtime/src/tests/resolve.rs | 123 +++++++++++++++++-
+ crates/metal2vulkan/tests/api_signatures.tsv  |   1 +
+ 4 files changed, 138 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 3b1aca2db1c8d0830024d50e933a6d8480197674..8954e50ef0890bcca913ccb3b0d77d89ba2609bd 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1659,6 +1659,20 @@ impl Device {
+         self.shared.core.sample_locations.is_some()
+     }
+ 
++    /// Whether a render pass over one combined depth-stencil texture of several samples resolves its
++    /// depth with every filter of [`MultisampleDepthResolveFilter`](crate::MultisampleDepthResolveFilter)
++    /// while its stencil is not resolved. True where the device lists the three resolve modes for
++    /// depth and lets one aspect resolve without the other (`independentResolveNone`); elsewhere
++    /// the pass is refused ([`RenderPassKind::ResolveFilter`](crate::RenderPassKind::ResolveFilter)).
++    /// Metal has no counterpart, as each of its devices does so.
++    pub fn resolves_depth_alone(&self) -> bool {
++        let modes = &self.shared.core.resolve_modes;
++        let all = vk::ResolveModeFlags::SAMPLE_ZERO
++            | vk::ResolveModeFlags::MIN
++            | vk::ResolveModeFlags::MAX;
++        modes.independent_none && modes.depth.contains(all)
++    }
++
+     /// `getDefaultSamplePositions:count:`: where the samples of a pass of `count` samples lie when
+     /// it sets no positions, sample `i` at `i`: Vulkan's standard sample locations, which the
+     /// floor's `standardSampleLocations` makes every pass that sets none rasterize at. At 1, 2, 4
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 451000187b1d2b15a6256226fcb9550e04336823..bf7afb30b9b97c28f764f952885b3c8d58b85381 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -974,6 +974,7 @@ labels! {
+     ReportedLossIdleWait = "reported_loss_idle_wait",
+     ReportedLossUploadWait = "reported_loss_upload_wait",
+     ResolveColor = "resolve_color",
++    ResolveCombinedDepth = "resolve_combined_depth",
+     ResolveDepth = "resolve_depth",
+     ResolveOver = "resolve_over",
+     ResolveOverView = "resolve_over_view",
+diff --git a/crates/metal2vulkan-runtime/src/tests/resolve.rs b/crates/metal2vulkan-runtime/src/tests/resolve.rs
+index b6c962daa7ed4ede7c3daa80ceb73884101beb83..9d2b6c02c2f0ee3ddce8139011b4065a3a977814 100644
+--- a/crates/metal2vulkan-runtime/src/tests/resolve.rs
++++ b/crates/metal2vulkan-runtime/src/tests/resolve.rs
+@@ -12,7 +12,10 @@
+ //!   texture resolves, and its encoder may then set only an action that resolves (`LateStore`). A
+ //!   4-sample `Depth32Float` attachment resolves by `Sample0` on every device, and by `Min` and
+ //!   `Max` where the device's depth resolve modes have them (else `ResolveFilter`): a pixel half
+-//!   covered keeps sample 0's depth, the least or the greatest. A stencil resolve by
++//!   covered keeps sample 0's depth, the least or the greatest. The depth of a combined 4-sample
++//!   `Depth32Float_Stencil8` texture, Private or `Memoryless`, resolves by the three filters alone,
++//!   its stencil dropped, on a device that says so (`resolves_depth_alone`), and by `Sample0`
++//!   beside its stencil's `Sample0` on every device. A stencil resolve by
+ //!   `DepthResolvedSample` is `ResolveFilter`. A pass that resolves nothing walks no resolve as
+ //!   its encoder begins and ends; one that resolves walks its resolves.
+ //! - Under a device cfg, on every device of the cfg's kind, as Metal resolves into a texture of
+@@ -553,6 +556,124 @@ mod on_device {
+         });
+     }
+ 
++    /// The depth of one combined 4-sample `Depth32Float_Stencil8` texture resolves into a combined
++    /// one-sample texture: alone, beside a stencil the pass drops, by each filter where the device
++    /// says so (`Device::resolves_depth_alone`; the pass is refused elsewhere), and on every device
++    /// by `Sample0` beside its stencil's own resolve by `Sample0`. From a Private texture and from
++    /// a `Memoryless` one, transient or not, whose store the pass omits.
++    #[test]
++    fn every_device_resolves_the_depth_of_a_combined_texture() {
++        use crate::{BlitOption, BufferLayout, TexturePlace};
++        use std::sync::atomic::Ordering;
++        let Some(library) = examples() else {
++            return;
++        };
++        let combined = PixelFormat::Depth32FloatStencil8;
++        let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
++        d.raster_sample_count = 4;
++        d.depth_format = Some(combined);
++        d.stencil_format = Some(combined);
++        each_device(Label::ResolveCombinedDepth, |name, _, device| {
++            let able = device.resolves_depth_alone();
++            let four_state = state(name, &device, &d);
++            let mut writes = DepthStencilDescriptor::default();
++            writes.depth_write_enabled = true;
++            let writes = device.new_depth_stencil_state(&writes);
++            let color = four(name, &device, PixelFormat::RGBA8Unorm)
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let queue = device.new_command_queue(1).expect("a queue");
++            let mut buffers = Buffers::new(&device);
++            for (mode, transient) in [
++                (StorageMode::Private, false),
++                (StorageMode::Memoryless, false),
++                (StorageMode::Memoryless, true),
++            ] {
++                (device.core().transient_anyway).store(transient, Ordering::Relaxed);
++                let mut td =
++                    TextureDescriptor::new(TextureType::Type2DMultisample, combined, SIDE, SIDE);
++                td.sample_count = 4;
++                td.usage = TextureUsage::RENDER_TARGET;
++                td.storage_mode = mode;
++                let Ok(depth) = device.new_texture_for_views(&td) else {
++                    println!("{name}: no 4-sample {combined:?}");
++                    return;
++                };
++                for (filter, half, alone) in [
++                    (MultisampleDepthResolveFilter::Sample0, 1.0, false),
++                    (MultisampleDepthResolveFilter::Sample0, 1.0, true),
++                    (MultisampleDepthResolveFilter::Min, 0.0, true),
++                    (MultisampleDepthResolveFilter::Max, 1.0, true),
++                ] {
++                    let what =
++                        format!("{name}: {mode:?} transient={transient} {filter:?} alone={alone}");
++                    let usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
++                    let into = one(name, &device, combined, usage, StorageMode::Private, SIDE);
++                    let mut p = pass(&color, Some(&depth));
++                    let z = &mut p.depth_attachment;
++                    z.texture = Some(depth.clone());
++                    z.load_action = LoadAction::Clear;
++                    z.clear_depth = 1.0;
++                    z.store_action = StoreAction::MultisampleResolve;
++                    z.resolve_texture = Some(into.clone());
++                    z.depth_resolve_filter = filter;
++                    p.stencil_attachment.load_action = LoadAction::Clear;
++                    p.stencil_attachment.store_action = StoreAction::DontCare;
++                    if !alone {
++                        p.stencil_attachment.store_action = StoreAction::MultisampleResolve;
++                        p.stencil_attachment.resolve_texture = Some(into.clone());
++                    } else if !able {
++                        let refusal = refused(&device, &p).map(|e| e.to_string());
++                        let gap = gap(RenderPassKind::ResolveFilter).to_string();
++                        assert_eq!(refusal, Some(gap), "{what}");
++                        println!("{what}: refused");
++                        continue;
++                    }
++                    drawn(&what, &device, &p, &four_state, Some(&writes));
++                    let row = u64::from(SIDE) * 4;
++                    let bytes = row * u64::from(SIDE);
++                    let out = buffers.of(&device, &vec![0xee; bytes as usize]);
++                    let command_buffer = queue.command_buffer().expect("a command buffer");
++                    let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
++                    encoder
++                        .copy_from_texture_to_buffer_with_options(
++                            &into,
++                            TexturePlace::default(),
++                            [SIDE, SIDE, 1],
++                            &out,
++                            BufferLayout {
++                                offset: 0,
++                                bytes_per_row: row,
++                                bytes_per_image: bytes,
++                            },
++                            BlitOption::DepthFromDepthStencil,
++                        )
++                        .unwrap_or_else(|error| panic!("{what}: {error}"));
++                    encoder.end_encoding();
++                    run(&what, &command_buffer);
++                    let contents = out.contents().expect("a Shared buffer");
++                    for y in 0..SIDE {
++                        for x in 0..SIDE {
++                            let at = ((y * SIDE + x) * 4) as usize;
++                            // SAFETY: the buffer holds the texels the finished blit wrote.
++                            let got = unsafe {
++                                contents.cast::<u8>().add(at).cast::<f32>().read_unaligned()
++                            };
++                            let want = match coverage(x, y) {
++                                std::cmp::Ordering::Less => 0.0,
++                                std::cmp::Ordering::Greater => 1.0,
++                                // Samples 2 and 3 drawn at depth 0, 0 and 1 cleared to 1.
++                                std::cmp::Ordering::Equal => half,
++                            };
++                            assert_eq!(got, want, "{what}: ({x}, {y})");
++                        }
++                    }
++                    println!("{what}: resolved");
++                }
++            }
++            (device.core().transient_anyway).store(false, Ordering::Relaxed);
++        });
++    }
++
+     /// The clear colour of probe `resolve_texture_usage.m`.
+     const CLEAR: ClearColor = ClearColor {
+         red: 0.25,
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index d6d13d225cc9e3c7efa465804003c7b71d7a2b05..72bace44ae4b79497b49334ba32d2af8bf10971e 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -6462,6 +6462,7 @@ method	metal2vulkan-runtime::Device::recent_command_buffers	pub fn recent_comman
+ method	metal2vulkan-runtime::Device::record_stage_breach	pub fn record_stage_breach(&self, request: &StageRequest, breach: StageBreach)
+ method	metal2vulkan-runtime::Device::release_block	pub fn release_block(&self, block: Block) -> Result<(), Error>
+ method	metal2vulkan-runtime::Device::report_loss	pub fn report_loss(&self, loss: DeviceLoss)
++method	metal2vulkan-runtime::Device::resolves_depth_alone	pub fn resolves_depth_alone(&self) -> bool
+ method	metal2vulkan-runtime::Device::supports_function_pointers	pub fn supports_function_pointers(&self) -> bool
+ method	metal2vulkan-runtime::Device::supports_texture_sample_count	pub fn supports_texture_sample_count(&self, count: u32) -> bool
+ method	metal2vulkan-runtime::Device::take_block	pub fn take_block(&self, class: MemoryClass, len: u64) -> Result<Block, Error>

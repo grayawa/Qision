@@ -1,0 +1,469 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:14:10 +0800
+Subject: [PATCH] Render a pass that only clears at one sample
+
+A pass whose every draw covers whole pixels with one colour, as a draw that
+clears the attachments does, leaves equal samples in each pixel. At several
+samples it costs their fill and the resolve all the same: on an Adreno 840
+the resolve of a cleared pass of two layers takes most of its time.
+
+RenderPassDescriptor::whole_pixels lets the caller say so. Such a pass
+renders into its resolve textures at one sample, with no depth and no
+stencil, where nothing else is wanted of it: every colour is resolved and
+neither loaded nor stored, the depth and the stencil are neither, and there
+is no visibility result and no sample position of its own. Each state draws
+through its content of one sample, kept beside its own as the content for a
+pass that lacks colours is.
+
+The test draws two triangles over the whole target, with a depth, both ways
+and requires equal texels, and requires the pass of four samples wherever
+more is wanted of it.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       |  58 +++++++++
+ crates/metal2vulkan-runtime/src/render.rs     |  32 +++--
+ .../src/render_encoder.rs                     |  18 ++-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ .../src/tests/shader_runs.rs                  | 121 +++++++++++++++++-
+ crates/metal2vulkan/tests/api_signatures.tsv  |   1 +
+ 6 files changed, 209 insertions(+), 22 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index ccaecaed4d7f2472680e5b41796a7d9d1a7ee46e..3eec215583df323b8b149f8e09a55e99cdcb82aa 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -519,9 +519,67 @@ pub struct RenderPassDescriptor {
+     /// state whose vertex function chooses its layer is refused at the draw
+     /// ([`RenderPipelineState::leaves_the_layer_to_its_draws`](crate::RenderPipelineState::leaves_the_layer_to_its_draws)).
+     pub drawn_layer: Option<[u32; 2]>,
++    /// No Metal counterpart: the caller knows that every draw of the pass covers whole pixels,
++    /// gives each pixel one colour and passes its depth and stencil tests, as a draw that clears
++    /// the attachments does. The samples of a pixel are then equal, and its resolve is any of
++    /// them: a pass of several samples whose colours are all resolved and none of them loaded or
++    /// stored, and whose depth and stencil are neither, renders into the resolve textures at one
++    /// sample, with no depth and no stencil, each of its states drawing through its content of one
++    /// sample. Any other pass renders as it would without this. Leaving this `false` is always
++    /// safe.
++    pub whole_pixels: bool,
+ }
+ 
+ impl RenderPassDescriptor {
++    /// The pass of one sample this one renders as where its draws cover whole pixels
++    /// ([`whole_pixels`](Self::whole_pixels)): `None` where they are not known to, or something
++    /// else of the pass is wanted than its resolved colours.
++    pub(crate) fn at_one_sample(&self) -> Option<RenderPassDescriptor> {
++        let dropped = |texture: &Option<Texture>, load, store| {
++            texture.is_none() || (load != LoadAction::Load && store == StoreAction::DontCare)
++        };
++        let (z, s) = (&self.depth_attachment, &self.stencil_attachment);
++        if !self.whole_pixels
++            || self.visibility_result_buffer.is_some()
++            || !self.sample_positions.is_empty()
++            || !dropped(&z.texture, z.load_action, z.store_action)
++            || !dropped(&s.texture, s.load_action, s.store_action)
++        {
++            return None;
++        }
++        let mut single = self.clone();
++        single.depth_attachment = Default::default();
++        single.stencil_attachment = Default::default();
++        single.prefer_own_inputs = false;
++        let mut colors = 0;
++        for c in &mut single.color_attachments {
++            let Some(texture) = &c.texture else {
++                continue;
++            };
++            let into = c.resolve_texture.take()?;
++            let (of, to) = (texture.descriptor(), into.descriptor());
++            let side = |side: u32, level: u32| (side >> level.min(31)).max(1);
++            let alike = of.sample_count > 1
++                && to.sample_count == 1
++                && of.pixel_format == to.pixel_format
++                && side(of.width, c.level) == side(to.width, c.resolve_level)
++                && side(of.height, c.level) == side(to.height, c.resolve_level);
++            if !alike
++                || c.load_action == LoadAction::Load
++                || c.store_action != StoreAction::MultisampleResolve
++            {
++                return None;
++            }
++            c.texture = Some(into);
++            c.level = std::mem::take(&mut c.resolve_level);
++            c.slice = std::mem::take(&mut c.resolve_slice);
++            c.depth_plane = std::mem::take(&mut c.resolve_depth_plane);
++            c.store_action = StoreAction::Store;
++            colors += 1;
++        }
++        (colors > 0).then_some(single)
++    }
++
+     /// No Metal counterpart: the static notes of the pass's clears, its stores into a texture's
+     /// planes (two-plane RGB or converted) and its color resolves, each once,
+     /// in [`PrecisionNote`]'s order, decided by the descriptor alone, never by a clear's colour,
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 9c6e707b0b28abeaa4edad79b941bd0a85c2eae3..d3937290e232b9d0e1c5d96e4822bf5f89fdb79a 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -408,12 +408,13 @@ impl Forms {
+ 
+ /// What a render state's content beside its own was taken for: a pass whose colours of the
+ /// first (one bit an index) it lacks and whose colours of the second it fetches through 2D
+-/// array views ([`RenderPipelineState::for_pass`]), or its draws' bindings and the textures
++/// array views, and which is of one sample where the third says so
++/// ([`RenderPipelineState::for_pass`]), or its draws' bindings and the textures
+ /// alive on the device, as its content is made for them ([`MadeFor`],
+ /// [`RenderPipelineState::for_draws`]).
+ #[derive(PartialEq)]
+ enum Taken {
+-    Pass(u8, u8),
++    Pass(u8, u8, bool),
+     Draws((u8, u64, Aliases, Chroma, Option<Amplified>)),
+ }
+ 
+@@ -4615,7 +4616,7 @@ impl RenderPipelineState {
+     pub fn finish_draw_form(&self, device: &crate::Device, form: &DrawForm) -> Result<(), Error> {
+         let mut state = self.clone();
+         if (form.lacked, form.arrays) != (0, 0) {
+-            state = state.for_colors(device, (form.lacked, form.arrays))?;
++            state = state.for_colors(device, (form.lacked, form.arrays, false))?;
+         }
+         if form.words != 0 || form.amplified.is_some() || !form.textures.is_empty() {
+             let profile = self.inner.compiled.core.translator.profile();
+@@ -4651,7 +4652,9 @@ impl RenderPipelineState {
+     /// for any descriptor that leaves them unset; and with the colours of `arrays` (one bit an
+     /// index) fetched through elements holding 2D array views, at the layer drawn, for a pass whose
+     /// attachments of those colours are 2D array textures ([`RenderCompiled::arrayed_fetches`]),
+-    /// as `LoweringInputs::arrayed_fetches` lowers them. A content of its own, which this state
++    /// as `LoweringInputs::arrayed_fetches` lowers them; and, `single`, of one sample with no depth
++    /// and no stencil, for a pass of several that renders at one
++    /// ([`RenderPassDescriptor::whole_pixels`](crate::RenderPassDescriptor::whole_pixels)). A content of its own, which this state
+     /// keeps among the last two it took (`taken`), taking it again with no key of the
+     /// descriptor and no lookup; else the device's map of contents holds it as any content, and
+     /// the calling thread makes it where the device holds none, its functions lowered again. Its samplers are numbered at this state's
+@@ -4664,12 +4667,12 @@ impl RenderPipelineState {
+     pub(crate) fn for_pass(
+         &self,
+         device: &crate::Device,
+-        (lacked, arrays): (u8, u8),
++        (lacked, arrays, single): (u8, u8, bool),
+         pass: &Pass,
+     ) -> Result<RenderPipelineState, Error> {
+         #[cfg(test)]
+         FOR_PASS.with(|calls| calls.set(calls.get() + 1));
+-        let state = self.for_colors(device, (lacked, arrays))?;
++        let state = self.for_colors(device, (lacked, arrays, single))?;
+         match state.inner.compiled.renders_into(pass) {
+             true => Ok(state),
+             false => Err(Error::Unsupported(Gap::Draw {
+@@ -4682,7 +4685,7 @@ impl RenderPipelineState {
+     fn for_colors(
+         &self,
+         device: &crate::Device,
+-        (lacked, arrays): (u8, u8),
++        (lacked, arrays, single): (u8, u8, bool),
+     ) -> Result<RenderPipelineState, Error> {
+         let refused = || {
+             Error::Unsupported(Gap::Draw {
+@@ -4693,7 +4696,7 @@ impl RenderPipelineState {
+         let Some(descriptor) = &self.inner.descriptor else {
+             return Err(refused());
+         };
+-        let taken = Taken::Pass(lacked, arrays);
++        let taken = Taken::Pass(lacked, arrays, single);
+         let found = lock(&self.inner.taken).find(|k| *k == taken);
+         match found {
+             Some(state) => Ok(state),
+@@ -4704,6 +4707,10 @@ impl RenderPipelineState {
+                         *color = None;
+                     }
+                 }
++                if single {
++                    descriptor.raster_sample_count = 1;
++                    (descriptor.depth_format, descriptor.stencil_format) = (None, None);
++                }
+                 let numbered = (&self.inner.compiled.numbered, &self.inner.numbered.ids);
+                 let state = device.render_pipeline_state(
+                     &descriptor,
+@@ -4720,9 +4727,12 @@ impl RenderPipelineState {
+                         false => Err(refused()),
+                     },
+                 )?;
+-                self.formed(&state, |form| {
+-                    (form.lacked, form.arrays) = (lacked, arrays);
+-                });
++                // A form does not tell a content of one sample: its first draw makes it.
++                if !single {
++                    self.formed(&state, |form| {
++                        (form.lacked, form.arrays) = (lacked, arrays);
++                    });
++                }
+                 let (state, _gone) = lock(&self.inner.taken).keep(taken, state);
+                 Ok(state)
+             }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index b9402e79970b314f7d9818656487954c4bf3b57e..2b436a0cec722690e6a4f3d5355ae54411278c3f 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1227,6 +1227,10 @@ pub struct RenderCommandEncoder {
+     patch_indices: [u64; 2],
+     /// Whether the pipeline state renders into the pass's attachments' formats.
+     renders_into: bool,
++    /// Whether the pass renders the caller's pass of several samples at one
++    /// ([`RenderPassDescriptor::whole_pixels`](crate::RenderPassDescriptor::whole_pixels)), so
++    /// that each state draws through its content of one sample.
++    at_one_sample: bool,
+     /// Which viewports set have a depth range past `[0, 1]` (`set_viewport`), found when they
+     /// are set.
+     depths: Depths,
+@@ -1391,6 +1395,9 @@ impl CommandBuffer {
+         // SAFETY: the encoder holds `building`, whose device handle keeps the core, until it ends;
+         // nothing uses the borrow after that, and a refused descriptor drops it with no use.
+         let core = unsafe { Uncounted::of(building.device.core()) };
++        let single = descriptor.at_one_sample();
++        let at_one_sample = single.is_some();
++        let descriptor = single.as_ref().unwrap_or(descriptor);
+         match begin(&mut building, &core, descriptor) {
+             Ok(Recording {
+                 pass,
+@@ -1425,6 +1432,7 @@ impl CommandBuffer {
+                     factors: None,
+                     patch_indices: [0; 2],
+                     renders_into: false,
++                    at_one_sample,
+                     depths: Depths::default(),
+                     refused: Some(DrawKind::AttachmentFormats),
+                     fold: false,
+@@ -2084,12 +2092,13 @@ impl RenderCommandEncoder {
+         (self.command_buffer).bound(state.inner.tag.load(Relaxed), true);
+         let compiled = &state.inner.compiled;
+         self.renders_into = compiled.renders_into(&self.pass);
+-        let lacked = match self.renders_into {
++        let single = self.at_one_sample && !self.renders_into;
++        let lacked = match self.renders_into || single {
+             true => Some(0),
+             false => compiled.lacked_past(&self.pass),
+         };
+         let arrays = compiled.arrayed_fetches(&self.pass);
+-        let Some(lacked) = lacked.filter(|&lacked| lacked != 0 || arrays != 0) else {
++        let Some(lacked) = lacked.filter(|&lacked| lacked != 0 || arrays != 0 || single) else {
+             // SAFETY: the encoder holds the borrow, and it ends before its command buffer commits.
+             let lent = unsafe { self.building().lend_render_pipeline(state) };
+             self.set_base(lent);
+@@ -2097,13 +2106,14 @@ impl RenderCommandEncoder {
+         };
+         let building = (self.building.as_deref())
+             .expect("an encoder holds its command buffer's recording until it ends");
+-        let (drawn, failed) = match state.for_pass(&building.device, (lacked, arrays), &self.pass) {
++        let taken = (lacked, arrays, single);
++        let (drawn, failed) = match state.for_pass(&building.device, taken, &self.pass) {
+             Ok(made) => (made, None),
+             Err(error) => (state.clone(), Some(error)),
+         };
+         // Where that content failed, the state itself renders into the pass only where it lacked
+         // no colour.
+-        self.renders_into = failed.is_none() || lacked == 0;
++        self.renders_into = failed.is_none() || (lacked == 0 && !single);
+         // SAFETY: as above.
+         let lent = unsafe { self.building().lend_render_pipeline(&drawn) };
+         self.set_base(lent);
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index c5ed6ba4f356c058a74dfc1dadb4223038e79f21..46627aaeaf4248267e3917df7471af5575846047 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -506,6 +506,7 @@ labels! {
+     Fade = "fade",
+     FadeKept = "fade_kept",
+     FadeRefused = "fade_refused",
++    WholePixels = "whole_pixels",
+     FailedIdleWait = "failed_idle_wait",
+     FailedRecordMaking = "failed_record_making",
+     FailedRecordMakingBeginTwice = "failed_record_making_begin_twice",
+diff --git a/crates/metal2vulkan-runtime/src/tests/shader_runs.rs b/crates/metal2vulkan-runtime/src/tests/shader_runs.rs
+index 9e4c6c6c7ccc100c949390615dc6d93061516373..a7584e2b9cd2ab86e17540eb360eab39522a4d95 100644
+--- a/crates/metal2vulkan-runtime/src/tests/shader_runs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shader_runs.rs
+@@ -6,6 +6,7 @@
+ 
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ pub(crate) mod on_device {
++    use crate::render::FOR_PASS;
+     use crate::tests::command::on_device::each_device;
+     use crate::tests::draw::on_device::{floats, run, state, Buffers, SIDE};
+     use crate::tests::fetch_blend::on_device::{library as vertices, Beside};
+@@ -13,8 +14,8 @@ pub(crate) mod on_device {
+     use crate::{
+         Buffer, ClearColor, ColorAttachmentDescriptor, Device, FragmentFacts, FunctionDescriptor,
+         IndexClass, Library, LoadAction, PixelFormat, PrimitiveType, Region, RenderPassDescriptor,
+-        RenderPipelineDescriptor, StageSource, StorageMode, StoreAction, TextureDescriptor,
+-        TextureType, TextureUsage,
++        RenderPipelineDescriptor, SamplePosition, StageSource, StorageMode, StoreAction, Texture,
++        TextureDescriptor, TextureType, TextureUsage,
+     };
+     use metal2vulkan::metal::BlendFactor;
+     use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+@@ -171,21 +172,35 @@ done:
+     /// The texels that draws of `parts`, each a state and its triangles, leave of a cleared
+     /// target of 4 samples a pixel.
+     fn drawn(
++        on: (&str, &Device, &mut dyn Iterator<Item = u32>),
++        parts: &[(&RenderPipelineDescriptor, &[f32])],
++    ) -> (Vec<[u8; 4]>, Vec<FragmentFacts>) {
++        drawn_in(on, parts, |_, _| {})
++    }
++
++    /// [`drawn`] in the pass that `change` makes of it, given what makes a texture of a format at
++    /// 4 samples.
++    fn drawn_in(
+         (name, device, indices): (&str, &Device, &mut dyn Iterator<Item = u32>),
+         parts: &[(&RenderPipelineDescriptor, &[f32])],
++        change: impl FnOnce(&mut RenderPassDescriptor, &mut dyn FnMut(PixelFormat) -> Texture),
+     ) -> (Vec<[u8; 4]>, Vec<FragmentFacts>) {
+-        let mut target = |samples: u32| {
++        let mut made = |format: PixelFormat, samples: u32| {
+             let (ty, storage) = match samples {
+                 1 => (TextureType::Type2D, StorageMode::Shared),
+                 _ => (TextureType::Type2DMultisample, StorageMode::Memoryless),
+             };
+-            let mut t = TextureDescriptor::new(ty, PixelFormat::RGBA8Unorm, SIDE, SIDE);
++            let mut t = TextureDescriptor::new(ty, format, SIDE, SIDE);
+             t.sample_count = samples;
+             t.usage = TextureUsage::RENDER_TARGET;
+             t.storage_mode = storage;
+-            (device.new_texture(&t, indices.next())).unwrap_or_else(|e| panic!("{name}: {e}"))
++            // A depth in its pass alone is reached by no shader, and takes no index.
++            let index = (format == PixelFormat::RGBA8Unorm)
++                .then(|| indices.next())
++                .flatten();
++            (device.new_texture(&t, index)).unwrap_or_else(|e| panic!("{name}: {e}"))
+         };
+-        let shown = target(1);
++        let shown = made(PixelFormat::RGBA8Unorm, 1);
+         let mut pass = RenderPassDescriptor::default();
+         let c = &mut pass.color_attachments[0];
+         c.load_action = LoadAction::Clear;
+@@ -195,9 +210,10 @@ done:
+             blue: 0.6,
+             alpha: 1.0,
+         };
+-        c.texture = Some(target(4));
++        c.texture = Some(made(PixelFormat::RGBA8Unorm, 4));
+         c.resolve_texture = Some(shown.clone());
+         c.store_action = StoreAction::MultisampleResolve;
++        change(&mut pass, &mut |format| made(format, 4));
+         let states: Vec<_> = (parts.iter())
+             .map(|(d, _)| state(name, device, d))
+             .collect();
+@@ -261,6 +277,97 @@ done:
+         table
+     }
+ 
++    /// Two draws over the whole target, in a pass that is told they cover whole pixels: it renders
++    /// at one sample and leaves the texels it left at four. A pass of which more is wanted than its
++    /// resolved colours renders as it did.
++    #[test]
++    fn a_pass_of_whole_pixels_renders_at_one_sample() {
++        let (Some(vertices), Some(library)) = (vertices(Beside::Nothing), library(With::Nothing))
++        else {
++            return;
++        };
++        let mut plain = pipeline((&vertices, &library), "plain", 4, false);
++        let over = |own: [f32; 4]| {
++            let corners = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]];
++            (corners.into_iter())
++                .flat_map(|[x, y]| [[x, y, 0.5, 1.0], own, [0.0; 4]].concat())
++                .collect::<Vec<f32>>()
++        };
++        let (first, last) = (over([0.2, 0.4, 0.6, 1.0]), over([0.8, 0.0, 0.4, 0.2]));
++        plain.depth_format = Some(PixelFormat::Depth32Float);
++        let scene = scattered(24, &[]);
++        each_device(Label::WholePixels, |name, _, device| {
++            (device.grant_indices(IndexClass::Texture, 4096, 512)).expect("indices");
++            let mut indices = 4096u32..;
++            let mut draw = |parts: &[&[f32]], whole, change: fn(&mut RenderPassDescriptor)| {
++                let parts: Vec<_> = parts.iter().map(|table| (&plain, *table)).collect();
++                let before = FOR_PASS.with(std::cell::Cell::get);
++                let (texels, _) = drawn_in((name, &device, &mut indices), &parts, |pass, made| {
++                    pass.depth_attachment.texture = Some(made(PixelFormat::Depth32Float));
++                    pass.depth_attachment.load_action = LoadAction::Clear;
++                    pass.depth_attachment.store_action = StoreAction::DontCare;
++                    pass.whole_pixels = whole;
++                    change(pass);
++                });
++                (texels, FOR_PASS.with(std::cell::Cell::get) - before)
++            };
++            let four = draw(&[&first, &last], false, |_| {});
++            assert_eq!(four.1, 0, "{name}");
++            assert!(four.0.iter().all(|&t| t == [204, 0, 102, 51]), "{name}");
++            let one = draw(&[&first, &last], true, |_| {});
++            assert_eq!(
++                one.1, 2,
++                "{name}: each state through its content of one sample"
++            );
++            assert_eq!(one.0, four.0, "{name}");
++            // A clear alone, and draws of one sample that leave some of it.
++            let clear = draw(&[], true, |_| {});
++            assert_eq!(clear.0, draw(&[], false, |_| {}).0, "{name}: the clear");
++            let edges = draw(&[&scene], false, |_| {});
++            assert_ne!(
++                edges.0,
++                draw(&[&scene], true, |_| {}).0,
++                "{name}: the edges"
++            );
++            // What more may be wanted of a pass: a load, every sample of a colour or of the depth.
++            for change in [
++                (|p| p.color_attachments[0].store_action = StoreAction::StoreAndMultisampleResolve)
++                    as fn(&mut RenderPassDescriptor),
++                |p| p.sample_positions = vec![SamplePosition { x: 0.5, y: 0.5 }; 4],
++                |p| p.color_attachments[0].load_action = LoadAction::Load,
++                |p| p.depth_attachment.store_action = StoreAction::Store,
++            ] {
++                let mut pass = RenderPassDescriptor {
++                    whole_pixels: true,
++                    ..Default::default()
++                };
++                let mut made = |format, samples: u32| {
++                    let ty = match samples {
++                        1 => TextureType::Type2D,
++                        _ => TextureType::Type2DMultisample,
++                    };
++                    let mut t = TextureDescriptor::new(ty, format, SIDE, SIDE);
++                    t.sample_count = samples;
++                    t.usage = TextureUsage::RENDER_TARGET;
++                    t.storage_mode = StorageMode::Private;
++                    let index = (format == PixelFormat::RGBA8Unorm).then(|| indices.next());
++                    (device.new_texture(&t, index.flatten()))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"))
++                };
++                let c = &mut pass.color_attachments[0];
++                c.texture = Some(made(PixelFormat::RGBA8Unorm, 4));
++                c.resolve_texture = Some(made(PixelFormat::RGBA8Unorm, 1));
++                c.load_action = LoadAction::Clear;
++                c.store_action = StoreAction::MultisampleResolve;
++                pass.depth_attachment.texture = Some(made(PixelFormat::Depth32Float, 4));
++                pass.depth_attachment.store_action = StoreAction::DontCare;
++                assert!(pass.at_one_sample().is_some(), "{name}");
++                change(&mut pass);
++                assert!(pass.at_one_sample().is_none(), "{name}");
++            }
++        });
++    }
++
+     /// The fade over a scene of dark and light triangles: with one sample for its factor it runs
+     /// once per pixel, and leaves the bits it left with each sample's own but at a pixel that is an
+     /// edge of the scene and lies in the fade's border.
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 205541959aec2f1ba70d02d17c38fadf9c996192..43a444d1de34aeaca5f49747cf3cdeb664209cc8 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -2043,6 +2043,7 @@ field	metal2vulkan-runtime::RenderPassDescriptor.tile_height	pub tile_height: u3
+ field	metal2vulkan-runtime::RenderPassDescriptor.tile_width	pub tile_width: u32
+ field	metal2vulkan-runtime::RenderPassDescriptor.visibility_result_buffer	pub visibility_result_buffer: Option<Buffer>
+ field	metal2vulkan-runtime::RenderPassDescriptor.visibility_result_type	pub visibility_result_type: VisibilityResultType
++field	metal2vulkan-runtime::RenderPassDescriptor.whole_pixels	pub whole_pixels: bool
+ field	metal2vulkan-runtime::RenderPassStencilAttachmentDescriptor.clear_stencil	pub clear_stencil: u32
+ field	metal2vulkan-runtime::RenderPassStencilAttachmentDescriptor.level	pub level: u32
+ field	metal2vulkan-runtime::RenderPassStencilAttachmentDescriptor.load_action	pub load_action: LoadAction

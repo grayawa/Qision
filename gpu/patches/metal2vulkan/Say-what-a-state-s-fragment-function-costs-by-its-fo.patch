@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:22:03 +0800
+Subject: [PATCH] Say what a state's fragment function costs by its form
+
+A trace that names a pass's pipelines by their tags could not say which of
+them run once for each sample, or how long their code is.
+RenderPipelineState::fragment_facts gives both, and whether the function
+reads a colour of the pass. The facts are read once, as the state is made.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/lib.rs        |  2 +-
+ crates/metal2vulkan-runtime/src/render.rs     | 52 +++++++++++++++++++
+ .../src/tests/indirect.rs                     |  1 +
+ .../metal2vulkan-runtime/src/tests/render.rs  | 15 ++++++
+ 4 files changed, 69 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index fdddd7ce298c338cc6011ff86ed6a0298ad03ce9..5b3d1571e5033454bd20a16993c6875ba9da843d 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -183,7 +183,7 @@ pub use pipeline::{ComputePipelineState, DispatchVariant};
+ pub use pixel_format_info::{PixelFormatInfo, TextureLevelInfo, TextureLevelQuery};
+ pub use positions::SamplePosition;
+ pub use queue::CommandQueue;
+-pub use render::{DrawForm, RenderPipelineState};
++pub use render::{DrawForm, FragmentFacts, RenderPipelineState};
+ pub use render_encoder::{
+     IndexBuffer, PatchIndexBuffers, RenderCommandEncoder, ScissorRect,
+     VertexAmplificationViewMapping, Viewport, VisibilityResultMode,
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 91803bb370ca6226268093d2ce883222c72be251..475a2e29527b08ff7a60c97ac93116c4ce3a87a7 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -689,6 +689,8 @@ pub(crate) struct Draws {
+     pub(crate) reads_primitive_id: bool,
+     /// The fragment function reads the `FrontFacing` SPIR-V builtin (`[[front_facing]]`).
+     pub(crate) reads_front_facing: bool,
++    /// What the fragment function costs by its form ([`RenderPipelineState::fragment_facts`]).
++    pub(crate) fragment: FragmentFacts,
+     /// A vertex function reads a draw base, which may be its `[[base_vertex]]`.
+     pub(crate) reads_draw_bases: bool,
+     /// The push offset of the bit the fragment function keeps its fragments for
+@@ -2517,6 +2519,10 @@ fn draws(
+     fetched.dedup();
+     planes_fetched.sort_unstable();
+     planes_fetched.dedup();
++    let fragment = FragmentFacts::of(
++        &pipeline.stages,
++        !fetched.is_empty() || in_place_colors != 0,
++    );
+     let offsets = (blocks == [None; TABLES])
+         .then(|| Box::new(OffsetLayout::new(&fields, &bindings, &buffers)));
+     let vertex_writes = translated.writes_unbound_resources
+@@ -2565,6 +2571,7 @@ fn draws(
+         selects_viewport: pipeline.graphics.writes_viewport_index,
+         reads_primitive_id: pipeline.graphics.reads_primitive_id,
+         reads_front_facing,
++        fragment,
+         reads_draw_bases: pipeline
+             .dependencies
+             .iter()
+@@ -2576,6 +2583,46 @@ fn draws(
+     Ok((draws, (numbered, constexprs)))
+ }
+ 
++/// No Metal counterpart: what a render pipeline state's fragment function is as the runtime runs it
++/// ([`RenderPipelineState::fragment_facts`]), for a consumer that says where a pass's time goes.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct FragmentFacts {
++    /// It runs once for each sample a primitive covers, not once a pixel: its module has SPIR-V's
++    /// `SampleRateShading`.
++    pub per_sample: bool,
++    /// It reads a colour attachment of the pass (`[[color(n)]]`).
++    pub reads_color: bool,
++    /// The words of its SPIR-V module, the longest where it has more than one form; 0 for a state
++    /// with no fragment function.
++    pub words: u32,
++}
++
++impl FragmentFacts {
++    /// Of a pipeline's `stages`, whose fragment function reads a colour where `reads_color`.
++    fn of(stages: &[metal2vulkan::pipeline::StageModule], reads_color: bool) -> FragmentFacts {
++        let modules = || {
++            (stages.iter())
++                .filter(|s| s.stage == metal2vulkan::vk::ShaderStage::FRAGMENT)
++                .map(|s| &s.spirv)
++        };
++        FragmentFacts {
++            per_sample: modules().any(|words| runs_per_sample(words)),
++            reads_color,
++            words: (modules().map(|words| words.len()).max()).map_or(0, |len| len as u32),
++        }
++    }
++}
++
++/// Whether the SPIR-V module `words` has the capability `SampleRateShading`: the capabilities come
++/// first, after a header of five words.
++fn runs_per_sample(words: &[u32]) -> bool {
++    const OP_CAPABILITY: u32 = 2 << 16 | 17;
++    const SAMPLE_RATE_SHADING: u32 = 35;
++    (words.get(5..).unwrap_or(&[]).chunks_exact(2))
++        .take_while(|op| op[0] == OP_CAPABILITY)
++        .any(|op| op[1] == SAMPLE_RATE_SHADING)
++}
++
+ /// Whether any fragment stage's SPIR-V module decorates an input with `BuiltIn FrontFacing`.
+ fn fragment_reads_front_facing(stages: &[metal2vulkan::pipeline::StageModule]) -> bool {
+     const OP_FUNCTION: u32 = 54;
+@@ -4862,6 +4909,11 @@ impl RenderPipelineState {
+         self.inner.tag.load(Relaxed)
+     }
+ 
++    /// No Metal counterpart: what its fragment function is as the runtime runs it.
++    pub fn fragment_facts(&self) -> FragmentFacts {
++        self.inner.compiled.draws.fragment
++    }
++
+     /// No Metal counterpart: the translator's notes of where this pipeline's answers may differ
+     /// from Metal's, of its modules ([`PrecisionNote`]), and
+     /// [`PrecisionNote::SwizzledOpaqueBlackBorder`] where a function samples through a constexpr
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index 3ff78b446443d65c97d870ab0dae3d21d9c71116..915fd6a9c2fbec00e2d22b289a993aabc5cdf4aa 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -133,6 +133,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+         selects_viewport: false,
+         reads_primitive_id: false,
+         reads_front_facing: false,
++        fragment: crate::FragmentFacts::default(),
+         reads_draw_bases: false,
+         stencil_bit: None,
+         amplification: Vec::new(),
+diff --git a/crates/metal2vulkan-runtime/src/tests/render.rs b/crates/metal2vulkan-runtime/src/tests/render.rs
+index 216a7cbc562e6f1952fdf20d0b40a18c0dd7baed..b32d9c8cadd16f39db3a610e4f9e5a07c19c91af 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render.rs
+@@ -141,6 +141,21 @@ mod on_device {
+                 forms(&device),
+                 "{name}: the fill's pipeline"
+             );
++            let facts = made_state.fragment_facts();
++            assert!(
++                facts.per_sample && !facts.reads_color && facts.words > 5,
++                "{name}: {facts:?}"
++            );
++            let mut plain = d.clone();
++            plain.fragment = None;
++            plain.color_attachments[0] = None;
++            plain.rasterization_enabled = false;
++            let facts = state(name, &device, &plain).fragment_facts();
++            assert_eq!(
++                facts,
++                crate::FragmentFacts::default(),
++                "{name}: no fragment"
++            );
+             drop(made_state);
+         });
+     }

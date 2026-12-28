@@ -1,0 +1,491 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:07:32 +0800
+Subject: [PATCH] Begin a pass again after a tile function only for a draw
+
+A tile function ends the pass's rendering, and the rendering began again
+at once. Where another tile function or the encoder's end came next, that
+was a rendering without a draw: it loaded and stored every attachment for
+nothing. A layer of visionOS's shell ends with two tile functions, so each
+of its pictures had two of these.
+
+The rendering now stays ended until the next draw begins it again, loading
+what the attachments hold. What is recorded before that draw goes outside
+any rendering, as before a pass's first draw, and a pass that takes its own
+inputs upgrades there without a further interrupt. A pass that resolves
+begins again at once as before, since its last end resolves.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     |  89 +++++++++--
+ .../src/render_encoder/tile.rs                |   7 +-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ .../src/tests/render_pass.rs                  |  64 ++++++++
+ .../src/tests/tile_dispatch.rs                | 139 +++++++++++++++++-
+ 5 files changed, 286 insertions(+), 14 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 3d49e656ac2c4528e02ddb689b6cffe34071974f..0c739c969b9e9cf01692dd4cbab72bda26afac2d 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1297,6 +1297,9 @@ pub struct RenderCommandEncoder {
+     /// The pass's rendering began ([`rendering`](Self::rendering)): at the encoder's first command
+     /// that records into it, or at its end where it owes one; until then nothing ends it.
+     begun: bool,
++    /// The rendering that began ended for a tile function, and no draw followed yet: the next one
++    /// begins it again, loading what it stored ([`leave`](Self::leave)).
++    left: bool,
+     /// A copy back the encoder's work took left the pass's attachments and resolve textures
+     /// behind their next write, which marks them written again
+     /// ([`written_again`](Self::written_again)).
+@@ -1464,6 +1467,7 @@ impl CommandBuffer {
+                     drew: false,
+                     pass_drew: false,
+                     begun: false,
++                    left: false,
+                     took_back: false,
+                     owed: false,
+                     moved: Vec::new(),
+@@ -3957,7 +3961,7 @@ impl RenderCommandEncoder {
+     fn feedback_moves(&mut self, moves: Vec<Move>) -> Result<(), Error> {
+         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+         // Before its attachments' layouts change below, which the next begin names.
+-        if (moves.iter()).any(|m| self.pass.clears(m.moved.image)) {
++        if !self.left && (moves.iter()).any(|m| self.pass.clears(m.moved.image)) {
+             if !self.begun {
+                 self.discard_allowed = false;
+             }
+@@ -7273,8 +7277,18 @@ impl RenderCommandEncoder {
+     /// what its load clears ([`interrupt`](Self::interrupt)), and at the encoder's end where it
+     /// owes one. Until then the encoder's pre-draw work records ahead of it on the primary without
+     /// an empty render-pass interruption, and an encoder that owes none records none
+-    /// (`Metrics::renderings_not_begun`).
++    /// (`Metrics::renderings_not_begun`). Where a tile function ended the rendering
++    /// ([`leave`](Self::leave)), it begins again here, loading what it stored.
+     fn rendering(&mut self) -> Result<(), Error> {
++        if self.left {
++            // The twin that loads every attachment, of the objects the pass has now.
++            if let Some(objects) = &self.pass.objects {
++                objects.resume(&self.core)?;
++            }
++            // SAFETY: as in `resume`, `leave` having left the command buffer outside any.
++            unsafe { self.pass.begin(&self.core.device, self.command, true) };
++            self.left = false;
++        }
+         if self.begun {
+             return Ok(());
+         }
+@@ -7407,6 +7421,12 @@ impl RenderCommandEncoder {
+         self.inputs.map_or(0, |(_, written)| written)
+     }
+ 
++    /// Whether the command buffer records inside the pass's rendering.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn inside_for_test(&self) -> bool {
++        self.begun && !self.left
++    }
++
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fn interrupt_for_test(&mut self) -> Result<(), Error> {
+         self.ordered()
+@@ -7498,6 +7518,21 @@ impl RenderCommandEncoder {
+         // The upgraded pass loads the single-subpass prefix. Make that twin before
+         // ending the current rendering, while failure can still leave it intact.
+         own.resume(&self.core)?;
++        if self.left {
++            // The prefix ended for a tile function, whose barrier ordered it: the next begin
++            // names the upgraded pass.
++            let building = (self.building.as_mut())
++                .expect("an encoder holds its command buffer's recording until it ends");
++            building.keep_render_pass(own.held());
++            self.pass.objects = Some(own);
++            self.can_upgrade_own_inputs = false;
++            self.inputs_bound = false;
++            self.dirty = ALL;
++            self.topology = None;
++            self.recorded = None;
++            self.push_filled = false;
++            return Ok(());
++        }
+         self.count_pauses()?;
+         self.execute_deferred(false);
+         self.discard_allowed = false;
+@@ -7559,7 +7594,8 @@ impl RenderCommandEncoder {
+         loaded: bool,
+         record: impl FnOnce(&mut Building, &Core) -> Result<(), Error>,
+     ) -> Result<(), Error> {
+-        if !self.begun && !loaded {
++        // A rendering a tile function ended wrote what it loads and stores already.
++        if self.left || (!self.begun && !loaded) {
+             let building = (self.building.as_deref_mut())
+                 .expect("an encoder holds its command buffer's recording until it ends");
+             return record(building, &self.core);
+@@ -7574,8 +7610,12 @@ impl RenderCommandEncoder {
+ 
+     /// Ends the pass's rendering for [`interrupt`](Self::interrupt), beginning it first where it
+     /// had not begun: once this answers, the command buffer records outside any rendering until
+-    /// [`resume`](Self::resume), which the caller calls whatever it recorded.
++    /// [`resume`](Self::resume) or [`leave`](Self::leave), one of which the caller calls whatever
++    /// it recorded. Nothing where a tile function ended the rendering and no draw began it again.
+     fn suspend(&mut self) -> Result<(), Error> {
++        if self.left {
++            return Ok(());
++        }
+         // Without the loop, the begin again names the twin that loads every attachment, made
+         // before the rendering begins or ends here, so a failed make leaves the pass as it was.
+         self.ensure_pass_objects()?;
+@@ -7625,12 +7665,33 @@ impl RenderCommandEncoder {
+         // and what was recorded since `suspend` orders itself after the rendering and before the
+         // next by barriers of its own.
+         unsafe { self.pass.begin(&core.device, self.command, true) };
++        self.anew();
++    }
++
++    /// What the encoder keeps of a rendering, as one that holds no draw yet.
++    fn anew(&mut self) {
+         self.wrote = false;
+         self.in_place_first_pending = true;
+         self.in_place_unflagged = false;
+         (self.drew_here, self.fetch_hazards, self.fetch_tail) = (false, FETCH_RESTART, false);
+     }
+ 
++    /// After [`suspend`](Self::suspend), in place of [`resume`](Self::resume), where a draw may not
++    /// follow: the rendering stays ended until the next draw begins it again
++    /// ([`rendering`](Self::rendering)), so that a tile function after this one, or the encoder's
++    /// end, costs no rendering without a draw, which would load and store every attachment. A
++    /// pass that resolves begins again at once: its last rendering's end resolves what the tile
++    /// function wrote.
++    fn leave(&mut self) {
++        if self.pass.resolving {
++            // `suspend` left a pass that resolves only where it was rendering.
++            self.resume();
++            return;
++        }
++        self.anew();
++        self.left = true;
++    }
++
+     /// Keeps what the pass wrote for the barriers after it (`crate::unseen`): its attachments and
+     /// resolve textures by name, and as memory what its functions wrote since the rendering last
+     /// began (an interrupt's barrier reaches every command), the visibility results and what the
+@@ -7733,7 +7794,11 @@ impl RenderCommandEncoder {
+         if self.begun || !self.pass.resolving || self.pass.clears_any() || self.results.open() {
+             return false;
+         }
+-        if self.pass.depth.as_ref().is_some_and(|d| d.resolve.is_some())
++        if self
++            .pass
++            .depth
++            .as_ref()
++            .is_some_and(|d| d.resolve.is_some())
+             || self
+                 .pass
+                 .stencil
+@@ -7766,7 +7831,8 @@ impl RenderCommandEncoder {
+                         .image_usage()
+                         .contains(vk::ImageUsageFlags::TRANSFER_DST));
+             let src_fmt = TextureObject::object(&t.texture).resolve_backing_format(false);
+-            let dst_fmt = TextureObject::object(&r.texture).resolve_backing_format(r.copy.is_some());
++            let dst_fmt =
++                TextureObject::object(&r.texture).resolve_backing_format(r.copy.is_some());
+             if !src_ok
+                 || !dst_ok
+                 || src_fmt != Some(t.attachment.format)
+@@ -7926,12 +7992,15 @@ impl RenderCommandEncoder {
+         let device = &core.device;
+         if self.begun {
+             // SAFETY: the command buffer is inside the pass's rendering, which nothing else
+-            // records into while the encoder holds it, and keeps the query's pool until it
+-            // retires.
++            // records into while the encoder holds it, or, where a tile function left it, outside
++            // any, where a query no draw began begins and ends; it keeps the query's pool until
++            // it retires.
+             unsafe {
+                 self.results.end(device, self.command);
+-                loop_ends(core, &mut building, self.command);
+-                self.pass.end(device, self.command);
++                if !self.left {
++                    loop_ends(core, &mut building, self.command);
++                    self.pass.end(device, self.command);
++                }
+             }
+         }
+         if let Some(trace) = building.pass_trace() {
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder/tile.rs b/crates/metal2vulkan-runtime/src/render_encoder/tile.rs
+index a25e6ead36de0d01c4b9ce0658843c725ee5cfad..bb3252ee169d67dc143bcf77ba55005ebd5c1e20 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder/tile.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder/tile.rs
+@@ -8,7 +8,8 @@
+ //! each colour attachment the function reaches into memory of its own, the function runs as a
+ //! compute dispatch of one threadgroup a tile, which reads and stores them at the addresses it is
+ //! pushed (`PushField::TileAttachment`), a second copy brings those it may store back, and the
+-//! rendering begins again, loading what the attachments hold. The memory begins as the attachment's
++//! rendering begins again at the next draw, loading what the attachments hold: a tile function
++//! after this one, or the encoder's end, begins none. The memory begins as the attachment's
+ //! texels, so the copy back leaves the pixels of tiles the dispatch does not run as they were. A
+ //! barrier that reaches every command stands before and after, so the function sees the draws before
+ //! it, and the draws after it what it wrote, as Metal orders them. No attachment takes a usage for
+@@ -374,7 +375,7 @@ impl RenderCommandEncoder {
+         })();
+         let building = (self.building.as_deref_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+-        // Whatever was recorded comes before the rendering that begins again.
++        // Whatever was recorded comes before the rendering that begins again, at the next draw.
+         let ordered = building.ordered_command().map(|command| {
+             building.barrier(command, Reach::Commands, Metric::OtherBarriers);
+             if let Some(trace) = building.pass_trace() {
+@@ -384,7 +385,7 @@ impl RenderCommandEncoder {
+         building.count(Metric::TileDispatches);
+         // A copy back the dispatch took may have left the pass's attachments behind.
+         self.took_back |= building.copies_over();
+-        self.resume();
++        self.leave();
+         recorded.and(ordered)
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index c4d137cdbb31c5b17a63256d36936b1193d413b0..3d7093f606deb25f87804fa6cfb11712f30a8e15 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -1167,6 +1167,7 @@ labels! {
+     TiledWrites = "tiled_writes",
+     TileDispatch = "tile_dispatch",
+     TileDispatchRefusals = "tile_dispatch_refusals",
++    TileDispatchesInARow = "tile_dispatches_in_a_row",
+     TileStores = "tile_stores",
+     TwoPlaneFourColorFetch = "two_plane_four_color_fetch",
+     TwoPlaneHandleEdge = "two_plane_handle_edge",
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index db773fc5d7911afdb7af7cf93c856f3d9fd1a6c8..20c8b133e6924621e80fb7dceb940b871b4384e0 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -860,6 +860,70 @@ mod on_device {
+                 "{name}: mixed pass pixels (BLUE + GREEN)"
+             );
+ 
++            // 2b. The same with a tile function between: it ends the single-subpass rendering, and
++            // draw 1 begins the pass again, upgraded, at no further interrupt. The pixels are what
++            // one encoder a step leaves.
++            let tiles = metal2vulkan_devtools::engine_dir().join("../tile_pass/tile_pass.ll");
++            if let Some(tiles) = crate::tests::extended_range::on_device::library_at(&tiles) {
++                let mut d = metal2vulkan::pipeline::TileRenderPipelineDescriptor::new(
++                    crate::StageSource::Function(crate::FunctionDescriptor::new(
++                        tiles.function("tile_store").expect("the function"),
++                    )),
++                );
++                d.color_attachment_formats[0] = Some(PixelFormat::RGBA8Unorm);
++                let tile = device
++                    .new_tile_render_pipeline_state(&d, crate::tests::no_constexpr_samplers)
++                    .unwrap_or_else(|e| panic!("{name}: the tile function's state: {e}"));
++                let grid = (SIDE as u32).div_ceil(32) * 32;
++                let mut held = Buffers::sized(&device, 1 << 20);
++                let records = held.of(&device, &vec![0u8; (grid * grid) as usize * 32]);
++                let arguments: Vec<u8> = [SIDE as u32, SIDE as u32, 32, 32, grid, grid]
++                    .into_iter()
++                    .flat_map(u32::to_le_bytes)
++                    .collect();
++                let encoded = |apart: bool| {
++                    let before = counters.metrics();
++                    let cb = queue.command_buffer().expect("cb");
++                    let mut load = pass(&color, None);
++                    load.color_attachments[0].load_action = crate::LoadAction::Load;
++                    let mut enc = cb.render_command_encoder(&pass(&color, None)).expect("enc");
++                    draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
++                    draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
++                    draw(enc.set_render_pipeline_state(&plain_state));
++                    draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                    if apart {
++                        enc.end_encoding();
++                        enc = cb.render_command_encoder(&load).expect("enc");
++                    }
++                    draw(enc.set_tile_render_pipeline_state(&tile));
++                    draw(enc.set_tile_buffer(Some(&records), 0, 0));
++                    draw(enc.set_tile_bytes(&arguments, 1));
++                    draw(enc.dispatch_threads_per_tile([32, 32, 1]));
++                    if apart {
++                        enc.end_encoding();
++                        enc = cb.render_command_encoder(&load).expect("enc");
++                        draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
++                        draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
++                    }
++                    draw(enc.set_fragment_texture(Some(&color), 0));
++                    draw(enc.set_render_pipeline_state(&own_state));
++                    draw(enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++                    if uses_own {
++                        assert!(enc.is_own_inputs(), "{name}: apart {apart}: upgraded");
++                    }
++                    enc.end_encoding();
++                    run(name, &cb);
++                    let ended =
++                        counters.metrics().rendering_interrupts - before.rendering_interrupts;
++                    (read(&color, 4), ended)
++                };
++                let (want, _) = encoded(true);
++                let (got, ended) = encoded(false);
++                assert!(got == want, "{name}: a tile function before the upgrade");
++                assert_eq!(ended, 1, "{name}: the tile function's interrupt alone");
++                println!("{name}: own inputs {uses_own}, two subpasses {adreno}, tile function");
++            }
++
+             // 3. Draw-0 in-place read: opens directly in `own_inputs` with 0 interrupts.
+             // On feedback-loop devices, `feedback_moves` opens the cleared pass before moving the
+             // attachment into the feedback layout, which counts 1 interruption.
+diff --git a/crates/metal2vulkan-runtime/src/tests/tile_dispatch.rs b/crates/metal2vulkan-runtime/src/tests/tile_dispatch.rs
+index 7d0738faad5ee92e0bb7ef7d36bbc45384e489f6..6fe9672d1d366a14ba003f2d9f6685384757611d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/tile_dispatch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/tile_dispatch.rs
+@@ -17,7 +17,7 @@ use crate::{
+     HostBytes, IndexClass, Library, LoadAction, PixelFormat, PrimitiveType, Refusal, Region,
+     RenderCommandEncoder, RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineState,
+     ScissorRect, StageSource, StorageMode, StoreAction, Texture, TextureDescriptor, TextureType,
+-    TextureUsage, TileRenderPipelineState,
++    TextureUsage, TileRenderPipelineState, VisibilityResultMode,
+ };
+ use metal2vulkan::metal::PrimitiveTopologyClass;
+ use metal2vulkan::pipeline::TileRenderPipelineDescriptor;
+@@ -574,6 +574,143 @@ fn every_device_keeps_what_tile_functions_store() {
+     });
+ }
+ 
++/// A tile function ends the pass's rendering, which begins again at the next draw and at nothing
++/// else: two tile functions in a row end it once, and the encoder's end after them begins none.
++/// What the attachment holds and what a visibility result counted are what one encoder a step
++/// leaves, each loading and storing.
++#[test]
++fn every_device_begins_a_pass_again_after_tile_functions_only_for_a_draw() {
++    let Some(library) = library() else {
++        return;
++    };
++    #[derive(Clone, Copy, PartialEq, Debug)]
++    enum Step {
++        Draw(f32),
++        Tile,
++        Barrier,
++    }
++    use Step::{Barrier, Draw, Tile};
++    // The steps, and the renderings the pass ends before its last.
++    const PASSES: [(&[Step], u64); 7] = [
++        (&[Draw(7.0), Tile], 1),
++        (&[Draw(7.0), Tile, Tile], 1),
++        (&[Draw(7.0), Tile, Tile, Draw(9.0)], 1),
++        (&[Draw(7.0), Tile, Barrier, Tile, Barrier, Draw(9.0)], 1),
++        (&[Draw(7.0), Tile, Draw(9.0), Tile, Tile], 2),
++        (&[Tile, Tile], 1),
++        (&[Tile, Tile, Draw(9.0)], 1),
++    ];
++    each_device(Label::TileDispatchesInARow, |name, _, device| {
++        (device.grant_indices(IndexClass::Texture, 1, 1)).expect("a texture index");
++        let counters = device.counters();
++        let area = [WIDTH, HEIGHT];
++        let format = PixelFormat::RGBA16Float;
++        let state = drawn(&device, &library, format, true);
++        let tile = tiled(&device, &library, "tile_store", format);
++        let grid = area.map(|side| side.div_ceil(32) * 32);
++        let len = (grid[0] * grid[1] * LAYERS) as usize * 32;
++        let mut buffers = Buffers::sized(&device, 1 << 20);
++        let records = buffers.of(&device, &vec![0xff; len]);
++        let arguments: Vec<u8> = [WIDTH, HEIGHT, 32, 32, grid[0], grid[1]]
++            .into_iter()
++            .flat_map(u32::to_le_bytes)
++            .collect();
++        let queue = device.new_command_queue(2).expect("a queue");
++        let run_steps = |steps: &[Step], load, counted: bool, apart: bool| {
++            let what = format!("{name}: {steps:?}, {load:?}, counted {counted}, apart {apart}");
++            let texture = device
++                .new_texture_for_views(&array(format, area, TextureUsage::RENDER_TARGET))
++                .unwrap_or_else(|e| panic!("{what}: the target: {e}"));
++            let bytes = (WIDTH * HEIGHT) as usize * unit(format);
++            for layer in 0..LAYERS {
++                fill(&texture, area, layer, &loaded(format, layer, bytes));
++            }
++            let mut buffers = Buffers::sized(&device, 1 << 12);
++            let counts = buffers.of(&device, &[0u8; 64]);
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            let begin = |load| {
++                let mut pass = pass_of(&texture, LAYERS, 32, load);
++                pass.visibility_result_buffer = counted.then(|| counts.clone());
++                encoder(&command_buffer, &pass)
++            };
++            let before = counters.metrics().rendering_interrupts;
++            let mut open = Some(begin(load));
++            if let (Some(e), true) = (&mut open, counted && !apart) {
++                (e.set_visibility_result_mode(VisibilityResultMode::Counting, 0)).expect("a mode");
++            }
++            for (at, step) in steps.iter().enumerate() {
++                if apart && at > 0 {
++                    // One encoder of a command buffer is open at a time.
++                    open.take().expect("an encoder").end_encoding();
++                    open = Some(begin(LoadAction::Load));
++                }
++                let e = open.as_mut().expect("an encoder");
++                match *step {
++                    Draw(tag) => {
++                        if counted && apart {
++                            let mode = VisibilityResultMode::Counting;
++                            (e.set_visibility_result_mode(mode, 8 * at as u64)).expect("a mode");
++                        }
++                        e.set_render_pipeline_state(&state).expect("the state");
++                        e.set_fragment_bytes(&tag.to_le_bytes(), 0).expect("tag");
++                        if tag == 9.0 {
++                            e.set_scissor_rect(ScissorRect {
++                                x: 5,
++                                y: 3,
++                                width: 40,
++                                height: 30,
++                            });
++                        }
++                        e.draw_primitives(PrimitiveType::Triangle, 0, 3, LAYERS, 0)
++                            .unwrap_or_else(|e| panic!("{what}: a draw: {e}"));
++                        assert!(e.inside_for_test(), "{what}: step {at}: a draw");
++                    }
++                    Tile => {
++                        e.set_tile_render_pipeline_state(&tile).expect("the tile");
++                        e.set_tile_buffer(Some(&records), 0, 0).expect("records");
++                        e.set_tile_bytes(&arguments, 1).expect("arguments");
++                        e.dispatch_threads_per_tile([32, 32, 1])
++                            .unwrap_or_else(|e| panic!("{what}: a tile function: {e}"));
++                        assert!(!e.inside_for_test(), "{what}: step {at}: a tile function");
++                    }
++                    Barrier => {
++                        e.memory_barrier().expect("a barrier");
++                        assert!(!e.inside_for_test(), "{what}: step {at}: a barrier");
++                    }
++                }
++            }
++            open.take().expect("an encoder").end_encoding();
++            let ended = counters.metrics().rendering_interrupts - before;
++            run(name, &command_buffer);
++            let contents = counts.contents().expect("a Shared buffer");
++            // SAFETY: the buffer is 64 bytes, alive, and its GPU work is done.
++            let counted = unsafe { std::slice::from_raw_parts(contents.as_ptr(), 64) };
++            let count: u64 = (counted.chunks_exact(8))
++                .map(|word| u64::from_le_bytes(word.try_into().expect("8 bytes")))
++                .sum();
++            (layers_of(&texture, area, unit(format)), count, ended)
++        };
++        for (steps, interrupts) in PASSES {
++            for load in [LoadAction::Load, LoadAction::Clear] {
++                for counted in [false, true] {
++                    let what = format!("{name}: {steps:?}, {load:?}, counted {counted}");
++                    let (want, all, _) = run_steps(steps, load, counted, true);
++                    let (got, count, ended) = run_steps(steps, load, counted, false);
++                    assert!(got == want, "{what}: the attachment");
++                    assert_eq!(count, all, "{what}: the samples counted");
++                    assert_eq!(ended, interrupts, "{what}: renderings ended early");
++                    let draws = steps.iter().any(|step| matches!(step, Draw(_)));
++                    assert_eq!(count > 0, counted && draws, "{what}: a count");
++                }
++            }
++        }
++        println!(
++            "{name}: {} passes with tile functions in a row",
++            PASSES.len() * 4
++        );
++    });
++}
++
+ /// What the runtime does not run of a tile dispatch is refused at the call, never run wrong, and
+ /// the pass goes on.
+ #[test]

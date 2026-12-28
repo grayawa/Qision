@@ -1,0 +1,595 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:41:13 +0800
+Subject: [PATCH] Test what an amplified pass of two layers and 4 samples
+ fetches
+
+Fetching draws into the two layers of a pass of 4 memoryless samples, by the
+layer the vertex function names, by the amplification's, and into both at
+once; and a draw that reads the colour it renders under a stencil test and a
+blend constant, as visionOS fades an environment at its portal's edge. The
+resolve test's viewport ends between two pixels: an Adreno 840 cuts one that
+ends inside a pixel to the pixels before it.
+
+The order of the draws now tells a read of the wrong layer. In the order the
+layered fetch tests had, a device that reads the first layer for each one left
+the same counts as one that reads the fragment's own, so they passed on it.
+Lavapipe is such a device where it reads an input attachment: it takes the view
+index for the layer. The tests hold it to that answer.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../src/tests/amplification.rs                |  10 +-
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 191 ++++++++++++-
+ .../src/tests/fetch_stencil.rs                | 259 ++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   2 +
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
+ 5 files changed, 452 insertions(+), 11 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/fetch_stencil.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/amplification.rs b/crates/metal2vulkan-runtime/src/tests/amplification.rs
+index ac852df8cbdcbecca519b6b389c62849ab18b3f3..e1159e643de98bd11ce61609ca56afef28ad76f3 100644
+--- a/crates/metal2vulkan-runtime/src/tests/amplification.rs
++++ b/crates/metal2vulkan-runtime/src/tests/amplification.rs
+@@ -415,7 +415,8 @@ mod on_device {
+     /// The pass visionOS draws two eyes in: an amplification for each viewport and layer of a
+     /// two-layer target of 4 `Memoryless` samples, colour, depth and stencil, each layer resolved
+     /// into its slice. The second viewport begins half a pixel into a column, so a resolve of
+-    /// the wrong layer, or of one sample, shows.
++    /// the wrong layer, or of one sample, shows; it ends between two pixels, as an Adreno 840 cuts
++    /// one that ends inside a pixel to the pixels before it.
+     #[test]
+     fn every_device_resolves_each_layer_of_an_amplified_pass() {
+         use crate::{
+@@ -438,7 +439,7 @@ mod on_device {
+         d.stencil_format = Some(combined);
+         let eyes = [
+             viewport([0.0, 0.0, 16.0, 16.0]),
+-            viewport([4.5, 0.0, 16.0, 16.0]),
++            viewport([4.5, 0.0, 15.5, 16.0]),
+         ];
+         // Beside the clear of 0.5: twice the amplification, the count twice, 0.25 and the
+         // viewport, and 1.
+@@ -544,7 +545,8 @@ mod on_device {
+                     run(&what, &command_buffer);
+                     for layer in 0..2 {
+                         // The amplification that renders the layer, and the viewport it uses.
+-                        let (amplification, x0) = (order[layer], [0.0, 4.5][layer]);
++                        let (amplification, x0, x1) =
++                            (order[layer], [0.0, 4.5][layer], [16.0, 20.0][layer]);
+                         let mut want = colour(layer);
+                         want[0] = 2.0 * amplification as f32;
+                         let words = |b: &crate::Buffer, len: usize| {
+@@ -562,7 +564,7 @@ mod on_device {
+                         );
+                         for at in 0..texels {
+                             let x = (at as u32 % W) as f32;
+-                            let inside = (x + 1.0).min(x0 + 16.0) - x.max(x0);
++                            let inside = (x + 1.0f32).min(x1) - x.max(x0);
+                             let inside = inside.clamp(0.0, 1.0);
+                             for (i, want) in want.iter().enumerate() {
+                                 let b = [c[at * 8 + 2 * i], c[at * 8 + 2 * i + 1]];
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index db71bbdc8c40f991117b06fd5d06384d027eba3f..a9bf3a59db37862ea940bbad6372d2c0aed56ed2 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -1858,12 +1858,42 @@ done:
+     }
+ 
+     /// The draws of [`fetches_each_layer`]'s passes, each into the layer it names, one after another:
+-    /// two into the pass's first layer and three into its second. A pass of one layer takes all
+-    /// five in it.
+-    const LAYERS: [u32; 5] = [0, 1, 1, 0, 1];
++    /// three into the pass's first layer and two into its second. A pass of one layer takes all
++    /// five in it. The order tells a read of the wrong layer: were each to read the first layer,
++    /// the second would hold four draws, where `[0, 1, 1, 0, 1]` leaves it the three it should
++    /// hold.
++    const LAYERS: [u32; 5] = [0, 0, 1, 0, 1];
++
++    /// Both layers of a pass of two, in a draw of two vertex amplifications.
++    const BOTH: u32 = 2;
++
++    /// How many draws' fetches `layer` holds after `draws` (each a layer, or [`BOTH`]), each of
++    /// which adds one to what it read: its own layer, or the pass's first where `first`.
++    fn held(draws: &[u32], layer: u32, first: bool) -> usize {
++        let mut held = [0; 2];
++        for &draw in draws {
++            let into = match draw {
++                BOTH => 0..2,
++                layer => layer as usize..layer as usize + 1,
++            };
++            for layer in into {
++                held[layer] = held[if first { 0 } else { layer }] + 1;
++            }
++        }
++        held[layer as usize]
++    }
++
++    /// Whether `name`'s driver reads an input attachment at the first layer whatever layer the
++    /// fragment renders, where Vulkan reads the fragment's own ("at the fragment's (xf,yf)
++    /// framebuffer coordinates and layer"): lavapipe takes the view index for the layer
++    /// (`lvp_nir_lower_input_attachments.c` of Mesa 27.0), 0 without multiview. Its answers are
++    /// held to that, so that a lavapipe that reads the layer fails the test and ends this.
++    fn reads_the_first_layer(name: &str) -> bool {
++        name.starts_with("llvmpipe")
++    }
+ 
+     /// Fetching draws into the layers of a pass over a 2D array each read the layer they render, as
+-    /// Metal's do (an Apple M6 under macOS 27.2, two draws in one layer and three in the other, from
++    /// Metal's do (an Apple M6 under macOS 27.2, three draws in one layer and two in the other, from
+     /// slice 0 and from slice 1, the layer of each named by its vertex function and by vertex
+     /// amplification): a layer holds what as many draws leave in a 2D texture of its own. Over
+     /// textures of their own images and of a heap, of a format held as itself, of the extended-range
+@@ -2040,7 +2070,12 @@ done:
+                         }
+                         drew.unwrap_or_else(|e| panic!("{what}: a draw: {e}"));
+                         for (at, bytes) in (0..SLICES).zip(&bytes) {
+-                            let into = |layer| LAYERS.iter().filter(|&&l| l == layer).count();
++                            let first = reads_the_first_layer(name)
++                                && matches!(
++                                    form(&device, color.looped(), read),
++                                    Form::InPlace { .. }
++                                );
++                            let into = |layer| held(&LAYERS, layer, first);
+                             let draws = match at.checked_sub(slice) {
+                                 Some(0) if length < 2 => LAYERS.len(),
+                                 Some(layer) if layer < length => into(layer),
+@@ -2053,8 +2088,11 @@ done:
+                 }
+             }
+             println!(
+-                "fetch-layers: {name}: {read_in} passes as Metal's, {refusals} refused, through \
+-                 {forms:?}"
++                "fetch-layers: {name}: {read_in} passes as {}, {refusals} refused, through {forms:?}",
++                match reads_the_first_layer(name) {
++                    true => "Metal's, or in place as lavapipe reads the first layer",
++                    false => "Metal's",
++                }
+             );
+         });
+     }
+@@ -2087,6 +2125,145 @@ done:
+         fetches_each_layer(Label::FetchLayersThroughLoop, options);
+     }
+ 
++    /// Fetching draws into the two layers of a pass of 4 `Memoryless` samples, resolved into a
++    /// slice each, as visionOS draws two eyes: each reads the layer it renders, named by its vertex
++    /// function or by its vertex amplification, for one layer at a time and for both at once. A
++    /// layer resolves to what as many draws leave in a pass of one layer.
++    #[test]
++    fn every_device_fetches_each_layer_of_a_multisampled_pass() {
++        // More than a tile of the GPU, as an eye is.
++        const SIDE: u32 = 1680;
++        let engine = |name: &str| library(&engine_dir().join(format!("{name}.ll")));
++        let (Some(layered), Some(flat), Some(blend)) = (
++            engine("rt6_layered"),
++            engine("fbl_fetch_blend16"),
++            engine("exf_fetch_blend"),
++        ) else {
++            return;
++        };
++        let function = |library: &Library, name: &str| {
++            StageSource::Function(FunctionDescriptor::new(
++                library.function(name).expect("the function"),
++            ))
++        };
++        each_device(Label::FetchLayersMultisampled, |name, _, device| {
++            (device.grant_indices(IndexClass::Texture, 4096, 128)).expect("texture indices");
++            let queue = device.new_command_queue(4).expect("a queue");
++            let mut index = 4096..;
++            let mut wrong = Vec::new();
++            for (format, texel) in [
++                (PixelFormat::RGBA16Float, 8u64),
++                (PixelFormat::BGRA8UnormSRGB, 4),
++            ] {
++                let mut resolved = |slices: u32, draws: &[u32], amplified: bool| {
++                    let array = slices > 1;
++                    let mut d = RenderPipelineDescriptor::new(match array && !amplified {
++                        true => function(&layered, "rt6_layered_vertex"),
++                        false => function(&flat, "fbl_vertex"),
++                    });
++                    d.fragment = Some(function(&blend, "exf_fetch_blend"));
++                    d.input_primitive_topology = PrimitiveTopologyClass::Triangle;
++                    d.raster_sample_count = 4;
++                    d.max_vertex_amplification_count = if amplified { 2 } else { 1 };
++                    d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
++                    let state = state(name, &device, &d);
++                    let mut texture = |samples: u32| {
++                        let ty = match (samples, array) {
++                            (1, true) => TextureType::Type2DArray,
++                            (1, false) => TextureType::Type2D,
++                            (_, true) => TextureType::Type2DMultisampleArray,
++                            (_, false) => TextureType::Type2DMultisample,
++                        };
++                        let mut t = TextureDescriptor::new(ty, format, SIDE, SIDE);
++                        t.array_length = slices;
++                        t.sample_count = samples;
++                        t.usage = TextureUsage::RENDER_TARGET;
++                        t.storage_mode = match samples {
++                            1 => crate::StorageMode::Shared,
++                            _ => crate::StorageMode::Memoryless,
++                        };
++                        (device.new_texture(&t, index.next()))
++                            .unwrap_or_else(|e| panic!("{name}: {format:?}: a texture: {e}"))
++                    };
++                    let (color, shown) = (texture(4), texture(1));
++                    let mut buffers = Buffers::new(&device);
++                    let named: Vec<u8> = (draws.iter().chain(&[0])) // never empty
++                        .flat_map(|l| l.to_le_bytes())
++                        .collect();
++                    let named = buffers.of(&device, &named);
++                    let mut pass = RenderPassDescriptor::default();
++                    let c = &mut pass.color_attachments[0];
++                    c.texture = Some(color.clone());
++                    c.resolve_texture = Some(shown.clone());
++                    c.load_action = LoadAction::Clear;
++                    c.store_action = crate::StoreAction::MultisampleResolve;
++                    pass.render_target_array_length = if array { slices } else { 0 };
++                    let command_buffer = queue.command_buffer().expect("a command buffer");
++                    let mut e = (command_buffer.render_command_encoder(&pass))
++                        .unwrap_or_else(|e| panic!("{name}: {format:?}: the pass: {e}"));
++                    (e.set_render_pipeline_state(&state))
++                        .unwrap_or_else(|e| panic!("{name}: {format:?}: the state: {e}"));
++                    e.set_vertex_buffer(Some(&named), 0, 0).expect("the layers");
++                    // The layer each draw names, and past them both, once an amplification.
++                    let into = |layer| crate::VertexAmplificationViewMapping {
++                        viewport_array_index_offset: 0,
++                        render_target_array_index_offset: layer,
++                    };
++                    for at in 0..draws.len() as u32 {
++                        if amplified {
++                            let views = match draws[at as usize] {
++                                layer @ 0..2 => vec![into(layer)],
++                                _ => vec![into(0), into(1)],
++                            };
++                            (e.set_vertex_amplification_count(views.len() as u32, Some(&views)))
++                                .unwrap_or_else(|e| panic!("{name}: {format:?}: {e}"));
++                        }
++                        (e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, at))
++                            .unwrap_or_else(|e| panic!("{name}: {format:?}: a draw: {e}"));
++                    }
++                    e.end_encoding();
++                    run(name, &command_buffer);
++                    let row = u64::from(SIDE) * texel;
++                    (0..slices)
++                        .map(|slice| {
++                            let mut bytes = vec![0; (row * u64::from(SIDE)) as usize];
++                            let image = bytes.len() as u64;
++                            let region = crate::Region {
++                                origin: [0; 3],
++                                size: [SIDE, SIDE, 1],
++                            };
++                            (shown.get_bytes(&mut bytes, row, image, region, 0, slice))
++                                .expect("get_bytes");
++                            bytes
++                        })
++                        .collect::<Vec<_>>()
++                };
++                let alone: Vec<Vec<u8>> = (0..=LAYERS.len())
++                    .map(|n| resolved(1, &LAYERS[..n], false).remove(0))
++                    .collect();
++                assert!(
++                    (1..alone.len()).all(|n| alone[n] != alone[n - 1]),
++                    "{name}: {format:?}: each draw changes what the next one reads"
++                );
++                for (how, draws, amplified) in [
++                    ("by the function", &LAYERS[..], false),
++                    ("by the amplification", &LAYERS[..], true),
++                    ("both at once", &[BOTH, BOTH], true),
++                    ("both, then one", &[BOTH, 0, BOTH], true),
++                ] {
++                    for (layer, bytes) in (0..).zip(resolved(2, draws, amplified)) {
++                        let count = held(draws, layer, reads_the_first_layer(name));
++                        if bytes != alone[count] {
++                            wrong.push((format, how, layer, bytes[..8] == alone[count][..8]));
++                        }
++                    }
++                }
++            }
++            println!("fetch-layers4: {name}: wrong (format, layers named, layer, first texels alike): {wrong:?}");
++            assert!(wrong.is_empty(), "{name}: {wrong:?}");
++        });
++    }
++
+     /// A target over a Shared buffer laid in place, a linear image on the buffer's memory, is
+     /// fetched as a texture of an image of its own is: `exf_fetch_count` over N draws, exact in the
+     /// buffer at its pitch, through the feedback loop where its linear image took the feedback
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch_stencil.rs b/crates/metal2vulkan-runtime/src/tests/fetch_stencil.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d556137dc76924fda5b15e3f76a5a5e8a71bfaa7
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/fetch_stencil.rs
+@@ -0,0 +1,259 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! A draw that reads the colour it renders in a 4-sample memoryless pass, under a stencil test and
++//! blended with a blend constant, as visionOS fades an environment at its portal's edge: the scene
++//! marks a stencil bit where it is to fade, and the last draw of the pass, over the whole target at
++//! depth 1, takes the marked pixels to the blend colour and clears the bit.
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod on_device {
++    use metal2vulkan::metal::{BlendFactor, CompareFunction, StencilOperation};
++    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
++
++    use crate::tests::command::on_device::each_device;
++    use crate::tests::draw::on_device::{run, state};
++    use crate::tests::labels::Label;
++    use crate::{
++        ColorAttachmentDescriptor, DepthStencilDescriptor, Error, FunctionDescriptor, IndexClass,
++        Library, LoadAction, PixelFormat, PrimitiveType, RenderPassDescriptor,
++        RenderPipelineDescriptor, ScissorRect, StageSource, StorageMode, StoreAction,
++        TextureDescriptor, TextureType, TextureUsage,
++    };
++
++    /// `whole` draws a triangle over the target at depth 1; `scene` writes a colour; `fade` reads
++    /// colour 0 and writes 1 whatever it read; `fade_blind` writes 1 and reads nothing.
++    fn shaders() -> Option<Library> {
++        let bitcode = match llvm_assemble_text(
++            r#"target datalayout = "e-p:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-v128:128:128"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++define <4 x float> @whole(i32 %id) memory(none) {
++  %one = icmp eq i32 %id, 1
++  %two = icmp eq i32 %id, 2
++  %x = select i1 %one, float 3.000000e+00, float -1.000000e+00
++  %y = select i1 %two, float 3.000000e+00, float -1.000000e+00
++  %a = insertelement <4 x float> <float poison, float poison, float 1.000000e+00, float 1.000000e+00>, float %x, i64 0
++  %b = insertelement <4 x float> %a, float %y, i64 1
++  ret <4 x float> %b
++}
++
++define <4 x float> @scene() memory(none) {
++  ret <4 x float> <float 1.000000e+00, float 0.000000e+00, float 1.000000e+00, float 1.000000e+00>
++}
++
++define <4 x float> @fade(<4 x float> %color) memory(none) {
++  %red = extractelement <4 x float> %color, i64 0
++  %never = fcmp ogt float %red, 2.000000e+00
++  %one = select i1 %never, float 0.000000e+00, float 1.000000e+00
++  %a = insertelement <4 x float> poison, float %one, i64 0
++  %all = shufflevector <4 x float> %a, <4 x float> poison, <4 x i32> zeroinitializer
++  ret <4 x float> %all
++}
++
++define <4 x float> @fade_blind() memory(none) {
++  ret <4 x float> splat (float 1.000000e+00)
++}
++
++!air.vertex = !{!0}
++!air.fragment = !{!7, !8, !9}
++!air.version = !{!12}
++!air.language_version = !{!13}
++!air.compile_options = !{!14}
++!0 = !{ptr @whole, !1, !3}
++!1 = !{!2}
++!2 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
++!3 = !{!4}
++!4 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}
++!5 = !{}
++!6 = !{!15}
++!7 = !{ptr @scene, !6, !5}
++!8 = !{ptr @fade, !6, !10}
++!9 = !{ptr @fade_blind, !6, !5}
++!10 = !{!11}
++!11 = !{i32 0, !"air.render_target", i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
++!12 = !{i32 2, i32 8, i32 0}
++!13 = !{!"Metal", i32 4, i32 0, i32 0}
++!14 = !{!"air.compile.framebuffer_fetch_enable"}
++!15 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}"#,
++        ) {
++            Ok(bitcode) => bitcode,
++            Err(AssembleError::Missing(why)) => {
++                eprintln!("SKIPPED: {why}");
++                return None;
++            }
++            Err(error) => panic!("the fade's functions: {error:?}"),
++        };
++        Some(Library::from_air(&bitcode).expect("the fade's library"))
++    }
++
++    /// A pass of one or four samples, small and of the size visionOS draws, `BGRA8Unorm_sRGB` beside `Depth32Float_Stencil8`:
++    /// the scene over all of it, its left half marking stencil bit 0x40, then the fade, tested
++    /// `Equal` 0x40 and blended `src * constant + dst * (1 - src.a)`. The left half holds the blend
++    /// colour and the right half the scene, whether the fade reads the colour or not and whether it
++    /// tests the stencil through a memoryless target or a private one.
++    #[test]
++    fn every_device_fades_the_marked_pixels_to_the_blend_colour() {
++        let Some(library) = shaders() else {
++            return;
++        };
++        let function = |name: &str| {
++            StageSource::Function(FunctionDescriptor::new(
++                library.function(name).expect("the function"),
++            ))
++        };
++        let pipeline = |fragment: &str, samples: u32, blended: bool| {
++            let mut d = RenderPipelineDescriptor::new(function("whole"));
++            d.fragment = Some(function(fragment));
++            let mut c = ColorAttachmentDescriptor::new(PixelFormat::BGRA8UnormSRGB);
++            if blended {
++                c.blending_enabled = true;
++                (c.source_rgb_blend_factor, c.source_alpha_blend_factor) =
++                    (BlendFactor::BlendColor, BlendFactor::BlendAlpha);
++                (
++                    c.destination_rgb_blend_factor,
++                    c.destination_alpha_blend_factor,
++                ) = (
++                    BlendFactor::OneMinusSourceAlpha,
++                    BlendFactor::OneMinusSourceAlpha,
++                );
++            }
++            d.color_attachments[0] = Some(c);
++            d.depth_format = Some(PixelFormat::Depth32FloatStencil8);
++            d.stencil_format = Some(PixelFormat::Depth32FloatStencil8);
++            d.raster_sample_count = samples;
++            d
++        };
++        each_device(Label::FetchStencil, |name, _, device| {
++            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
++            let mut mark = DepthStencilDescriptor::default();
++            let mut test = DepthStencilDescriptor::default();
++            for face in [&mut mark.front_face_stencil, &mut mark.back_face_stencil] {
++                face.depth_stencil_pass_operation = StencilOperation::Replace;
++                face.write_mask = 0x40;
++            }
++            for face in [&mut test.front_face_stencil, &mut test.back_face_stencil] {
++                face.stencil_compare_function = CompareFunction::Equal;
++                face.depth_stencil_pass_operation = StencilOperation::Zero;
++                (face.read_mask, face.write_mask) = (0x40, 0x40);
++            }
++            let (mark, test) = (
++                device.new_depth_stencil_state(&mark),
++                device.new_depth_stencil_state(&test),
++            );
++            let queue = device.new_command_queue(4).expect("a queue");
++            (device.grant_indices(IndexClass::Texture, 4096, 16))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let mut index = 4095;
++            let mut texture = |format, samples, storage, (wide, high)| {
++                let ty = match samples {
++                    1 => TextureType::Type2D,
++                    _ => TextureType::Type2DMultisample,
++                };
++                let mut d = TextureDescriptor::new(ty, format, wide, high);
++                d.sample_count = samples;
++                d.usage = TextureUsage::RENDER_TARGET;
++                d.storage_mode = storage;
++                index += 1;
++                let taken = (format == PixelFormat::BGRA8UnormSRGB).then_some(index);
++                (device.new_texture(&d, taken))
++                    .unwrap_or_else(|error| panic!("{name}: {format:?} x{samples}: {error}"))
++            };
++            let mut wrong = Vec::new();
++            for (samples, wide, high) in
++                [(1, 64, 64), (4, 64, 64), (1, 3360, 1680), (4, 3360, 1680)]
++            {
++                let size = (wide, high);
++                let private = StorageMode::Private;
++                let made = match samples {
++                    1 => private,
++                    _ => StorageMode::Memoryless,
++                };
++                let color = texture(PixelFormat::BGRA8UnormSRGB, samples, made, size);
++                let ds = texture(PixelFormat::Depth32FloatStencil8, samples, made, size);
++                let shown = texture(PixelFormat::BGRA8UnormSRGB, 1, StorageMode::Shared, size);
++                let scene = state(name, &device, &pipeline("scene", samples, false));
++                for (fragment, tested) in [
++                    ("fade", true),
++                    ("fade", false),
++                    ("fade_blind", true),
++                    ("fade_blind", false),
++                ] {
++                    let fade = state(name, &device, &pipeline(fragment, samples, true));
++                    let mut pass = RenderPassDescriptor::default();
++                    let c = &mut pass.color_attachments[0];
++                    c.load_action = LoadAction::Clear;
++                    if samples == 1 {
++                        c.texture = Some(shown.clone());
++                        c.store_action = StoreAction::Store;
++                    } else {
++                        c.texture = Some(color.clone());
++                        c.resolve_texture = Some(shown.clone());
++                        c.store_action = StoreAction::MultisampleResolve;
++                    }
++                    pass.depth_attachment.texture = Some(ds.clone());
++                    pass.depth_attachment.load_action = LoadAction::Clear;
++                    pass.stencil_attachment.texture = Some(ds.clone());
++                    pass.stencil_attachment.load_action = LoadAction::Clear;
++                    let command_buffer = queue.command_buffer().expect("a command buffer");
++                    let mut encoder = (command_buffer.render_command_encoder(&pass))
++                        .unwrap_or_else(|error| panic!("{name}: {error}"));
++                    encoder.set_stencil_reference_value(0x40);
++                    encoder.set_blend_color(0.0, 1.0, 0.0, 1.0);
++                    draw(encoder.set_render_pipeline_state(&scene));
++                    let half = |x| ScissorRect {
++                        x: u64::from(x),
++                        y: 0,
++                        width: u64::from(wide / 2),
++                        height: u64::from(high),
++                    };
++                    encoder.set_scissor_rect(half(wide / 2));
++                    draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                    encoder.set_scissor_rect(half(0));
++                    draw(encoder.set_depth_stencil_state(Some(&mark)));
++                    draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                    if tested {
++                        encoder.set_scissor_rect(ScissorRect {
++                            width: u64::from(wide),
++                            ..half(0)
++                        });
++                        draw(encoder.set_depth_stencil_state(Some(&test)));
++                    } else {
++                        draw(encoder.set_depth_stencil_state(None));
++                    }
++                    draw(encoder.set_render_pipeline_state(&fade));
++                    draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                    encoder.end_encoding();
++                    run(name, &command_buffer);
++                    let bytes = read_all(&shown, wide, high);
++                    let (faded, kept) = ([0, 255, 0, 255], [255, 0, 255, 255]);
++                    let bad = (bytes.as_chunks::<4>().0.iter().enumerate())
++                        .filter(|&(i, t)| {
++                            let left = i as u32 % wide < wide / 2;
++                            *t != if left { faded } else { kept }
++                        })
++                        .count();
++                    println!(
++                        "fetch_stencil: {name}: {wide}x{high}, {samples} samples, {fragment}, stencil test \
++                         {tested}: {bad} of {} pixels wrong",
++                        wide * high
++                    );
++                    if bad != 0 {
++                        wrong.push((wide, samples, fragment, tested, bad));
++                    }
++                }
++            }
++            assert!(wrong.is_empty(), "{name}: {wrong:?}");
++        });
++    }
++
++    fn read_all(texture: &crate::Texture, wide: u32, high: u32) -> Vec<u8> {
++        let mut bytes = vec![0; (wide * high * 4) as usize];
++        let region = crate::Region {
++            origin: [0; 3],
++            size: [wide, high, 1],
++        };
++        let image = bytes.len() as u64;
++        (texture.get_bytes(&mut bytes, u64::from(wide) * 4, image, region, 0, 0))
++            .expect("get_bytes");
++        bytes
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 35ef0757a162f13874027436edc3787d0f5d7e0f..15039b4b927df5a380aec32fe90e1ee418c227fc 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -534,6 +534,7 @@ labels! {
+     FetchArray = "fetch_array",
+     FetchLayers = "fetch_layers",
+     FetchLayersInPlace = "fetch_layers_in_place",
++    FetchLayersMultisampled = "fetch_layers_multisampled",
+     FetchLayersThroughLoop = "fetch_layers_through_loop",
+     FetchModifierPlane = "fetch_modifier_plane",
+     FetchOrdered = "fetch_ordered",
+@@ -549,6 +550,7 @@ labels! {
+     FetchOver = "fetch_over",
+     FetchRenderTarget = "fetch_render_target",
+     FetchSavedColor = "fetch_saved_color",
++    FetchStencil = "fetch_stencil",
+     FetchStorage = "fetch_storage",
+     FetchSurface = "fetch_surface",
+     FilterNest = "filter_nest",
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index 24cb34158485a52be24fd82f4f5df94adaf8e1a2..a09b3e7b173435ec6ef9b7fa9ffc6fae8d80954b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -79,6 +79,7 @@ mod fault;
+ mod feature_enables;
+ mod fence;
+ mod fetch;
++mod fetch_stencil;
+ mod filter_nest;
+ mod first_use_sites;
+ mod flat_center;

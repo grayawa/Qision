@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:57:34 +0800
+Subject: [PATCH] Forget a switch-at-use whose block a rolled loop ends in
+
+Rolling a run of like regions into a loop replaces the terminator of the block
+the run starts from. Where that was a switch-at-use, a texture chosen among
+several, the module still listed the block as the switch's header, and the
+verifier refused the module (SwitchAtUseHeader). visionOS draws its photos and
+videos through such a function, fsVideoColorPlayback of its CoreRE library.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs        |   2 +-
+ crates/metal2vulkan/src/spirv/roll/mod.rs   |   3 +
+ crates/metal2vulkan/src/spirv/roll/tests.rs | 142 ++++++++++----------
+ 3 files changed, 77 insertions(+), 70 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index a1435b4e98a3bea64d09d35b19160568a7997bef..f5a45cc8c2881a9f4920099fc5e787ca22c477fb 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2517;
++pub const SEMANTICS_VERSION: u32 = 2518;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/spirv/roll/mod.rs b/crates/metal2vulkan/src/spirv/roll/mod.rs
+index 216d2ecaf325e02e1e4d0a47d62339bc736d6b52..02e6f31bb59072321ec08fbcdc56c2bc5df89ac8 100644
+--- a/crates/metal2vulkan/src/spirv/roll/mod.rs
++++ b/crates/metal2vulkan/src/spirv/roll/mod.rs
+@@ -2738,6 +2738,9 @@ fn apply(m: &mut TypedModule, plan: &Plan) -> Result<(), Error> {
+             contract: Contraction::Allowed,
+         },
+     )?;
++    // The block's old terminator went with the regions the loop replaces: a switch-at-use's among
++    // them, whose header it no longer is.
++    m.switches_at_use.retain(|header| *header != plan.e);
+     {
+         let eb = block_mut(m, plan.e)?;
+         eb.merge = Some(Merge::Selection { merge: x });
+diff --git a/crates/metal2vulkan/src/spirv/roll/tests.rs b/crates/metal2vulkan/src/spirv/roll/tests.rs
+index 7c9b777a861fe13cff70230c48bdd81811c8120c..4b96a59a066088c6629c3814ff271f6d50523b21 100644
+--- a/crates/metal2vulkan/src/spirv/roll/tests.rs
++++ b/crates/metal2vulkan/src/spirv/roll/tests.rs
+@@ -4,7 +4,7 @@ use super::*;
+ use crate::budget::Budget;
+ use crate::device::profile::DeviceProfile;
+ use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
+-use crate::spirv::builder::constructs::{ArmEnd, LoopSpec};
++use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopSpec};
+ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+ use crate::spirv::error::BResult;
+ use crate::spirv::interp::{run, run_with_images, Buffer, Config, Image, Resources};
+@@ -927,8 +927,9 @@ fn a_region_whose_extra_add_reads_its_own_value_stays_out_of_the_loop() {
+ /// `k` regions reading `in = [seed, obase, sel_0, ...]`, each a switch on a selector loaded
+ /// before the run, one per region, so the run's first block ends in a switch whose selector
+ /// differs by trip: region `j` computes `x = seed + 10 (j + 1)`, then `y = 2 x` for selector 0,
+-/// `x + 7` for 1, and `x + 1` otherwise, and stores `y` to `out[obase + 2 + j]`.
+-fn switch_kernel(k: u32) -> TypedModule {
++/// `x + 7` for 1, and `x + 1` otherwise, and stores `y` to `out[obase + 2 + j]`. Each switch is a
++/// switch-at-use where `at_use`.
++fn switch_kernel(k: u32, at_use: bool) -> TypedModule {
+     let mut b = ModuleBuilder::new();
+     let input = buffer(&mut b, 0);
+     let out = buffer(&mut b, 1);
+@@ -944,34 +945,35 @@ fn switch_kernel(k: u32) -> TypedModule {
+         for (j, sel) in (0..k).zip(sels) {
+             let add = c32(f, 10 * (j + 1));
+             let x = f.binary(BinOp::IAdd, seed, add)?;
+-            let y = f.switch_(
+-                &mut (),
+-                sel,
+-                vec![
+-                    (
+-                        vec![0],
+-                        Box::new(move |f: &mut FunctionBuilder<'_>, _: &mut ()| {
+-                            let two = c32(f, 2);
+-                            Ok(ArmEnd::FallThrough(vec![f.binary(BinOp::IMul, x, two)?]))
+-                        }),
+-                    ),
+-                    (
+-                        vec![1],
+-                        Box::new(move |f: &mut FunctionBuilder<'_>, _: &mut ()| {
+-                            let seven = c32(f, 7);
+-                            Ok(ArmEnd::FallThrough(vec![f.binary(
+-                                BinOp::IAdd,
+-                                x,
+-                                seven,
+-                            )?]))
+-                        }),
+-                    ),
+-                ],
++            let cases: Vec<(Vec<u32>, ArmFn<'_, ()>)> = vec![
++                (
++                    vec![0],
++                    Box::new(move |f: &mut FunctionBuilder<'_>, _: &mut ()| {
++                        let two = c32(f, 2);
++                        Ok(ArmEnd::FallThrough(vec![f.binary(BinOp::IMul, x, two)?]))
++                    }),
++                ),
++                (
++                    vec![1],
++                    Box::new(move |f: &mut FunctionBuilder<'_>, _: &mut ()| {
++                        let seven = c32(f, 7);
++                        Ok(ArmEnd::FallThrough(vec![f.binary(
++                            BinOp::IAdd,
++                            x,
++                            seven,
++                        )?]))
++                    }),
++                ),
++            ];
++            let default: ArmFn<'_, ()> =
+                 Box::new(move |f: &mut FunctionBuilder<'_>, _: &mut ()| {
+                     let one = c32(f, 1);
+                     Ok(ArmEnd::FallThrough(vec![f.binary(BinOp::IAdd, x, one)?]))
+-                }),
+-            )?;
++                });
++            let y = match at_use {
++                true => f.switch_at_use(&mut (), sel, cases, default),
++                false => f.switch_(&mut (), sel, cases, default),
++            }?;
+             let y = *y.0.first().expect("phi");
+             let at = c32(f, 2 + j);
+             let idx = f.binary(BinOp::IAdd, obase, at)?;
+@@ -993,52 +995,54 @@ fn switch_kernel(k: u32) -> TypedModule {
+ /// A differing operand of the run's first block's terminator: the switch moves into the loop's
+ /// first block with the region and takes its trip's selector there. The rolled module is valid and
+ /// stores what the regions stored, for every pattern of selectors. (Placing that operand once
+-/// overflowed an index.)
++/// overflowed an index.) A switch-at-use's block is no such header once the loop ends in it.
+ #[test]
+ fn a_switch_on_a_selector_from_before_the_run_takes_its_trips_selector() {
+     let k = 4u32;
+-    let orig = switch_kernel(k);
+-    let mut m = orig.clone();
+-    let loops = roll(&mut m, 0, 1, &mut meter()).expect("roll");
+-    assert_eq!(loops, 1, "one run rolled");
+-    assert_eq!(
+-        m.loops()
+-            .iter()
+-            .filter(|l| l.unrolling == Unrolling::DontUnroll)
+-            .count(),
+-        1,
+-        "the rolled loop"
+-    );
+-    assert_valid(m.clone(), &moltenvk());
+-    for pattern in 0u32..81 {
+-        let seed = 3 + pattern;
+-        let sels: Vec<u32> = (0..k).map(|j| (pattern / 3u32.pow(j)) % 3).collect();
+-        let mut input = vec![seed, 0];
+-        input.extend(&sels);
+-        let want: Vec<u32> = [0, 0]
+-            .into_iter()
+-            .chain((0..k).map(|j| {
+-                let x = seed + 10 * (j + 1);
+-                match sels[j as usize] {
+-                    0 => 2 * x,
+-                    1 => x + 7,
+-                    _ => x + 1,
+-                }
+-            }))
+-            .collect();
+-        let words_out = 2 + k as usize;
+-        let a = run(&orig, &Config::default(), resources(&input, words_out)).expect("unrolled");
+-        let b = run(&m, &Config::default(), resources(&input, words_out)).expect("rolled");
+-        assert_eq!(
+-            words(&a.buffers[1]),
+-            want,
+-            "selectors {sels:?}: the unrolled kernel"
+-        );
++    for at_use in [false, true] {
++        let orig = switch_kernel(k, at_use);
++        let mut m = orig.clone();
++        let loops = roll(&mut m, 0, 1, &mut meter()).expect("roll");
++        assert_eq!(loops, 1, "one run rolled");
+         assert_eq!(
+-            words(&b.buffers[1]),
+-            want,
+-            "selectors {sels:?}: the rolled kernel"
++            m.loops()
++                .iter()
++                .filter(|l| l.unrolling == Unrolling::DontUnroll)
++                .count(),
++            1,
++            "the rolled loop"
+         );
++        assert_valid(m.clone(), &moltenvk());
++        for pattern in 0u32..81 {
++            let seed = 3 + pattern;
++            let sels: Vec<u32> = (0..k).map(|j| (pattern / 3u32.pow(j)) % 3).collect();
++            let mut input = vec![seed, 0];
++            input.extend(&sels);
++            let want: Vec<u32> = [0, 0]
++                .into_iter()
++                .chain((0..k).map(|j| {
++                    let x = seed + 10 * (j + 1);
++                    match sels[j as usize] {
++                        0 => 2 * x,
++                        1 => x + 7,
++                        _ => x + 1,
++                    }
++                }))
++                .collect();
++            let words_out = 2 + k as usize;
++            let a = run(&orig, &Config::default(), resources(&input, words_out)).expect("unrolled");
++            let b = run(&m, &Config::default(), resources(&input, words_out)).expect("rolled");
++            assert_eq!(
++                words(&a.buffers[1]),
++                want,
++                "selectors {sels:?}: the unrolled kernel"
++            );
++            assert_eq!(
++                words(&b.buffers[1]),
++                want,
++                "selectors {sels:?}: the rolled kernel"
++            );
++        }
+     }
+ }
+ 

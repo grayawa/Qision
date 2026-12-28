@@ -1,0 +1,650 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:59:06 +0800
+Subject: [PATCH] Tell of the forms a state's draws make, and make them ahead
+
+A render pipeline state's create makes its main pipelines. A draw may need other
+contents: for a pass that lacks some of the state's colours, for one vertex
+amplification a draw, for buffers bound at a multiple of 4, for a viewport's
+depth range, for a texture whose format a shader has to convert. Those are lowered and compiled at the draw, which with an empty
+driver cache waits for the driver's compiler, up to 7.8 s for one on an Adreno.
+
+on_draw_form tells a consumer of each such form once, as a few bytes it can keep,
+and finish_draw_form makes a form of a state in a later run, before a draw needs
+it. A texture's format is told as the Metal pixel format, from which the later
+run finds the same lowering again.
+
+The test draws an amplified state into a pass that lacks one of its colours, and
+finds nothing left to make on a device where both forms were made ahead. Another
+does the same for a fragment function that writes 8-bit sRGB textures.
+
+The public surface gains DrawForm with from_bytes and to_bytes, and on_draw_form
+and finish_draw_form of RenderPipelineState. Nothing that was there changes.
+
+Upstream-Status: Pending
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/lib.rs        |   2 +-
+ crates/metal2vulkan-runtime/src/render.rs     | 245 +++++++++++++++++-
+ .../src/tests/amplification.rs                |  98 ++++++-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   3 +
+ .../src/tests/srgb_twin.rs                    |  68 +++++
+ crates/metal2vulkan-runtime/src/texture.rs    |  17 ++
+ crates/metal2vulkan/tests/api_signatures.tsv  |   5 +
+ 7 files changed, 427 insertions(+), 11 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 1ebdb5080f490fdd2bd1f2dfb67aa7a447c9f3d9..aa5389b3900fb354fa586cdc6bd22c589d995359 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -180,7 +180,7 @@ pub use pipeline::{ComputePipelineState, DispatchVariant};
+ pub use pixel_format_info::{PixelFormatInfo, TextureLevelInfo, TextureLevelQuery};
+ pub use positions::SamplePosition;
+ pub use queue::CommandQueue;
+-pub use render::RenderPipelineState;
++pub use render::{DrawForm, RenderPipelineState};
+ pub use render_encoder::{
+     IndexBuffer, PatchIndexBuffers, RenderCommandEncoder, ScissorRect,
+     VertexAmplificationViewMapping, Viewport, VisibilityResultMode,
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 6123e87f7967f83ab36597f1b07ff41b699dac44..8057cb326d151bd45c0c0dbdf8814abc156344fc 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -133,6 +133,7 @@ use metal2vulkan::pipeline::{
+     SlotClass, SlotInterface, SlotRef, SpecKey, Stage, StageEntries, StageSource, VertexStride,
+ };
+ use metal2vulkan::Budget;
++use std::collections::HashSet;
+ use std::ffi::CString;
+ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+@@ -243,6 +244,165 @@ pub(crate) struct RenderInner {
+     /// up to six contents beside its own while it lives (two for its passes, each with two for its
+     /// draws).
+     taken: Mutex<Memo<Taken, RenderPipelineState>>,
++    /// Which form of which consumer's state this is ([`DrawForm`]): set as the state is made, unset
++    /// until then for one of the consumer's, whose first form sets it, and for good for a content
++    /// no form names.
++    formed: OnceLock<(Arc<Forms>, DrawForm)>,
++}
++
++/// What a draw makes of a render pipeline state beside its main pipelines: the state's functions
++/// lowered again for a pass that lacks some of its colours or holds 2D arrays, for buffers bound
++/// at a multiple of 4, for one vertex amplification a draw, or for a viewport's depth range. No
++/// Metal counterpart: Metal compiles a state when it is made. The default is the state itself.
++///
++/// A consumer that wants no such compile at a draw keeps what
++/// [`RenderPipelineState::on_draw_form`] tells it and has it made in a later run by
++/// [`RenderPipelineState::finish_draw_form`].
++#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
++pub struct DrawForm {
++    lacked: u8,
++    arrays: u8,
++    words: u64,
++    amplified: Option<Amplified>,
++    folded: bool,
++    /// What it is lowered again for of its textures' own formats, in [`TextureForm`]'s order.
++    textures: Vec<TextureForm>,
++}
++
++/// One texture slot a form is made for, or a handle: its kind (a slot's storage alias of
++/// [`ALIASED`], [`Chroma`]'s four of [`CHROMA`] and [`PLANES`] and their handles), plus 1 for the
++/// fragment function's; the slot; and an alias's pixel format, one that is lowered as it is.
++type TextureForm = (u8, u8, u16);
++const ALIASED: u8 = 0;
++const CHROMA: u8 = 2;
++const PLANES: u8 = 4;
++const CHROMA_HANDLES: u8 = 6;
++const PLANE_HANDLES: u8 = 7;
++
++/// `aliases` and `chroma` as a form holds them; `None` where a slot or format has no such number.
++fn texture_forms(
++    profile: &metal2vulkan::device::DeviceProfile,
++    aliases: &Aliases,
++    chroma: Chroma,
++) -> Option<Vec<TextureForm>> {
++    let mut forms = Vec::new();
++    for (kind, slots) in (ALIASED..).zip(&aliases.slots) {
++        for &(slot, form) in slots {
++            let format =
++                u16::try_from(crate::texture::alias_format(profile, form)?.as_raw()).ok()?;
++            forms.push((kind, u8::try_from(slot).ok()?, format));
++        }
++    }
++    for (first, tables) in [(CHROMA, chroma.slots), (PLANES, chroma.planes)] {
++        for (kind, bits) in (first..).zip(tables) {
++            let slots = (0..128u8).filter(|slot| bits >> slot & 1 != 0);
++            forms.extend(slots.map(|slot| (kind, slot, 0)));
++        }
++    }
++    let handles = [
++        (chroma.handles, CHROMA_HANDLES),
++        (chroma.plane_handles, PLANE_HANDLES),
++    ];
++    forms.extend(
++        handles
++            .iter()
++            .filter(|(on, _)| *on)
++            .map(|&(_, kind)| (kind, 0, 0)),
++    );
++    Some(forms)
++}
++
++/// What [`texture_forms`] gave `forms` for; `None` for a format the device has no alias of.
++fn textures_formed(
++    profile: &metal2vulkan::device::DeviceProfile,
++    forms: &[TextureForm],
++) -> Option<(Aliases, Chroma)> {
++    let (mut aliases, mut chroma) = (Aliases::default(), Chroma::default());
++    for &(kind, slot, format) in forms {
++        let bit = 1u128.checked_shl(slot.into())?;
++        match kind {
++            CHROMA_HANDLES => chroma.handles = true,
++            PLANE_HANDLES => chroma.plane_handles = true,
++            CHROMA | 3 => chroma.slots[usize::from(kind - CHROMA)] |= bit,
++            PLANES | 5 => chroma.planes[usize::from(kind - PLANES)] |= bit,
++            ALIASED | 1 => {
++                let format = metal2vulkan::metal::PixelFormat::try_from(u32::from(format)).ok()?;
++                let form = crate::texture::alias_form(profile, format)?;
++                aliases.slots[usize::from(kind)].push((slot.into(), form));
++            }
++            _ => return None,
++        }
++    }
++    Some((aliases, chroma))
++}
++
++impl DrawForm {
++    /// The form for a file, the same in every run of this version: 16 bytes, and 4 more for each
++    /// texture slot it is made for.
++    pub fn to_bytes(&self) -> Vec<u8> {
++        let mut bytes = vec![0; 16];
++        bytes[0] = self.lacked;
++        bytes[1] = self.arrays;
++        bytes[2] = match self.amplified {
++            None => 0,
++            Some(a) => 1 + u8::from(a.layered),
++        };
++        bytes[3] = u8::from(self.folded);
++        bytes[4..8].copy_from_slice(&self.amplified.map_or(0, |a| a.count).to_le_bytes());
++        bytes[8..].copy_from_slice(&self.words.to_le_bytes());
++        for &(kind, slot, format) in &self.textures {
++            bytes.extend([kind, slot]);
++            bytes.extend(format.to_le_bytes());
++        }
++        bytes
++    }
++
++    /// The form [`to_bytes`](Self::to_bytes) gave as `bytes`; `None` for any other bytes.
++    pub fn from_bytes(bytes: &[u8]) -> Option<DrawForm> {
++        let (&head, textures) = bytes.split_first_chunk::<16>()?;
++        let [lacked, arrays, amplified, folded, c0, c1, c2, c3, words @ ..] = head;
++        let (textures, []) = textures.as_chunks::<4>() else {
++            return None;
++        };
++        let count = u32::from_le_bytes([c0, c1, c2, c3]);
++        let form = DrawForm {
++            lacked,
++            arrays,
++            words: u64::from_le_bytes(words),
++            amplified: match amplified {
++                0 => None,
++                kind => Some(Amplified {
++                    layered: kind == 2,
++                    count,
++                }),
++            },
++            folded: folded != 0,
++            textures: (textures.iter())
++                .map(|&[kind, slot, a, b]| (kind, slot, u16::from_le_bytes([a, b])))
++                .collect(),
++        };
++        (form.to_bytes() == bytes).then_some(form)
++    }
++}
++
++/// The forms a consumer's state was drawn in, each told of once
++/// ([`RenderPipelineState::on_draw_form`]).
++#[derive(Default)]
++struct Forms {
++    told: Mutex<HashSet<DrawForm>>,
++    tell: OnceLock<Box<dyn Fn(DrawForm) + Send + Sync>>,
++}
++
++impl Forms {
++    fn drawn(&self, form: DrawForm) {
++        let Some(tell) = self.tell.get() else {
++            return;
++        };
++        let new = lock(&self.told).insert(form.clone());
++        if new {
++            tell(form);
++        }
++    }
+ }
+ 
+ /// What a render state's content beside its own was taken for: a pass whose colours of the
+@@ -1564,6 +1724,7 @@ impl crate::Device {
+                 mesh_linked,
+                 folded: OnceLock::new(),
+                 taken: Mutex::default(),
++                formed: OnceLock::new(),
+             }),
+         })
+     }
+@@ -1668,6 +1829,7 @@ impl crate::Device {
+                 mesh_linked: Vec::new(),
+                 folded: OnceLock::new(),
+                 taken: Mutex::default(),
++                formed: OnceLock::new(),
+             }),
+         })
+     }
+@@ -4328,6 +4490,53 @@ thread_local! {
+ }
+ 
+ impl RenderPipelineState {
++    /// No Metal counterpart: has `tell` hear of each [`DrawForm`] a draw makes of this state from
++    /// now on, or of a clone of it, once each, on the thread that encodes. The first call's
++    /// `tell` stays; a later call does nothing.
++    pub fn on_draw_form(&self, tell: impl Fn(DrawForm) + Send + Sync + 'static) {
++        let (forms, _) = (self.inner.formed).get_or_init(Default::default);
++        let _ = forms.tell.set(Box::new(tell));
++    }
++
++    /// No Metal counterpart: makes this state's `form` as a draw makes it, and its main
++    /// `VkPipeline`s as [`finish_pipeline`](Self::finish_pipeline) makes the state's, on the
++    /// calling thread, and lets go of them: they stay in the device's pipeline cache and the
++    /// driver's.
++    ///
++    /// Err: as the draw that needs the form is refused; [`Error::Vulkan`] as `finish_pipeline`.
++    pub fn finish_draw_form(&self, device: &crate::Device, form: &DrawForm) -> Result<(), Error> {
++        let mut state = self.clone();
++        if (form.lacked, form.arrays) != (0, 0) {
++            state = state.for_colors(device, (form.lacked, form.arrays))?;
++        }
++        if form.words != 0 || form.amplified.is_some() || !form.textures.is_empty() {
++            let profile = self.inner.compiled.core.translator.profile();
++            let Some((aliases, chroma)) = textures_formed(profile, &form.textures) else {
++                return Err(Error::Unsupported(Gap::Draw {
++                    kind: crate::DrawKind::AttachmentFormats,
++                }));
++            };
++            state = state.for_draws(device, (form.words, &aliases, chroma, form.amplified))?;
++        }
++        if form.folded {
++            state = state.folded()?;
++        }
++        state.finish_pipeline()
++    }
++
++    /// This state's form with what `add` adds to it for `state`, just made of this one; `state`
++    /// carries it from here on, and the consumer hears of it.
++    fn formed(&self, state: &RenderPipelineState, add: impl FnOnce(&mut DrawForm)) {
++        // A state of a form no bytes can tell has none, nor has what is made of it.
++        let Some((forms, form)) = self.inner.formed.get() else {
++            return;
++        };
++        let mut form = form.clone();
++        add(&mut form);
++        let _ = (state.inner.formed).set((forms.clone(), form.clone()));
++        forms.drawn(form);
++    }
++
+     /// The state of this state's content for `pass`: of its descriptor with the colours of
+     /// `lacked` (one bit an index) unset, for a pass that has no attachment for them
+     /// ([`RenderCompiled::lacked_past`]), the fragment function storing those colours nowhere as
+@@ -4352,6 +4561,21 @@ impl RenderPipelineState {
+     ) -> Result<RenderPipelineState, Error> {
+         #[cfg(test)]
+         FOR_PASS.with(|calls| calls.set(calls.get() + 1));
++        let state = self.for_colors(device, (lacked, arrays))?;
++        match state.inner.compiled.renders_into(pass) {
++            true => Ok(state),
++            false => Err(Error::Unsupported(Gap::Draw {
++                kind: crate::DrawKind::AttachmentFormats,
++            })),
++        }
++    }
++
++    /// [`for_pass`](Self::for_pass), whatever the pass.
++    fn for_colors(
++        &self,
++        device: &crate::Device,
++        (lacked, arrays): (u8, u8),
++    ) -> Result<RenderPipelineState, Error> {
+         let refused = || {
+             Error::Unsupported(Gap::Draw {
+                 kind: crate::DrawKind::AttachmentFormats,
+@@ -4363,8 +4587,8 @@ impl RenderPipelineState {
+         };
+         let taken = Taken::Pass(lacked, arrays);
+         let found = lock(&self.inner.taken).find(|k| *k == taken);
+-        let state = match found {
+-            Some(state) => state,
++        match found {
++            Some(state) => Ok(state),
+             None => {
+                 let mut descriptor = descriptor.clone();
+                 for (at, color) in descriptor.color_attachments.iter_mut().enumerate() {
+@@ -4388,13 +4612,12 @@ impl RenderPipelineState {
+                         false => Err(refused()),
+                     },
+                 )?;
++                self.formed(&state, |form| {
++                    (form.lacked, form.arrays) = (lacked, arrays);
++                });
+                 let (state, _gone) = lock(&self.inner.taken).keep(taken, state);
+-                state
++                Ok(state)
+             }
+-        };
+-        match state.inner.compiled.renders_into(pass) {
+-            true => Ok(state),
+-            false => Err(refused()),
+         }
+     }
+ 
+@@ -4459,8 +4682,10 @@ impl RenderPipelineState {
+                 mesh_linked: Vec::new(),
+                 folded: OnceLock::new(),
+                 taken: Mutex::default(),
++                formed: OnceLock::new(),
+             }),
+         };
++        self.formed(&state, |form| form.folded = true);
+         Ok(self.inner.folded.get_or_init(|| state).clone())
+     }
+ 
+@@ -4555,6 +4780,12 @@ impl RenderPipelineState {
+                 )),
+             },
+         )?;
++        let profile = self.inner.compiled.core.translator.profile();
++        if let Some(textures) = texture_forms(profile, aliases, chroma) {
++            self.formed(&state, |form| {
++                (form.words, form.amplified, form.textures) = (words, amplified, textures);
++            });
++        }
+         let taken = Taken::Draws((arrays, words, aliases.clone(), chroma, amplified));
+         let (state, _gone) = lock(&self.inner.taken).keep(taken, state);
+         Ok(state)
+diff --git a/crates/metal2vulkan-runtime/src/tests/amplification.rs b/crates/metal2vulkan-runtime/src/tests/amplification.rs
+index 2aceba7fd7ad9e1c9aaf0f8f31c4d861dedfb2c5..4bfc327d052c542dfc8efdb5ec18261e3807bb98 100644
+--- a/crates/metal2vulkan-runtime/src/tests/amplification.rs
++++ b/crates/metal2vulkan-runtime/src/tests/amplification.rs
+@@ -12,9 +12,9 @@ mod on_device {
+     use crate::tests::draw::on_device::{floats, library, pass, run, state, Buffers};
+     use crate::tests::labels::Label;
+     use crate::{
+-        ClearColor, Device, DrawKind, Error, Gap, IndexBuffer, IndexType, PixelFormat,
+-        PrimitiveType, Region, ScissorRect, StorageMode, Texture, TextureDescriptor, TextureType,
+-        TextureUsage, VertexAmplificationViewMapping, Viewport,
++        ClearColor, Device, DrawForm, DrawKind, Error, Gap, IndexBuffer, IndexType, PixelFormat,
++        PrimitiveType, Region, RenderPipelineState, ScissorRect, StorageMode, Texture,
++        TextureDescriptor, TextureType, TextureUsage, VertexAmplificationViewMapping, Viewport,
+     };
+     use metal2vulkan::library::Library;
+     use metal2vulkan::metal::PrimitiveTopologyClass;
+@@ -22,6 +22,7 @@ mod on_device {
+         ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
+     };
+     use metal2vulkan_devtools::engine_dir;
++    use std::sync::{Arc, Mutex};
+ 
+     /// The side of a viewport: two lie beside each other.
+     const SIDE: u32 = 16;
+@@ -766,4 +767,95 @@ mod on_device {
+             -value
+         }
+     }
++
++    /// The forms a state's draws make beside its own are told of once each, and those made ahead on
++    /// another device leave the same draws nothing to make: here for a pass that lacks the state's
++    /// colour 1, and for two amplifications in it.
++    #[test]
++    fn every_device_makes_a_draws_forms_ahead() {
++        let Some(library) = library(&engine_dir().join("rt6_amplified.ll")) else {
++            return;
++        };
++        let mut d = descriptor(&library, PLAIN, PixelFormat::R32Uint);
++        d.color_attachments[1] = Some(ColorAttachmentDescriptor::new(PixelFormat::RG16Float));
++        let draw = |name: &str, device: &Device, state: &RenderPipelineState| {
++            let queue = device.new_command_queue(4).expect("a queue");
++            let t = target(device, PixelFormat::R32Uint, [2 * SIDE, SIDE, 1]);
++            let mut p = pass(&t, None);
++            p.color_attachments[0].store_action = crate::StoreAction::Store;
++            let ok = |r: Result<(), Error>| r.unwrap_or_else(|e| panic!("{name}: {e}"));
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            let mut encoder = (command_buffer.render_command_encoder(&p)).expect("an encoder");
++            ok(encoder.set_render_pipeline_state(state));
++            let halves = [0.0, f64::from(SIDE)].map(|x| viewport([x, 0.0, 16.0, 16.0]));
++            ok(encoder.set_viewports(&halves));
++            let two = [[0, 0], [1, 0]].map(mapping);
++            ok(encoder.set_vertex_amplification_count(2, Some(&two)));
++            ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++            encoder.end_encoding();
++            run(name, &command_buffer);
++            for (half, want) in [0x100, 0x101].into_iter().enumerate() {
++                let got = texels(&t, [half as u32 * SIDE, 0, SIDE, SIDE], 0, 1);
++                assert!(
++                    got.iter().all(|&w| w == want),
++                    "{name}: {half}: {:#x}",
++                    got[0]
++                );
++            }
++        };
++        let forms = Mutex::new(Vec::new());
++        each_device(Label::DrawForms, |name, _, device| {
++            let state = state(name, &device, &d);
++            let told = Arc::new(Mutex::new(Vec::new()));
++            let heard = told.clone();
++            state.on_draw_form(move |form| heard.lock().expect("a lock").push(form));
++            for _ in 0..2 {
++                draw(name, &device, &state);
++            }
++            let told = told.lock().expect("a lock").clone();
++            let bytes: Vec<_> = told.iter().map(|form| form.to_bytes()).collect();
++            assert_eq!(bytes.len(), 2, "{name}: {bytes:?}");
++            assert_eq!(
++                bytes[0],
++                [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++                "{name}"
++            );
++            assert_eq!(bytes[1][..4], [2, 0, 1, 0], "{name}: {bytes:?}");
++            for (form, bytes) in told.iter().zip(bytes) {
++                assert_eq!(DrawForm::from_bytes(&bytes).as_ref(), Some(form));
++            }
++            *forms.lock().expect("a lock") = told;
++        });
++        assert_eq!(DrawForm::from_bytes(&[3; 16]), None);
++        // A slot of a texture's own format is 4 bytes more, whole ones alone.
++        let mut slot = vec![0; 16];
++        slot.extend([1, 3, 71, 0]);
++        let form = DrawForm::from_bytes(&slot).expect("a form of one slot");
++        assert_eq!(form.to_bytes(), slot);
++        assert_eq!(DrawForm::from_bytes(&slot[..18]), None);
++        let forms = forms.into_inner().expect("a lock");
++        each_device(Label::DrawFormsAhead, |name, _, device| {
++            let ahead = state(name, &device, &d);
++            for form in &forms {
++                (ahead.finish_draw_form(&device, form)).unwrap_or_else(|e| panic!("{name}: {e}"));
++            }
++            let state = state(name, &device, &d);
++            let made = || {
++                let m = device.counters().metrics();
++                (
++                    m.translations,
++                    m.pipelines_created,
++                    m.first_use_unfinished_waits,
++                )
++            };
++            let before = made();
++            draw(name, &device, &state);
++            assert_eq!(
++                made(),
++                before,
++                "{name}: translations, pipelines, waits of the draw"
++            );
++            drop(ahead);
++        });
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index f5e66de9625a7d2260cca25518211b1de7bf8a92..9c040b36e5491e3b7b29b9fb2285a56b87f6a1b4 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -421,6 +421,9 @@ labels! {
+     DrawDepthRange = "draw_depth_range",
+     DrawDepthTests = "draw_depth_tests",
+     DrawDualSource = "draw_dual_source",
++    DrawForms = "draw_forms",
++    DrawFormsAhead = "draw_forms_ahead",
++    DrawFormsOfFormats = "draw_forms_of_formats",
+     DrawFourSamples = "draw_four_samples",
+     DrawHeldStateInstructions = "draw_held_state_instructions",
+     DrawIndexPlace = "draw_index_place",
+diff --git a/crates/metal2vulkan-runtime/src/tests/srgb_twin.rs b/crates/metal2vulkan-runtime/src/tests/srgb_twin.rs
+index 62f27635242a48cce74470e7fef712047f406452..e3f3addfb48bc3b3a308c8720962e85dd81b7c3e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/srgb_twin.rs
++++ b/crates/metal2vulkan-runtime/src/tests/srgb_twin.rs
+@@ -663,4 +663,72 @@ pub(crate) mod on_device {
+             );
+         });
+     }
++
++    /// A variant a draw made for its texture's format is a form of the state
++    /// (`RenderPipelineState::on_draw_form`): of a state it was made ahead for, the same draw
++    /// lowers nothing, makes nothing and waits for nothing.
++    #[test]
++    fn every_device_makes_a_render_states_srgb_variants_ahead() {
++        let Some(library) = fixture("fpv_srgb_draw_storage") else {
++            return;
++        };
++        each_device(Label::DrawFormsOfFormats, |name, _, device| {
++            let _grant = (device.grant_indices(IndexClass::Texture, 1, 2))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let textures = [0, 1].map(|at| texture(name, &device, FORMATS[at].0, 1 + at as u32));
++            if textures.iter().any(|t| t.alias().is_none()) {
++                println!("{name}: a texture without its twin; nothing to make");
++                return;
++            }
++            let mut buffers = Buffers::new(&device);
++            let width = buffers.of(&device, &WIDTH.to_le_bytes());
++            let values = buffers.of(&device, &written("fpv_srgb_fragment_write").0);
++            let writer = ("fpv_srgb_cover", Some("fpv_srgb_fragment_write"));
++            let run = |state: &RenderPipelineState| {
++                for texture in &textures {
++                    (draw(&device, (state, true), texture, &values, &width))
++                        .unwrap_or_else(|error| panic!("{name}: {error}"));
++                }
++            };
++            let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
++            let state = render_state(name, &device, &library, writer);
++            let told = heard.clone();
++            state.on_draw_form(move |form| told.lock().expect("a lock").push(form.to_bytes()));
++            run(&state);
++            run(&state);
++            drop(state);
++            let forms = heard.lock().expect("a lock").clone();
++            assert_eq!(forms.len(), 2, "{name}: {forms:?}");
++            for (form, (format, ..)) in forms.iter().zip(FORMATS) {
++                assert_eq!(form.len(), 20, "{name}: {form:?}");
++                assert_eq!(form[..16], [0; 16], "{name}: {form:?}");
++                assert_eq!(
++                    form[16..18],
++                    [1, 0],
++                    "{name}: the fragment's slot 0: {form:?}"
++                );
++                assert_eq!(form[18..], (format.as_raw() as u16).to_le_bytes(), "{name}");
++            }
++            let again = render_state(name, &device, &library, writer);
++            for form in &forms {
++                let form = crate::DrawForm::from_bytes(form).expect("a form");
++                (again.finish_draw_form(&device, &form)).unwrap_or_else(|e| panic!("{name}: {e}"));
++            }
++            let made = || {
++                let m = device.counters().metrics();
++                [
++                    m.translations_at_encode,
++                    m.pipelines_created,
++                    m.first_use_waits,
++                ]
++            };
++            let before = made();
++            run(&again);
++            assert_eq!(
++                made(),
++                before,
++                "{name}: translations, pipelines, waits of the draws"
++            );
++        });
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index bcb3403159a20c7079dcbbf33b39253bc4c88695..6b6ae908b2c38e2e07197f7b5a3f1121466b05ad 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5307,6 +5307,23 @@ fn storage_alias(
+     })
+ }
+ 
++/// What a slot bound to a texture of `pf` is lowered again under, where it is.
++pub(crate) fn alias_form(
++    profile: &metal2vulkan::device::DeviceProfile,
++    pf: PixelFormat,
++) -> Option<AliasForm> {
++    (storage_alias(profile, pf, vk::Format::UNDEFINED).map(|alias| alias.form))
++        .or_else(|| padded_plane(pf).map(AliasForm::Codes))
++}
++
++/// The first pixel format whose [`alias_form`] is `form`.
++pub(crate) fn alias_format(
++    profile: &metal2vulkan::device::DeviceProfile,
++    form: AliasForm,
++) -> Option<PixelFormat> {
++    (PixelFormat::ALL.iter().copied()).find(|&pf| alias_form(profile, pf) == Some(form))
++}
++
+ /// Whether textures of `texture_type` are multisampled, which Metal's shaders only read (the
+ /// Metal Shading Language: "Multisampled textures only support the read attribute"). Such a
+ /// texture has no storage view, so its image takes no storage usage, whose sample counts are the
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index a40835973ddd34ee3829b5c254fe7e5c1c8a2b93..205541959aec2f1ba70d02d17c38fadf9c996192 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -6478,6 +6478,8 @@ method	metal2vulkan-runtime::DeviceExtension::name	pub fn name(&self) -> &CStr
+ method	metal2vulkan-runtime::DeviceExtension::new	pub fn new(name: &CStr) -> DeviceExtension
+ method	metal2vulkan-runtime::DeviceExtension::with_features	pub fn with_features<T>(name: &CStr, wanted: T, needs: fn(&T) -> bool) -> DeviceExtension where T: vk::ExtendsPhysicalDeviceFeatures2 + vk::ExtendsDeviceCreateInfo + Copy + Default + Send + Sync + 'static,
+ method	metal2vulkan-runtime::Dispatch::partial_threadgroups	pub fn partial_threadgroups(self, threads_per_threadgroup: [u32; 3]) -> bool
++method	metal2vulkan-runtime::DrawForm::from_bytes	pub fn from_bytes(bytes: &[u8]) -> Option<DrawForm>
++method	metal2vulkan-runtime::DrawForm::to_bytes	pub fn to_bytes(&self) -> Vec<u8>
+ method	metal2vulkan-runtime::Error::basis	pub fn basis(&self) -> Option<RefusalBasis>
+ method	metal2vulkan-runtime::Event::device	pub fn device(&self) -> &Device
+ method	metal2vulkan-runtime::Event::restore_signaled_value	pub fn restore_signaled_value(&self, value: u64)
+@@ -6632,6 +6634,7 @@ method	metal2vulkan-runtime::RenderPipelineDescriptor::unwritten_fragment_inputs
+ method	metal2vulkan-runtime::RenderPipelineDescriptor::vertex_returns_value	pub fn vertex_returns_value(&self, budget: &crate::Budget, entries: &StageEntries) -> Result<bool, Error>
+ method	metal2vulkan-runtime::RenderPipelineState::allocated_size	pub fn allocated_size(&self) -> u64
+ method	metal2vulkan-runtime::RenderPipelineState::content_digest	pub fn content_digest(&self) -> Hash256
++method	metal2vulkan-runtime::RenderPipelineState::finish_draw_form	pub fn finish_draw_form(&self, device: &crate::Device, form: &DrawForm) -> Result<(), Error>
+ method	metal2vulkan-runtime::RenderPipelineState::finish_pipeline	pub fn finish_pipeline(&self) -> Result<(), Error>
+ method	metal2vulkan-runtime::RenderPipelineState::function_handle	pub fn function_handle(&self, function: &LinkedFunction, stage: Stage) -> Option<FunctionHandle>
+ method	metal2vulkan-runtime::RenderPipelineState::imageblock_memory_length_for_dimensions	pub fn imageblock_memory_length_for_dimensions(&self, dimensions: [u32; 3]) -> Result<u64, Error>
+@@ -6643,6 +6646,7 @@ method	metal2vulkan-runtime::RenderPipelineState::max_total_threads_per_object_t
+ method	metal2vulkan-runtime::RenderPipelineState::mesh_thread_execution_width	pub fn mesh_thread_execution_width(&self) -> u32
+ method	metal2vulkan-runtime::RenderPipelineState::new_visible_function_table	pub fn new_visible_function_table(&self, descriptor: &VisibleFunctionTableDescriptor) -> Result<VisibleFunctionTable, Error>
+ method	metal2vulkan-runtime::RenderPipelineState::object_thread_execution_width	pub fn object_thread_execution_width(&self) -> u32
++method	metal2vulkan-runtime::RenderPipelineState::on_draw_form	pub fn on_draw_form(&self, tell: impl Fn(DrawForm) + Send + Sync + 'static)
+ method	metal2vulkan-runtime::RenderPipelineState::precision_notes	pub fn precision_notes(&self) -> Vec<PrecisionNote>
+ method	metal2vulkan-runtime::RenderPipelineState::required_threads_per_mesh_threadgroup	pub fn required_threads_per_mesh_threadgroup(&self) -> [u32; 3]
+ method	metal2vulkan-runtime::RenderPipelineState::required_threads_per_object_threadgroup	pub fn required_threads_per_object_threadgroup(&self) -> [u32; 3]
+@@ -7367,6 +7371,7 @@ struct	metal2vulkan-runtime::DeviceFault	#[derive(Clone, Debug, PartialEq, Eq)]
+ struct	metal2vulkan-runtime::DeviceLoss	#[derive(Clone, Debug, PartialEq, Eq)] pub struct DeviceLoss
+ struct	metal2vulkan-runtime::DeviceOptions	#[derive(Clone, Default)] #[non_exhaustive] pub struct DeviceOptions
+ struct	metal2vulkan-runtime::DispatchVariant	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct DispatchVariant
++struct	metal2vulkan-runtime::DrawForm	#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)] pub struct DrawForm
+ struct	metal2vulkan-runtime::Event	#[derive(Clone)] pub struct Event
+ struct	metal2vulkan-runtime::Export	#[derive(Debug)] #[non_exhaustive] pub struct Export
+ struct	metal2vulkan-runtime::FaultAddress	#[derive(Clone, Copy, PartialEq, Eq)] pub struct FaultAddress

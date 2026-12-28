@@ -1,0 +1,926 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:07:20 +0800
+Subject: [PATCH] Name the passes of a command buffer that has not retired
+
+A pass trace's sample is written as its command buffer retires. One the GPU
+never finishes leaves no line, so at a hang the trace had nothing of the one
+command buffer that mattered: the consumer could name it and its encoders'
+pipelines from its own records, but not which of its passes the GPU had
+begun and not ended, nor which of its submissions the queue waited for.
+
+With M2V_WATCH_PASSES set every command buffer is a sample, written at its
+retirement only where M2V_TRACE_PASSES samples it too. The device keeps each
+from its commit until it retires, and Device::unretired_passes names, once,
+each committed longer ago than the consumer says, in two lines on stderr.
+The first needs no call of the driver: the tag, the commit's age, the
+segments submitted, each span with its segment, label and draws, and each
+drain with whether its wait began and returned. The second reads each span's
+two timestamps with no wait: done, begun or waiting. The first is out before
+the driver is asked for the second. A sample named so says at its retirement
+how long after its commit it retired, and its ordinary line follows, so slow
+work is told from work that never ends.
+
+The watch's list is not locked over the lines or the reads, so no commit and
+no other retirement waits for a driver that answers late; a sample's own gate
+keeps its pool while it is read. While the device watches, a retired sample's
+timestamp pool serves the next one, so a command buffer costs the reset of a
+kept pool, two timestamps a span and one entry in the list.
+
+Run on lavapipe alone. Whether a driver answers the queries of a submission
+it has not finished is its own; where it does not, every span reads waiting
+and the first line still names the submission.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    |  11 +-
+ crates/metal2vulkan-runtime/src/device.rs     |  18 +
+ crates/metal2vulkan-runtime/src/pass_trace.rs | 451 ++++++++++++++++--
+ crates/metal2vulkan-runtime/src/readback.rs   |  19 +
+ crates/metal2vulkan-runtime/src/submit.rs     |   9 +
+ .../metal2vulkan-runtime/src/tests/compute.rs |  89 ++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ 7 files changed, 561 insertions(+), 37 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index e052cf3e80c3079fc8add8e6f324f86c2a7ebb86..300a3c9ffb0d6ffdeff953c31927a5fe689d2d44 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1263,6 +1263,7 @@ impl CommandBuffer {
+         state.times.kernel_start = times::host_time();
+         if let Some(trace) = &mut gpu.trace {
+             trace.committed = state.times.kernel_start;
++            trace.watch(&core, self.inner.tag.load(Relaxed), gpu.segments.len());
+         }
+         state.stamps = stamps;
+         // Its drawables are presented: the presentation engine's once it has run.
+@@ -1719,8 +1720,13 @@ impl Building {
+         self.gpu.is_empty() && self.presents.is_empty()
+     }
+ 
++    /// The pass trace's sample, where the command buffer is one, told the segment its next span
++    /// begins in.
+     pub(crate) fn pass_trace(&mut self) -> Option<&mut crate::pass_trace::Trace> {
+-        self.gpu.trace.as_deref_mut()
++        let segment = self.gpu.segments.len().saturating_sub(1);
++        let trace = self.gpu.trace.as_deref_mut()?;
++        trace.segment = segment;
++        Some(trace)
+     }
+ 
+     /// Begins the last segment's command buffer. The command buffer's first takes its pair of
+@@ -1751,7 +1757,8 @@ impl Building {
+         let command = recorder.next(&core.device)?;
+         if !self.started {
+             self.started = true;
+-            self.gpu.trace = crate::pass_trace::Trace::sample(&core.device, core.statistics);
++            self.gpu.trace =
++                crate::pass_trace::Trace::sample(&core.device, core.statistics, &core.unretired);
+             self.stamps = core.stamps.take(&core.device, &core.counters);
+             match self.stamps {
+                 Some(pair) => times::write_start(&core.device, command, pair.pool, pair.first),
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index a3ebe81417e5f4332194ccfe9b2ab5b4364f8fd6..b20b3d306af6f8894b503f9587edfccea46c82bb 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -313,6 +313,9 @@ pub(crate) struct Core {
+     pub(crate) rebinds_arrays: bool,
+     /// Whether the queue must drain after compute buffer writes so subsequent BDA vertex reads
+     /// observe them (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
++    /// The pass trace's samples committed and not retired, for a command buffer the GPU never
++    /// finishes (`crate::pass_trace`, "A sample that does not retire").
++    pub(crate) unretired: crate::pass_trace::Watch,
+     pub(crate) adreno_drain_compute_bda: bool,
+     pub(crate) counters: Counters,
+     /// What the device's timestamps count.
+@@ -1457,6 +1460,7 @@ impl Device {
+             adreno_two_subpasses,
+             rebinds_arrays,
+             adreno_drain_compute_bda,
++            unretired: Default::default(),
+             counters,
+             ticks,
+             calibrated,
+@@ -1981,6 +1985,19 @@ impl Device {
+         complete::lose(&self.shared.core, loss, None);
+     }
+ 
++    /// No Metal counterpart: names the command buffers committed at least `after` ago that have
++    /// not retired, each once, by the passes the pass trace sampled of them
++    /// (`crate::pass_trace`, "A sample that does not retire"): for a watch of the consumer's that
++    /// finds work outstanding for longer than work takes. Each is two lines, written on stderr as
++    /// they are made and returned: what the host knows of it, made with no call of the driver, and
++    /// then each of its passes as the GPU has left its timestamps, read with no wait. None where
++    /// the environment does not ask for the watch (`M2V_WATCH_PASSES`), which costs nothing then.
++    pub fn unretired_passes(&self, after: Duration) -> Vec<String> {
++        let core = self.core();
++        let after = u64::try_from(after.as_nanos()).unwrap_or(u64::MAX);
++        core.unretired.name(core, after)
++    }
++
+     /// Temporarily stop admitting commits and submitting groups while the display
+     /// changes hands. Wait up to `drain` for already assigned GPU work, outside
+     /// the work lock. Guest event waits with no assigned value do not block the
+@@ -2980,6 +2997,7 @@ impl Drop for Core {
+         memory::free_all(self);
+         #[cfg(unix)]
+         self.imports.destroy(&self.device);
++        self.unretired.destroy(&self.device);
+         self.stamps.destroy(&self.device, &self.counters);
+         self.occlusion.destroy(&self.device, &self.counters);
+         self.buffer_sets.destroy(&self.device, &self.counters);
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index 995bc8aa57134c26036753004cb162e0787a1a96..b6e35f44d4c431d2726e4084805aa2a520cfa3fc 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -5,14 +5,39 @@
+ //!
+ //! With `M2V_TRACE_RUNS` also set, a query around each draw counts its fragment shader's runs, which
+ //! costs the pass time of its own: read the times without it.
++//!
++//! **A sample that does not retire.** A sample's line is written as its command buffer retires, so
++//! one the GPU never finishes leaves none: a hang's own command buffer was the one not named. With
++//! `M2V_WATCH_PASSES` set, every command buffer is a sample, written at its retirement only where
++//! `M2V_TRACE_PASSES` samples it too, and the device keeps each from its commit until it retires
++//! ([`Watch`]). The consumer asks for those committed longer ago than a time it gives
++//! (`Device::unretired_passes`), and each is named once, in two lines on stderr:
++//!
++//! - `m2v-unretired`: what the host knows with no call of the driver. The command buffer's tag,
++//!   its commit's age, how many of its segments were submitted, each span with its segment's
++//!   number, label and draws as `m2v-passes` writes them, and each drain's segment and dispatch
++//!   with whether its wait has begun and returned. A drain whose wait began and has not returned
++//!   is the submission the queue waits for.
++//! - `m2v-unretired-times`: each span as the GPU has left its two timestamps, read with no wait:
++//!   `done=NS` with both, `begun` with the first alone, `waiting` with neither. A timestamp is
++//!   written once all work before it has finished, so the span that has begun and not ended is the
++//!   one the GPU is in. The read is one driver call a query; a driver that answers none of an
++//!   unfinished submission's queries leaves every span of it `waiting`, and the first line still
++//!   names the submission.
++//!
++//! A sample named so says at its retirement how long after its commit it retired
++//! (`m2v-unretired-retired`), and its `m2v-passes` line follows where it completed: work that was
++//! only slow is told from work that never ends. The watch costs every command buffer the reset of
++//! a pool the device keeps from one retired before, two timestamps a span, and one entry added
++//! and removed under its lock.
+ use crate::device::Core;
+ use crate::pass::{DiscardMask, Pass, RenderPassDescriptor};
+ use crate::{readback, times};
+ use ash::vk;
+ use std::fmt::Write;
+ use std::io::Write as _;
+-use std::sync::atomic::{AtomicUsize, Ordering};
+-use std::sync::{Arc, OnceLock};
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex, OnceLock};
+ 
+ const MAX_SPANS: u32 = 256;
+ /// The draws of a sample whose runs are counted: every draw of an encoder past them has none.
+@@ -21,11 +46,51 @@ const MAX_COUNTS: u32 = 1024;
+ #[derive(Default)]
+ struct Span {
+     label: String,
++    /// The command buffer's segment it began in.
++    segment: usize,
+     interrupts: u32,
+     /// What the encoder drew with, in the order of each name's first draw.
+     draws: Vec<Drawn>,
+ }
+ 
++impl Span {
++    /// What it drew, as a line names it: each name with its draws and vertices, `+` where some are
++    /// not known, and its fragment shader's runs where they are counted, by `runs`:
++    /// `{f*3:1200;g*1:0+}`, `{f*3:1200~8123}`. Empty where it drew nothing.
++    fn drawn(&self, runs: &impl Fn(u32) -> Option<u64>) -> String {
++        let mut text = String::new();
++        for (at, d) in self.draws.iter().enumerate() {
++            let _ = write!(
++                text,
++                "{}{}*{}:{}{}",
++                [';', '{'][usize::from(at == 0)],
++                d.name,
++                d.draws,
++                d.vertices,
++                if d.more { "+" } else { "" }
++            );
++            if !d.counts.is_empty() {
++                let sum: Option<u64> = d.counts.iter().map(|&at| runs(at)).sum();
++                match sum {
++                    Some(sum) => _ = write!(text, "~{sum}"),
++                    None => text.push_str("~?"),
++                }
++            }
++        }
++        if !self.draws.is_empty() {
++            text.push('}');
++        }
++        text
++    }
++
++    /// Its label, interruptions and draws, with no times and no counted runs: what the watch
++    /// keeps of it ([`Watched`]).
++    fn text(&self) -> String {
++        let none = |_| None;
++        format!("{}@{}{}", self.label, self.interrupts, self.drawn(&none))
++    }
++}
++
+ /// The draws of one function's states in an encoder.
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+ struct Drawn {
+@@ -55,18 +120,36 @@ pub(crate) struct Drain {
+     dispatch: usize,
+     tile: bool,
+     reason: WriteReason,
++    /// When its wait began, for a sample named before it retires ([`Watch`]).
++    began: OnceLock<u64>,
+     wait: OnceLock<(u64, u64, bool)>,
+ }
+ 
+ impl Drain {
+     pub(crate) fn measure<E>(&self, wait: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+         let begin = times::host_time();
++        let _ = self.began.set(begin);
+         let result = wait();
+         let end = times::host_time();
+         let _ = self.wait.set((begin, end, result.is_ok()));
+         result
+     }
+ 
++    /// Where its wait stands, for a sample that has not retired: no call of the driver.
++    fn standing(&self) -> String {
++        let state = match (self.began.get(), self.wait.get()) {
++            (_, Some(&(begin, end, ok))) => {
++                format!("returned_ns={} ok={ok}", end.saturating_sub(begin))
++            }
++            (Some(begin), None) => format!("waiting_since={begin}"),
++            (None, None) => "not_begun".into(),
++        };
++        format!(
++            "segment={} dispatch={} tile={} {state}",
++            self.segment, self.dispatch, self.tile
++        )
++    }
++
+     fn line(&self, recording: u64, commit: u64) -> Option<String> {
+         let &(begin, end, ok) = self.wait.get()?;
+         let reason = match self.reason {
+@@ -97,9 +180,181 @@ pub(crate) struct Trace {
+     truncated: bool,
+     dispatches: usize,
+     drains: Vec<Arc<Drain>>,
++    /// The segment the next span begins in (`Building::pass_trace`).
++    pub(crate) segment: usize,
++    /// A sample for the watch alone: its retirement writes no line unless the watch named it.
++    quiet: bool,
++    /// The watch's entry, from the commit ([`Trace::watch`]).
++    watched: Option<Arc<Watched>>,
++}
++
++/// For the device tests: every command buffer is a sample for the watch, as under
++/// `M2V_WATCH_PASSES`.
++#[cfg(test)]
++pub(crate) static WATCH_ALL: AtomicBool = AtomicBool::new(false);
++
++/// Whether the environment asks for the watch of samples that do not retire (the module's docs).
++pub(crate) fn watches() -> bool {
++    #[cfg(test)]
++    if WATCH_ALL.load(Ordering::Relaxed) {
++        return true;
++    }
++    static ASKED: OnceLock<bool> = OnceLock::new();
++    *ASKED.get_or_init(|| std::env::var_os("M2V_WATCH_PASSES").is_some())
++}
++
++/// What the watch keeps of a sample from its commit until it retires.
++pub(crate) struct Watched {
++    pool: vk::QueryPool,
++    recording: u64,
++    committed: u64,
++    tag: u64,
++    segments: usize,
++    /// How many of its segments a submission has taken, the highest one's number plus one.
++    submitted: AtomicUsize,
++    /// Each span's segment and text ([`Span::text`]).
++    spans: Vec<(usize, String)>,
++    truncated: bool,
++    drains: Vec<Arc<Drain>>,
++    named: AtomicBool,
++    /// Its pool is gone, or going: set by its retirement, and held by a read of its queries.
++    gone: Mutex<bool>,
++}
++
++impl Watched {
++    /// A submission took its segment `segment`.
++    pub(crate) fn submitted(&self, segment: usize) {
++        self.submitted.fetch_max(segment + 1, Ordering::Relaxed);
++    }
++
++    /// Its first line (the module's docs): what the host knows, at `now`.
++    fn standing(&self, now: u64) -> String {
++        let mut line = format!(
++            "m2v-unretired recording={} commit={} tag={:#x} age_ns={} segments={} submitted={} truncated={} spans={}",
++            self.recording,
++            self.committed,
++            self.tag,
++            now.saturating_sub(self.committed),
++            self.segments,
++            self.submitted.load(Ordering::Relaxed),
++            self.truncated,
++            self.spans.len(),
++        );
++        for (at, (segment, text)) in self.spans.iter().enumerate() {
++            let _ = write!(line, " {at}:s{segment}:{text}");
++        }
++        for drain in &self.drains {
++            let _ = write!(line, " drain[{}]", drain.standing());
++        }
++        line
++    }
++
++    /// Its second line (the module's docs): each span by what `stamp` reads of its two queries,
++    /// the times from the device's ticks by `span`.
++    fn times(&self, stamp: impl Fn(u32) -> Option<u64>, span: impl Fn(u64, u64) -> u64) -> String {
++        let mut line = format!(
++            "m2v-unretired-times recording={} commit={}",
++            self.recording, self.committed
++        );
++        for at in 0..self.spans.len() as u32 {
++            match (stamp(at * 2), stamp(at * 2 + 1)) {
++                (Some(begin), Some(end)) => {
++                    let _ = write!(line, " {at}:done={}", span(begin, end));
++                }
++                (Some(_), None) => {
++                    let _ = write!(line, " {at}:begun");
++                }
++                (None, _) => {
++                    let _ = write!(line, " {at}:waiting");
++                }
++            }
++        }
++        line
++    }
++}
++
++/// A device's samples committed and not retired (the module's docs, "A sample that does not
++/// retire"), in the order of their commits.
++#[derive(Default)]
++pub(crate) struct Watch {
++    samples: Mutex<Vec<Arc<Watched>>>,
++    /// The timestamp pools of retired samples, for the next ones: with every command buffer a
++    /// sample, none makes and destroys a pool of its own. At most [`IDLE_POOLS`].
++    idle: Mutex<Vec<vk::QueryPool>>,
++}
++
++/// The pools a device keeps for its next samples while it watches. The command buffers
++/// outstanding at once are fewer.
++const IDLE_POOLS: usize = 64;
++
++impl Watch {
++    /// Names each sample committed at least `after_ns` ago and not named yet: its two lines, each
++    /// written on stderr as it is made, so that the first is out before the driver is asked for
++    /// the second. The watch's lock is not held over the lines or the reads, so that no commit
++    /// and no other retirement waits for a driver that answers late; the sample's own gate is,
++    /// over its reads, and its retirement destroys its pool only behind that gate
++    /// ([`Watch::forget`]). One that retired meanwhile has its first line alone.
++    pub(crate) fn name(&self, core: &Core, after_ns: u64) -> Vec<String> {
++        let now = times::host_time();
++        let due: Vec<Arc<Watched>> = (crate::device::lock(&self.samples).iter())
++            .filter(|sample| now.saturating_sub(sample.committed) >= after_ns)
++            .filter(|sample| !sample.named.swap(true, Ordering::SeqCst))
++            .cloned()
++            .collect();
++        let mut lines = Vec::new();
++        let mut say = |line: String| {
++            let _ = writeln!(std::io::stderr().lock(), "{line}");
++            lines.push(line);
++        };
++        for sample in due {
++            say(sample.standing(now));
++            let gone = crate::device::lock(&sample.gone);
++            if *gone {
++                continue;
++            }
++            // SAFETY: the pool is the sample's, alive while its gate says so and is held; the
++            // query is one of its spans'. The read never waits.
++            let stamp = |at| unsafe { readback::timestamp(&core.device, sample.pool, at) };
++            say(sample.times(stamp, |begin, end| core.ticks.span(begin, end)));
++        }
++        lines
++    }
++
++    /// Takes `sample` out as it retires, and closes its gate, behind a read of its queries that
++    /// is under way: its pool may go after this. Whether the watch named it.
++    fn forget(&self, sample: &Arc<Watched>) -> bool {
++        crate::device::lock(&self.samples).retain(|kept| !Arc::ptr_eq(kept, sample));
++        *crate::device::lock(&sample.gone) = true;
++        sample.named.load(Ordering::SeqCst)
++    }
++
++    /// A retired sample's timestamp pool, where one is kept. Its queries are to be reset.
++    fn idle_pool(&self) -> Option<vk::QueryPool> {
++        crate::device::lock(&self.idle).pop()
++    }
++
++    /// Keeps a retired sample's timestamp pool for the next one, while the device watches and
++    /// keeps fewer than [`IDLE_POOLS`]. Whether it was kept: the caller destroys it otherwise.
++    fn keep_pool(&self, pool: vk::QueryPool) -> bool {
++        let mut idle = crate::device::lock(&self.idle);
++        let kept = watches() && idle.len() < IDLE_POOLS;
++        if kept {
++            idle.push(pool);
++        }
++        kept
++    }
++
++    /// Destroys the kept pools, as the device goes.
++    pub(crate) fn destroy(&self, device: &ash::Device) {
++        for pool in crate::device::lock(&self.idle).drain(..) {
++            // SAFETY: the pool was a retired sample's, and no command buffer names it.
++            unsafe { device.destroy_query_pool(pool, None) };
++        }
++    }
+ }
+ 
+-fn sampled() -> bool {
++/// Whether the next command buffer is a sample, and then whether for the watch alone.
++fn sampled() -> Option<bool> {
+     static STEP: OnceLock<usize> = OnceLock::new();
+     static NEXT: AtomicUsize = AtomicUsize::new(0);
+     let step = *STEP.get_or_init(|| {
+@@ -108,7 +363,10 @@ fn sampled() -> bool {
+             .and_then(|v| v.parse().ok())
+             .unwrap_or(0)
+     });
+-    step != 0 && NEXT.fetch_add(1, Ordering::Relaxed).is_multiple_of(step)
++    if step != 0 && NEXT.fetch_add(1, Ordering::Relaxed).is_multiple_of(step) {
++        return Some(false);
++    }
++    watches().then_some(true)
+ }
+ 
+ /// Whether the environment asks for the count of fragment shader runs of a sample's draws.
+@@ -119,16 +377,23 @@ pub(crate) fn counts_runs() -> bool {
+ 
+ impl Trace {
+     /// `statistics`: device creation enabled the queries that count runs.
+-    pub(crate) fn sample(device: &ash::Device, statistics: bool) -> Option<Box<Self>> {
+-        if !sampled() {
+-            return None;
+-        }
++    /// `kept`: the device's watch, whose kept pool the sample takes before it makes one.
++    pub(crate) fn sample(
++        device: &ash::Device,
++        statistics: bool,
++        kept: &Watch,
++    ) -> Option<Box<Self>> {
++        let quiet = sampled()?;
++        let statistics = statistics && !quiet;
+         let recording = times::host_time();
+         let info = vk::QueryPoolCreateInfo::default()
+             .query_type(vk::QueryType::TIMESTAMP)
+             .query_count(MAX_SPANS * 2);
+         // SAFETY: a live device supporting timestamp queries. Failure only skips a sample.
+-        let pool = unsafe { device.create_query_pool(&info, None) }.ok()?;
++        let pool = match kept.idle_pool() {
++            Some(pool) => pool,
++            None => unsafe { device.create_query_pool(&info, None) }.ok()?,
++        };
+         times::reset(device, pool, 0, MAX_SPANS * 2);
+         let info = vk::QueryPoolCreateInfo::default()
+             .query_type(vk::QueryType::PIPELINE_STATISTICS)
+@@ -152,9 +417,42 @@ impl Trace {
+             truncated: false,
+             dispatches: 0,
+             drains: Vec::new(),
++            segment: 0,
++            quiet,
++            watched: None,
+         }))
+     }
+ 
++    /// Its command buffer, of tag `tag` and `segments` segments, is committed: the device's watch
++    /// keeps it until it retires, where the environment asks for the watch ([`watches`]).
++    pub(crate) fn watch(&mut self, core: &Core, tag: u64, segments: usize) {
++        if !watches() {
++            return;
++        }
++        let watched = Arc::new(Watched {
++            pool: self.pool,
++            recording: self.recording,
++            committed: self.committed,
++            tag,
++            segments,
++            submitted: AtomicUsize::new(0),
++            spans: (self.spans.iter())
++                .map(|span| (span.segment, span.text()))
++                .collect(),
++            truncated: self.truncated,
++            drains: self.drains.clone(),
++            named: AtomicBool::new(false),
++            gone: Mutex::new(false),
++        });
++        crate::device::lock(&core.unretired.samples).push(Arc::clone(&watched));
++        self.watched = Some(watched);
++    }
++
++    /// The watch's entry, for the submissions that take its segments.
++    pub(crate) fn watched(&self) -> Option<Arc<Watched>> {
++        self.watched.clone()
++    }
++
+     fn start(
+         &mut self,
+         device: &ash::Device,
+@@ -169,6 +467,7 @@ impl Trace {
+         }
+         self.spans.push(Span {
+             label: label(),
++            segment: self.segment,
+             ..Span::default()
+         });
+         self.open.push(index);
+@@ -295,6 +594,7 @@ impl Trace {
+             dispatch: self.dispatches,
+             tile,
+             reason,
++            began: OnceLock::new(),
+             wait: OnceLock::new(),
+         }));
+     }
+@@ -380,29 +680,7 @@ impl Trace {
+             } else {
+                 line.push('?');
+             }
+-            // Each name with its draws and vertices, `+` where some are not known, and its fragment
+-            // shader's runs where they are counted: `{f*3:1200;g*1:0+}`, `{f*3:1200~8123}`.
+-            for (at, d) in s.draws.iter().enumerate() {
+-                let _ = write!(
+-                    line,
+-                    "{}{}*{}:{}{}",
+-                    [';', '{'][usize::from(at == 0)],
+-                    d.name,
+-                    d.draws,
+-                    d.vertices,
+-                    if d.more { "+" } else { "" }
+-                );
+-                if !d.counts.is_empty() {
+-                    let sum: Option<u64> = d.counts.iter().map(|&at| runs(at)).sum();
+-                    match sum {
+-                        Some(sum) => _ = write!(line, "~{sum}"),
+-                        None => line.push_str("~?"),
+-                    }
+-                }
+-            }
+-            if !s.draws.is_empty() {
+-                line.push('}');
+-            }
++            line.push_str(&s.drawn(&runs));
+         }
+         Some(line)
+     }
+@@ -422,17 +700,37 @@ impl Trace {
+         };
+         // SAFETY: the query belongs to this sample, now complete. The read never waits.
+         let runs = |at| unsafe { readback::statistic(&core.device, self.counts, at) };
+-        if let Some(line) = self.line(scheduled, gpu_times, retiring, duration, runs) {
++        // Out of the watch before its pool goes; a sample the watch named is written whatever
++        // asked for it, with how long after its commit it retired.
++        let named = (self.watched.as_ref()).is_some_and(|watched| core.unretired.forget(watched));
++        if named {
++            let _ = writeln!(
++                std::io::stderr().lock(),
++                "m2v-unretired-retired recording={} commit={} after_ns={} completed={}",
++                self.recording,
++                self.committed,
++                times::host_time().saturating_sub(self.committed),
++                scheduled.is_some()
++            );
++        }
++        let written = named || !self.quiet;
++        if let Some(line) =
++            (written.then(|| self.line(scheduled, gpu_times, retiring, duration, runs))).flatten()
++        {
+             let _ = writeln!(std::io::stderr().lock(), "{line}");
+         }
+-        for drain in &self.drains {
++        for drain in self.drains.iter().filter(|_| written) {
+             if let Some(line) = drain.line(self.recording, self.committed) {
+                 let _ = writeln!(std::io::stderr().lock(), "{line}");
+             }
+         }
++        // The watch's gate on this sample is closed, so the pool may serve the next one.
++        let kept = core.unretired.keep_pool(self.pool);
+         // SAFETY: only this recording used the pools. It has retired, or was never submitted.
+         unsafe {
+-            core.device.destroy_query_pool(self.pool, None);
++            if !kept {
++                core.device.destroy_query_pool(self.pool, None);
++            }
+             core.device.destroy_query_pool(self.counts, None);
+         }
+     }
+@@ -464,11 +762,13 @@ fn completed_passes_do_not_need_calibration() {
+         spans: vec![
+             Span {
+                 label: "R".into(),
++                segment: 0,
+                 interrupts: 1,
+                 draws: vec![a, drawn("b", 1, 0, true)],
+             },
+             Span {
+                 label: "C".into(),
++                segment: 0,
+                 interrupts: 0,
+                 draws: Vec::new(),
+             },
+@@ -477,6 +777,9 @@ fn completed_passes_do_not_need_calibration() {
+         truncated: false,
+         dispatches: 0,
+         drains: Vec::new(),
++        segment: 0,
++        quiet: false,
++        watched: None,
+     };
+     let duration = |first| match first {
+         0 => Some(42),
+@@ -513,6 +816,9 @@ fn a_dispatch_inside_a_render_encoder_leaves_the_encoder_open() {
+         truncated: false,
+         dispatches: 0,
+         drains: Vec::new(),
++        segment: 0,
++        quiet: false,
++        watched: None,
+     };
+     trace.draw("tile", 1, None);
+     assert_eq!(trace.open.pop(), Some(1));
+@@ -592,6 +898,9 @@ fn discard_label_reports_colour_depth_and_stencil_bits() {
+             truncated: false,
+             dispatches: 0,
+             drains: Vec::new(),
++            segment: 0,
++            quiet: false,
++            watched: None,
+         };
+         trace.discard(mask);
+         assert_eq!(trace.spans[0].label, expected);
+@@ -611,6 +920,9 @@ fn sampled_drains_keep_the_first_writer_and_only_report_actual_waits() {
+         truncated: false,
+         dispatches: 3,
+         drains: Vec::new(),
++        segment: 0,
++        quiet: false,
++        watched: None,
+     };
+     trace.mark_drain(1, true, WriteReason::Bound(7));
+     trace.dispatches += 1;
+@@ -647,3 +959,72 @@ fn sampled_drains_keep_the_first_writer_and_only_report_actual_waits() {
+         .unwrap();
+     assert!(trace.drain(4).unwrap().line(1, 2).is_none());
+ }
++
++#[test]
++fn a_sample_that_has_not_retired_is_named_by_what_has_begun_and_ended() {
++    let drain = |segment, dispatch, began: Option<u64>, wait: Option<(u64, u64, bool)>| {
++        let drain = Drain {
++            segment,
++            dispatch,
++            tile: false,
++            reason: WriteReason::Unbound,
++            began: OnceLock::new(),
++            wait: OnceLock::new(),
++        };
++        began.map(|began| drain.began.set(began));
++        wait.map(|wait| drain.wait.set(wait));
++        Arc::new(drain)
++    };
++    let watched = Watched {
++        pool: vk::QueryPool::null(),
++        recording: 7,
++        committed: 100,
++        tag: 0x60_0000_3464b,
++        segments: 3,
++        submitted: AtomicUsize::new(0),
++        spans: vec![
++            (0, "R@0{f*2:6}".into()),
++            (0, "C4x1x1@0".into()),
++            (1, "R@1".into()),
++            (2, "C1x1x1@0".into()),
++        ],
++        truncated: false,
++        drains: vec![
++            drain(0, 0, Some(200), Some((200, 260, true))),
++            drain(1, 1, Some(450), None),
++            drain(2, 2, None, None),
++        ],
++        named: AtomicBool::new(false),
++        gone: Mutex::new(false),
++    };
++    watched.submitted(1);
++    watched.submitted(0);
++    assert_eq!(
++        watched.standing(600),
++        "m2v-unretired recording=7 commit=100 tag=0x6000003464b age_ns=500 segments=3 submitted=2 \
++         truncated=false spans=4 0:s0:R@0{f*2:6} 1:s0:C4x1x1@0 2:s1:R@1 3:s2:C1x1x1@0 \
++         drain[segment=0 dispatch=0 tile=false returned_ns=60 ok=true] \
++         drain[segment=1 dispatch=1 tile=false waiting_since=450] \
++         drain[segment=2 dispatch=2 tile=false not_begun]"
++    );
++    // The first two are done, the third has begun and not ended, the last has not begun.
++    let stamp = |at| match at {
++        0 => Some(10),
++        1 => Some(30),
++        2 => Some(31),
++        3 => Some(35),
++        4 => Some(36),
++        _ => None,
++    };
++    assert_eq!(
++        watched.times(stamp, |begin, end| (end - begin) * 1000),
++        "m2v-unretired-times recording=7 commit=100 0:done=20000 1:done=4000 2:begun 3:waiting"
++    );
++    let span = Span {
++        label: "R".into(),
++        segment: 1,
++        interrupts: 2,
++        draws: vec![drawn("f", 2, 6, false), drawn("g", 1, 0, true)],
++    };
++    assert_eq!(span.text(), "R@2{f*2:6;g*1:0+}");
++}
+diff --git a/crates/metal2vulkan-runtime/src/readback.rs b/crates/metal2vulkan-runtime/src/readback.rs
+index 213bbbe66ee1592ab2a57f683ed5aa12b05fa322..8751dd993abb466a9bfdac8d317860f94d454e4f 100644
+--- a/crates/metal2vulkan-runtime/src/readback.rs
++++ b/crates/metal2vulkan-runtime/src/readback.rs
+@@ -46,6 +46,25 @@ pub(crate) unsafe fn timestamps(
+     read.ok().map(|()| (values[0], values[1]))
+ }
+ 
++/// The timestamp query `at` of `pool` alone, `None` where the GPU has not written it yet: for a
++/// pair of which one may be there without the other, of work still in flight
++/// (`crate::pass_trace::Watch`). The read never waits.
++///
++/// Bound: a time for a log line, which nothing is sized or indexed by.
++///
++/// # Safety
++///
++/// `pool` is a live timestamp pool of `device`, `at` lies in it, and no other thread resets or
++/// destroys the pool while it reads.
++pub(crate) unsafe fn timestamp(device: &ash::Device, pool: vk::QueryPool, at: u32) -> Option<u64> {
++    let mut value = [0_u64];
++    // SAFETY: by the caller; `value` holds one 64-bit result.
++    let read = unsafe {
++        device.get_query_pool_results(pool, at, &mut value, vk::QueryResultFlags::TYPE_64)
++    };
++    read.ok().map(|()| value[0])
++}
++
+ /// The one value of the pipeline statistics query `at` of `pool`, `None` where it is not there yet.
+ /// The read never waits.
+ ///
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index dc50c1452eac170f11f525a96c473ff103ce499c..f640129413fa1e83ead2855d65fb9f6f99a4666c 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -980,6 +980,9 @@ pub(crate) struct Staged {
+     /// Drain the queue after submitting this segment (Qualcomm Adreno compute->vertex BDA sync).
+     pub(crate) drain_after: bool,
+     pub(crate) drain_trace: Option<Arc<crate::pass_trace::Drain>>,
++    /// The pass trace's watch of its command buffer and the segment's number, told as a
++    /// submission takes it (`crate::pass_trace::Watched::submitted`).
++    pub(crate) watched: Option<(Arc<crate::pass_trace::Watched>, usize)>,
+ }
+ 
+ impl Staged {
+@@ -2912,6 +2915,9 @@ impl WorkState {
+         if staged.drain_after {
+             staged.drain_trace = pending.gpu.trace.as_ref().and_then(|t| t.drain(at.1));
+         }
++        staged.watched = (pending.gpu.trace.as_ref())
++            .and_then(|trace| trace.watched())
++            .map(|watched| (watched, at.1));
+         if !segment.binary_waits.is_empty() {
+             let waits = segment.binary_waits.iter().map(|&(wait, _)| wait).collect();
+             staged.binary_waits = Some((Arc::clone(&entry.cb), waits));
+@@ -4362,6 +4368,9 @@ fn calls(
+         let last = at + 1 == parts.len();
+         sync_used = call(core, queue, part, last)
+             .map_err(|(result, timed)| (at, CallError::Submit(result, timed)))?;
++        for (watched, segment) in part.iter().filter_map(|staged| staged.watched.as_ref()) {
++            watched.submitted(*segment);
++        }
+         if let Some(staged) = part.last() {
+             // SAFETY: The queue lock spans both the submit and the drain.
+             staged
+diff --git a/crates/metal2vulkan-runtime/src/tests/compute.rs b/crates/metal2vulkan-runtime/src/tests/compute.rs
+index 05cbe7c7521deab30069283768d0b9bf747b749b..7d5601460f4ebe3605d0644fbc4d8a4746010ad0 100644
+--- a/crates/metal2vulkan-runtime/src/tests/compute.rs
++++ b/crates/metal2vulkan-runtime/src/tests/compute.rs
+@@ -2170,6 +2170,95 @@ entry:
+         });
+     }
+ 
++    /// A command buffer that has not retired is named by the passes the trace sampled of it
++    /// (`crate::pass_trace`, "A sample that does not retire"), which a retirement's line never
++    /// says of work the GPU does not finish: one whose second dispatch waits for an event is named
++    /// once, its first dispatch done and its second waiting, with the one segment a submission
++    /// took; one that retired, and one committed later than the time asked for, by nothing.
++    #[test]
++    fn every_device_names_the_passes_of_a_command_buffer_that_has_not_retired() {
++        use std::sync::atomic::Ordering::Relaxed;
++        use std::time::Duration;
++        each_device(Label::UnretiredPasses, |name, _, device| {
++            crate::pass_trace::WATCH_ALL.store(true, Relaxed);
++            let mut arena = Arena::new(&device);
++            let x = arena.buffer();
++            write_words(&x, |_| 0);
++            let state = step(&device);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let event = device.new_shared_event().expect("a shared event");
++            let dispatch = |command_buffer: &CommandBuffer, groups: u32| {
++                let mut encoder = command_buffer
++                    .compute_command_encoder(DispatchType::Serial)
++                    .expect("an encoder");
++                encoder.set_compute_pipeline_state(&state).expect("a state");
++                encoder.set_buffer(Some(&x), 0, 0).expect("a buffer");
++                encoder
++                    .dispatch_threadgroups([groups, 1, 1], [16, 1, 1])
++                    .expect("a dispatch");
++                encoder.end_encoding();
++            };
++            let none = || device.unretired_passes(Duration::ZERO);
++            let retired = queue.command_buffer().expect("a command buffer");
++            dispatch(&retired, 4);
++            run(name, &retired);
++            assert_eq!(none(), Vec::<String>::new(), "{name}: one that retired");
++            let held = queue.command_buffer().expect("a command buffer");
++            held.set_tag(0x60_0000_3464b);
++            dispatch(&held, 4);
++            (held.encode_wait_for_event(event.as_event(), 1)).expect("a wait");
++            dispatch(&held, 2);
++            held.commit().expect("a commit");
++            // Its first dispatch has run once the first word is 3: 0 * 2 + 1 twice.
++            crate::tests::command::on_device::within(name, || words(&x)[0] == 3);
++            let hour = Duration::from_secs(3600);
++            assert_eq!(
++                device.unretired_passes(hour),
++                Vec::<String>::new(),
++                "{name}: not committed that long ago"
++            );
++            let mut lines = Vec::new();
++            crate::tests::command::on_device::within(name, || {
++                lines = none();
++                !lines.is_empty()
++            });
++            let [standing, times] = &lines[..] else {
++                panic!("{name}: two lines: {lines:?}");
++            };
++            println!("{name}: {standing}\n{name}: {times}");
++            assert!(
++                standing.starts_with("m2v-unretired recording="),
++                "{name}: {standing}"
++            );
++            for part in [
++                " tag=0x6000003464b ",
++                " segments=2 submitted=1 ",
++                " spans=2 0:s0:C4x1x1@0 1:s1:C2x1x1@0",
++            ] {
++                assert!(standing.contains(part), "{name}: {part} in {standing}");
++            }
++            assert!(
++                times.starts_with("m2v-unretired-times recording="),
++                "{name}: {times}"
++            );
++            assert!(
++                times.contains(" 0:done="),
++                "{name}: the first is done: {times}"
++            );
++            assert!(
++                times.ends_with(" 1:waiting"),
++                "{name}: the second waits: {times}"
++            );
++            assert_eq!(none(), Vec::<String>::new(), "{name}: named once");
++            event.set_signaled_value(1);
++            finished(name, &held);
++            assert_eq!(held.error(), None, "{name}");
++            assert_eq!(words(&x)[0], 7, "{name}: both ran");
++            assert_eq!(none(), Vec::<String>::new(), "{name}: retired since");
++            crate::pass_trace::WATCH_ALL.store(false, Relaxed);
++        });
++    }
++
+     /// An indirect dispatch after a write that no barrier since has ordered before indirect
+     /// argument reads gets a barrier that does: a dispatch writes the arguments, a direct
+     /// dispatch that reads them follows (its barrier reaches shader accesses alone), and the
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index c09ed4fc1ab5ec1278ce2e66391325742077dbd0..d33f731ff57569382b9606db2a7697a60ee6df07 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -354,6 +354,7 @@ labels! {
+     ComputeVectorWords = "compute_vector_words",
+     ComputeVoteWordAtTheLimit = "compute_vote_word_at_the_limit",
+     ComputeWithoutEffects = "compute_without_effects",
++    UnretiredPasses = "unretired_passes",
+     ComputeWpsPartialSimdgroupsFreed = "compute_wps_partial_simdgroups_freed",
+     ComputeWpsPartialSimdgroupsK24S32 = "compute_wps_partial_simdgroups_k24_s32",
+     ComputeWpsPartialSimdgroupsK8S48 = "compute_wps_partial_simdgroups_k8_s48",

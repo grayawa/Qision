@@ -1,0 +1,1107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:59:47 +0800
+Subject: [PATCH] Run a fragment function for its stores alone on Qualcomm's
+ driver
+
+Qualcomm's driver never runs a fragment function whose stores through a buffer's
+address are all it does, and the translator reaches a program's buffers so.
+It keeps one for a colour it writes under a static colour write mask that keeps a
+channel, or for a coverage it decides where the draw writes the depth. RealityKit
+asks by such a function whether something it hid shows again, so on visionOS's
+Home View an icon hidden once stayed hidden.
+
+Where the driver has the bug (DriverBug::DroppedStores), a state whose function
+stores to memory while no colour is written now draws with a content whose
+function writes zero to one of the state's colours (VariantKey::zeroed_colors),
+every channel in the static mask and the colour writes off at the draw, so the
+attachments keep their texels. A state with no colour attachment has no such
+form, and says so on standard error.
+
+Measured on an Adreno 840, driverVersion 0x80357000: the repro in
+metal2vulkan-devtools (three of its ten draws lose their stores, all three by
+address), and the new test, which passes there with this change. lavapipe runs
+the function in every form, and the new test runs both forms on it.
+
+RUNTIME_VERSION 2650 -> 2651.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../repros/dropped_stores/full.vert           |   6 +
+ .../repros/dropped_stores/main.c              | 304 ++++++++++++++++++
+ .../repros/dropped_stores/store.frag          |  22 ++
+ crates/metal2vulkan-runtime/README.md         |  20 +-
+ crates/metal2vulkan-runtime/src/device.rs     |  22 +-
+ .../metal2vulkan-runtime/src/driver_bugs.rs   |  16 +
+ crates/metal2vulkan-runtime/src/floor.rs      |   6 +
+ crates/metal2vulkan-runtime/src/kernel_map.rs |   4 +
+ crates/metal2vulkan-runtime/src/render.rs     | 125 +++++--
+ .../src/tests/driver_bugs.rs                  |  14 +
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   2 +
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
+ .../src/tests/stores_alone.rs                 | 197 ++++++++++++
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ crates/metal2vulkan/tests/api_signatures.tsv  |   1 +
+ 15 files changed, 714 insertions(+), 28 deletions(-)
+ create mode 100644 crates/metal2vulkan-devtools/repros/dropped_stores/full.vert
+ create mode 100644 crates/metal2vulkan-devtools/repros/dropped_stores/main.c
+ create mode 100644 crates/metal2vulkan-devtools/repros/dropped_stores/store.frag
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/stores_alone.rs
+
+diff --git a/crates/metal2vulkan-devtools/repros/dropped_stores/full.vert b/crates/metal2vulkan-devtools/repros/dropped_stores/full.vert
+new file mode 100644
+index 0000000000000000000000000000000000000000..4007592c8097bb45fef9a151b8142c4cd5fc3dd6
+--- /dev/null
++++ b/crates/metal2vulkan-devtools/repros/dropped_stores/full.vert
+@@ -0,0 +1,6 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++#version 450
++// A triangle over the whole target.
++void main() {
++    gl_Position = vec4(gl_VertexIndex == 1 ? 3 : -1, gl_VertexIndex == 2 ? 3 : -1, 0, 1);
++}
+diff --git a/crates/metal2vulkan-devtools/repros/dropped_stores/main.c b/crates/metal2vulkan-devtools/repros/dropped_stores/main.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..4db2ac0ce0566030a2b58fc895401b5bf5bd8f31
+--- /dev/null
++++ b/crates/metal2vulkan-devtools/repros/dropped_stores/main.c
+@@ -0,0 +1,304 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//
++// A minimal repro for a fragment shader that never runs where stores through a buffer's address
++// are all it does, `DriverBug::DroppedStores`.
++//
++// Each line draws one triangle over an 8 x 8 target with a shader that stores 1 to its pixel's word
++// of a storage buffer, and counts the words stored: five lines with the buffer bound as a
++// descriptor, then the same five with its address (`PhysicalStorageBuffer`, the way the translator
++// reaches a program's buffers). Vulkan keeps a store of a fragment shader whatever the shader
++// writes and whatever the colour write mask is (`fragmentStoresAndAtomics`), so every line's answer
++// is 64.
++//
++// On an Adreno 840 (Qualcomm's driver, driverVersion 0x80357000), the first three lines by address
++// answer 0 and every other line 64: a shader that stores by address runs only where it writes a
++// colour and the pipeline's static mask keeps a channel. Switching the colour writes off at the
++// draw (`VK_EXT_color_write_enable`) leaves it running. lavapipe answers 64 everywhere.
++//
++//   glslangValidator -V --target-env vulkan1.3 --vn spv_full -o spv_full.h full.vert
++//   glslangValidator -V --target-env vulkan1.3 --vn spv_store -o spv_store.h store.frag
++//   glslangValidator -V --target-env vulkan1.3 -DCOLOUR --vn spv_colour -o spv_colour.h store.frag
++//   (the same two with -DADDRESS: spv_address and spv_address_colour)
++//   $NDK_BIN/aarch64-linux-android33-clang -o repro main.c -lvulkan
++//   adb push repro /data/local/tmp/ && adb shell /data/local/tmp/repro
++//
++// VALIDATE=1 enables the Khronos validation layer.
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <vulkan/vulkan.h>
++
++#include "spv_address.h"
++#include "spv_address_colour.h"
++#include "spv_colour.h"
++#include "spv_full.h"
++#include "spv_store.h"
++
++#define V(x)                                                                                       \
++    do {                                                                                           \
++        VkResult r_ = (x);                                                                         \
++        if (r_) {                                                                                  \
++            printf("%s: %d\n", #x, r_);                                                            \
++            exit(1);                                                                               \
++        }                                                                                          \
++    } while (0)
++enum { SIDE = 8, WORDS = SIDE * SIDE };
++
++static VkPhysicalDevice P;
++static VkDevice D;
++
++static VkDeviceMemory memory(VkMemoryRequirements r, VkFlags flags) {
++    VkPhysicalDeviceMemoryProperties types;
++    vkGetPhysicalDeviceMemoryProperties(P, &types);
++    uint32_t i = 0;
++    while (!(r.memoryTypeBits >> i & 1) || (types.memoryTypes[i].propertyFlags & flags) != flags)
++        if (++i == types.memoryTypeCount)
++            exit(puts("no memory type"));
++    VkDeviceMemory m;
++    V(vkAllocateMemory(D,
++                       &(VkMemoryAllocateInfo){VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++                                               &(VkMemoryAllocateFlagsInfo){VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, 0, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT},
++                                               r.size, i},
++                       0, &m));
++    return m;
++}
++
++static VkShaderModule module(const uint32_t *words, size_t size) {
++    VkShaderModule m;
++    V(vkCreateShaderModule(
++        D, &(VkShaderModuleCreateInfo){VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, 0, 0, size, words},
++        0, &m));
++    return m;
++}
++
++int main(void) {
++    const char *layer = "VK_LAYER_KHRONOS_validation";
++    VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
++    VkInstance I;
++    V(vkCreateInstance(&(VkInstanceCreateInfo){VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
++                                               .pApplicationInfo = &app,
++                                               .enabledLayerCount = getenv("VALIDATE") != 0,
++                                               .ppEnabledLayerNames = &layer},
++                       0, &I));
++    uint32_t n = 1;
++    vkEnumeratePhysicalDevices(I, &n, &P);
++    VkPhysicalDeviceProperties p;
++    vkGetPhysicalDeviceProperties(P, &p);
++    printf("%s, driverVersion 0x%08x\n", p.deviceName, p.driverVersion);
++
++    // Queue family 0 draws on every device this was run on.
++    float priority = 1;
++    VkDeviceQueueCreateInfo queues = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
++                                      .queueCount = 1,
++                                      .pQueuePriorities = &priority};
++    VkPhysicalDeviceColorWriteEnableFeaturesEXT writes = {
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT, .colorWriteEnable = 1};
++    VkPhysicalDeviceVulkan13Features v13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
++                                            &writes, .dynamicRendering = 1};
++    VkPhysicalDeviceVulkan12Features v12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
++                                            &v13, .bufferDeviceAddress = 1};
++    VkPhysicalDeviceFeatures2 features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v12,
++                                          {.fragmentStoresAndAtomics = 1, .shaderInt64 = 1}};
++    const char *extension = VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME;
++    V(vkCreateDevice(P,
++                     &(VkDeviceCreateInfo){VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &features,
++                                           .queueCreateInfoCount = 1, .pQueueCreateInfos = &queues,
++                                           .enabledExtensionCount = 1,
++                                           .ppEnabledExtensionNames = &extension},
++                     0, &D));
++    PFN_vkCmdSetColorWriteEnableEXT set_writes =
++        (PFN_vkCmdSetColorWriteEnableEXT)vkGetDeviceProcAddr(D, "vkCmdSetColorWriteEnableEXT");
++    VkQueue Q;
++    vkGetDeviceQueue(D, 0, 0, &Q);
++
++    VkBuffer marks;
++    V(vkCreateBuffer(D,
++                     &(VkBufferCreateInfo){VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 4 * WORDS,
++                                           .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
++                                                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT},
++                     0, &marks));
++    VkMemoryRequirements r;
++    vkGetBufferMemoryRequirements(D, marks, &r);
++    VkDeviceMemory m = memory(r, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++    V(vkBindBufferMemory(D, marks, m, 0));
++    VkDeviceAddress address = vkGetBufferDeviceAddress(
++        D, &(VkBufferDeviceAddressInfo){VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, 0, marks});
++    uint32_t *words;
++    V(vkMapMemory(D, m, 0, VK_WHOLE_SIZE, 0, (void **)&words));
++
++    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
++    VkImage image;
++    V(vkCreateImage(D,
++                    &(VkImageCreateInfo){VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++                                         .imageType = VK_IMAGE_TYPE_2D, .format = format,
++                                         .extent = {SIDE, SIDE, 1}, .mipLevels = 1,
++                                         .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
++                                         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT},
++                    0, &image));
++    vkGetImageMemoryRequirements(D, image, &r);
++    V(vkBindImageMemory(D, image, memory(r, 0), 0));
++    VkImageSubresourceRange whole = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    VkImageView view;
++    V(vkCreateImageView(D,
++                        &(VkImageViewCreateInfo){VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++                                                 .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D,
++                                                 .format = format, .subresourceRange = whole},
++                        0, &view));
++
++    VkDescriptorSetLayoutBinding binding = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
++                                            VK_SHADER_STAGE_FRAGMENT_BIT};
++    VkDescriptorSetLayout sets;
++    V(vkCreateDescriptorSetLayout(
++        D,
++        &(VkDescriptorSetLayoutCreateInfo){VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++                                           .bindingCount = 1, .pBindings = &binding},
++        0, &sets));
++    VkPipelineLayout layout;
++    V(vkCreatePipelineLayout(D,
++                             &(VkPipelineLayoutCreateInfo){
++                                 VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
++                                 .pSetLayouts = &sets, .pushConstantRangeCount = 1,
++                                 .pPushConstantRanges = &(VkPushConstantRange){VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8}},
++                             0, &layout));
++    VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
++    VkDescriptorPool pool;
++    V(vkCreateDescriptorPool(D,
++                             &(VkDescriptorPoolCreateInfo){
++                                 VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1,
++                                 .poolSizeCount = 1, .pPoolSizes = &size},
++                             0, &pool));
++    VkDescriptorSet set;
++    V(vkAllocateDescriptorSets(
++        D,
++        &(VkDescriptorSetAllocateInfo){VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, 0, pool, 1,
++                                       &sets},
++        &set));
++    VkDescriptorBufferInfo all = {marks, 0, VK_WHOLE_SIZE};
++    vkUpdateDescriptorSets(D, 1,
++                           &(VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++                                                   .dstSet = set, .descriptorCount = 1,
++                                                   .descriptorType = size.type,
++                                                   .pBufferInfo = &all},
++                           0, 0);
++    VkCommandPool commands;
++    V(vkCreateCommandPool(
++        D, &(VkCommandPoolCreateInfo){VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}, 0, &commands));
++
++    VkShaderModule full = module(spv_full, sizeof spv_full);
++    VkShaderModule store = module(spv_store, sizeof spv_store);
++    VkShaderModule colour = module(spv_colour, sizeof spv_colour);
++    VkShaderModule astore = module(spv_address, sizeof spv_address);
++    VkShaderModule acolour = module(spv_address_colour, sizeof spv_address_colour);
++    // `on`: whether the draw leaves the colour writes on.
++    const struct {
++        const char *name;
++        VkShaderModule fragment;
++        VkColorComponentFlags mask;
++        VkBool32 on;
++    } draws[] = {
++        {"no colour output, every channel written", store, 0xf, 1},
++        {"no colour output, no channel written", store, 0, 1},
++        {"a colour output, no channel written", colour, 0, 1},
++        {"a colour output, every channel written", colour, 0xf, 1},
++        {"a colour output, every channel written, writes off at the draw", colour, 0xf, 0},
++        {"by address: no colour output, every channel written", astore, 0xf, 1},
++        {"by address: no colour output, no channel written", astore, 0, 1},
++        {"by address: a colour output, no channel written", acolour, 0, 1},
++        {"by address: a colour output, every channel written", acolour, 0xf, 1},
++        {"by address: a colour output, every channel written, writes off at the draw", acolour, 0xf, 0},
++    };
++    for (size_t i = 0; i < sizeof draws / sizeof *draws; i++) {
++        VkPipelineShaderStageCreateInfo stages[] = {
++            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++             .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = full, .pName = "main"},
++            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++             .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = draws[i].fragment, .pName = "main"},
++        };
++        VkPipelineVertexInputStateCreateInfo input = {
++            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
++        VkPipelineInputAssemblyStateCreateInfo assembly = {
++            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
++            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
++        VkViewport viewport = {0, 0, SIDE, SIDE, 0, 1};
++        VkRect2D area = {{0, 0}, {SIDE, SIDE}};
++        VkPipelineViewportStateCreateInfo view_state = {
++            VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1,
++            .pViewports = &viewport, .scissorCount = 1, .pScissors = &area};
++        VkPipelineRasterizationStateCreateInfo raster = {
++            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1};
++        VkPipelineMultisampleStateCreateInfo samples = {
++            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
++            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
++        VkPipelineColorBlendAttachmentState written = {.colorWriteMask = draws[i].mask};
++        VkPipelineColorBlendStateCreateInfo blend = {
++            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1,
++            .pAttachments = &written};
++        VkDynamicState enable = VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT;
++        VkPipelineDynamicStateCreateInfo dynamic = {
++            VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 1,
++            .pDynamicStates = &enable};
++        VkPipelineRenderingCreateInfo formats = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
++                                                 .colorAttachmentCount = 1,
++                                                 .pColorAttachmentFormats = &format};
++        VkPipeline pipeline;
++        V(vkCreateGraphicsPipelines(
++            D, 0, 1,
++            &(VkGraphicsPipelineCreateInfo){
++                VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &formats, .stageCount = 2,
++                .pStages = stages, .pVertexInputState = &input, .pInputAssemblyState = &assembly,
++                .pViewportState = &view_state, .pRasterizationState = &raster,
++                .pMultisampleState = &samples, .pColorBlendState = &blend,
++                .pDynamicState = &dynamic, .layout = layout},
++            0, &pipeline));
++
++        memset(words, 0, 4 * WORDS);
++        VkCommandBuffer c;
++        V(vkAllocateCommandBuffers(
++            D,
++            &(VkCommandBufferAllocateInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, 0,
++                                           commands, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1},
++            &c));
++        V(vkBeginCommandBuffer(
++            c, &(VkCommandBufferBeginInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
++        VkImageMemoryBarrier barrier = {
++            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++            .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = image, .subresourceRange = whole};
++        VkFlags output = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
++        vkCmdPipelineBarrier(c, output, output, 0, 0, 0, 0, 0, 1, &barrier);
++        VkRenderingAttachmentInfo target = {
++            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view,
++            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
++        vkCmdBeginRendering(c, &(VkRenderingInfo){VK_STRUCTURE_TYPE_RENDERING_INFO,
++                                                  .renderArea = area, .layerCount = 1,
++                                                  .colorAttachmentCount = 1,
++                                                  .pColorAttachments = &target});
++        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
++        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, 0);
++        vkCmdPushConstants(c, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8, &address);
++        set_writes(c, 1, &draws[i].on);
++        vkCmdDraw(c, 3, 1, 0, 0);
++        vkCmdEndRendering(c);
++        VkMemoryBarrier host = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, 0, VK_ACCESS_SHADER_WRITE_BIT,
++                                VK_ACCESS_HOST_READ_BIT};
++        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++                             0, 1, &host, 0, 0, 0, 0);
++        V(vkEndCommandBuffer(c));
++        V(vkQueueSubmit(Q, 1,
++                        &(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
++                                        .pCommandBuffers = &c},
++                        0));
++        V(vkQueueWaitIdle(Q));
++        int stored = 0;
++        for (int w = 0; w < WORDS; w++)
++            stored += words[w] == 1;
++        printf("%-76s %2d of %d  %s\n", draws[i].name, stored, WORDS,
++               stored == WORDS ? "right" : "WRONG");
++    }
++    return 0;
++}
+diff --git a/crates/metal2vulkan-devtools/repros/dropped_stores/store.frag b/crates/metal2vulkan-devtools/repros/dropped_stores/store.frag
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b6a32920938e4705c2e94879775d2512be8c796
+--- /dev/null
++++ b/crates/metal2vulkan-devtools/repros/dropped_stores/store.frag
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++#version 450
++// Marks its pixel, in a buffer bound as a descriptor or, with ADDRESS, one it has the address of,
++// and writes a colour with COLOUR.
++#ifdef ADDRESS
++#extension GL_EXT_buffer_reference : require
++layout(buffer_reference, std430, buffer_reference_align = 4) buffer Marks { uint marks[]; };
++layout(push_constant) uniform Push { Marks at; };
++#define MARKS at.marks
++#else
++layout(set = 0, binding = 0) buffer Marks { uint marks[]; };
++#define MARKS marks
++#endif
++#ifdef COLOUR
++layout(location = 0) out vec4 colour;
++#endif
++void main() {
++    MARKS[uint(gl_FragCoord.y) * 8 + uint(gl_FragCoord.x)] = 1;
++#ifdef COLOUR
++    colour = vec4(0);
++#endif
++}
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 4d6528071320a9459a58634f9d978d5287320c76..fe36da3a80cfe9b01db610925cc532c8e6451acf 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -8776,7 +8776,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `VK_KHR_maintenance8` | device, where listed | a sample at a texel offset the shader computes, with the offset as the sample's own `Offset` operand, through the optional feature `maintenance8` below |
+ | `VK_EXT_extended_dynamic_state` | device, where listed | no state and no form of the runtime's: every render pipeline's dynamic state is Vulkan 1.3's. Enabled, with the extended-dynamic-state feature below, for a driver that keys work of its own on it (Extended dynamic state, below) |
+ | `VK_EXT_sample_locations` | device, where listed | a render pass's sample positions (`RenderPassDescriptor::sample_positions`), as the dynamic sample locations of pipelines made for them, where its properties hold what `Device::programmable_sample_positions_supported` asks; it has no feature |
+-| `VK_EXT_color_write_enable` | device, where listed | a render state whose colour write masks are all empty draws with the content, and the `VkPipeline`s, of the state that writes every channel, its colour writes off at the draw, where the fragment function discards or writes a coverage, a depth or a stencil and each colour's format blends and converts as the device does. Without it each of the two states compiles whole. |
++| `VK_EXT_color_write_enable` | device, where listed | a render state whose colour write masks are all empty draws with the content, and the `VkPipeline`s, of the state that writes every channel, its colour writes off at the draw, where the fragment function discards or writes a coverage, a depth or a stencil and each colour's format blends and converts as the device does. Without it each of the two states compiles whole. It also keeps a fragment function whose stores are all it does on Qualcomm's driver (Fragment stores alone, below) |
+ | `VK_EXT_custom_border_color` | device, where reported from the image | Vulkan requires it of a device that enables the border swizzle below; none of its features is enabled |
+ | `VK_EXT_border_color_swizzle` | device, where reported from the image | an opaque-black border sampled through a view whose component mapping is not the identity, defined and read through that mapping (Border swizzle, below) |
+ | `VK_EXT_device_generated_commands` | device, with indirect command buffers | an indirect command buffer's execution, through `deviceGeneratedCommands`, enabled where the device reports it with the limits an execution needs (Indirect command buffers, above) |
+@@ -9617,6 +9617,24 @@ where the device reports it:
+ |---|---|---|
+ | `colorWriteEnable` | `VkPhysicalDeviceColorWriteEnableFeaturesEXT` | the colour writes of a content that states of a full and of an empty write mask share, set at each draw where they change |
+ 
++### Fragment stores alone
++
++A fragment function that stores to memory and draws nothing else runs for every fragment, as Metal
++runs it. Qualcomm's driver from version `0x80357000` runs none whose stores go through a buffer's
++address, as those to a program's buffers do (`floor::DriverBug::DroppedStores`, measured on an
++Adreno 840; its repro is `crates/metal2vulkan-devtools/repros/dropped_stores/`): it keeps a function
++for a colour it writes under a static write mask that keeps a channel, or for a coverage it decides
++where the draw writes the depth. There a state whose function stores to memory
++while no colour is written (it returns none, or every write mask is empty) draws with a content
++whose function writes zero to the first of its colours the translator can zero
++(`VariantKey::zeroed_colors`), every channel in the static mask and the colour writes off at the
++draw, so that the attachments keep their texels.
++
++Known gap: such a function's stores stay lost there, with a line on standard error at each make of
++its state, where the state has no colour attachment or none of a format the translator zeroes, takes
++its coverage from a colour's alpha, has a logic operation or draws from indirect command buffers, or
++where the device lacks `VK_EXT_color_write_enable`; and with no line in a mesh state.
++
+ ### Mesh stages
+ 
+ Where the device lists `VK_EXT_mesh_shader` and reports all three features below, device creation
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 8954e50ef0890bcca913ccb3b0d77d89ba2609bd..f8662b604bb52cbd6e9133aca580ddac86161245 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -379,6 +379,10 @@ pub(crate) struct Core {
+     /// `A2R10G10B10_UNORM_PACK32` with views of another format is made without its format list
+     /// (`crate::texture`).
+     pub(crate) unlists_bgr10: bool,
++    /// `DriverBug::DroppedStores` applies to this device's driver: a fragment function whose stores
++    /// are all it does writes zero to a colour, its colour writes off at the draw
++    /// (`crate::render`, `stores_kept_by`).
++    pub(crate) drops_lone_stores: bool,
+     /// `DriverBug::DeclaredSharedHeapCoherence` applies to this device's driver: keep full cache
+     /// maintenance for runtime-allocated Shared heaps declared via `use_heap`.
+     pub(crate) keep_declared_shared_heap_coherence: bool,
+@@ -836,6 +840,10 @@ pub struct DeviceOptions {
+     /// For the device tests: caps set 1's optional fetch tail (e.g. `Some(0)` or `Some(1)`).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fetch_elements_cap: Option<u32>,
++    /// For the device tests: the view of a device whose driver has `DriverBug::DroppedStores`, so
++    /// that every device runs the form that works around it. The Vulkan device is the same.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) drops_lone_stores: bool,
+ }
+ 
+ /// Takes a lock. A panic while another thread held it leaves what it guards usable (a queue, the
+@@ -885,7 +893,16 @@ impl Device {
+         let capabilities = physical.check().map_err(Error::BelowFloor)?;
+         // The view of a device that lists none of `options.without` (`DeviceOptions::without`).
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+-        let capabilities = (physical.check_without(options.without)).map_err(Error::BelowFloor)?;
++        let mut capabilities =
++            (physical.check_without(options.without)).map_err(Error::BelowFloor)?;
++        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++        if options.drops_lone_stores
++            && !(capabilities.driver_bugs).contains(&floor::DriverBug::DroppedStores)
++        {
++            capabilities
++                .driver_bugs
++                .push(floor::DriverBug::DroppedStores);
++        }
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         let capabilities = match options.memory {
+             Some(view) => {
+@@ -1423,6 +1440,9 @@ impl Device {
+             unlists_bgr10: capabilities
+                 .driver_bugs
+                 .contains(&floor::DriverBug::ListedViewChannels),
++            drops_lone_stores: capabilities
++                .driver_bugs
++                .contains(&floor::DriverBug::DroppedStores),
+             keep_declared_shared_heap_coherence: capabilities
+                 .driver_bugs
+                 .contains(&floor::DriverBug::DeclaredSharedHeapCoherence),
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 11d9fdec665deb2dc01f0b2ba8a29b1ceb2a2159..c3d7762b8d5f1c0440245a5c7fc41e6a1f1c66a2 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -211,6 +211,22 @@ const ROWS: &[Row] = rows! {
+         versions: 0x8035_7000..,
+         repro: "crates/metal2vulkan-devtools/repros/listed_view_channels/main.c",
+     },
++    // Qualcomm's driver (measured on an Adreno 840, driverVersion 0x80357000, a PICO Space Pro):
++    // a fragment function whose stores through a buffer's address are all it does never runs,
++    // though a store is a side effect Vulkan keeps (it keeps the same store through a descriptor,
++    // but the translator reaches a program's buffers by their address). It runs where the function
++    // writes a colour and the pipeline's static colour write mask keeps a channel, whether or not
++    // the draw then turns the colour writes off (`VK_EXT_color_write_enable`), and where the
++    // function discards or writes a sample mask and the draw writes the depth. The same at 1 and 4
++    // samples, for a store of a byte or a word and an atomic one, before or after the tests.
++    // RealityKit's occlusion queries ask by such a function whether something hidden shows again,
++    // and what it hid stayed hidden. Earlier drivers were not measured, and no fixed one is known.
++    DriverBug {
++        bug: DriverBug::DroppedStores,
++        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
++        versions: 0x8035_7000..,
++        repro: "crates/metal2vulkan-devtools/repros/dropped_stores/main.c",
++    },
+ };
+ 
+ /// The bugs of the rows that apply to a driver of ID `driver` at version `version` and
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 828ed6ccd42a334a0ac4796b3a4a42381eca8e8c..0b31ca9e9f4692bcbad28391405538e7690e7b09 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1386,6 +1386,12 @@ pub enum DriverBug {
+     /// `BGR10_XR`, stores blue where red belongs. The image is made mutable without the list, and
+     /// each view then sees the format's bits.
+     ListedViewChannels,
++    /// A fragment function whose stores to memory, through a buffer's address, are all it does
++    /// never runs: the driver runs one for a colour it writes under a static colour write mask that
++    /// keeps a channel, or for a coverage it decides where the draw writes the depth, and for
++    /// nothing else. RealityKit's occlusion queries mark what they see so. Such a function writes
++    /// zero to a colour of its pass, and the draw turns the colour writes off.
++    DroppedStores,
+     /// Runtime-allocated non-coherent Shared heaps declared via `use_heap` require full cache
+     /// maintenance during rapid compositing/scrolling; direct host-pointer imports keep
+     /// declaration tracking unchanged.
+diff --git a/crates/metal2vulkan-runtime/src/kernel_map.rs b/crates/metal2vulkan-runtime/src/kernel_map.rs
+index 7b849eee12fc43c295404ab3b09830014832cc92..0f69b02fdb46cd856423e455ea9d5461f4664d2d 100644
+--- a/crates/metal2vulkan-runtime/src/kernel_map.rs
++++ b/crates/metal2vulkan-runtime/src/kernel_map.rs
+@@ -64,6 +64,9 @@ pub(crate) struct KernelKey {
+     /// content. A consumer's kernel lowered under the descriptor's inputs and the runtime's
+     /// lowering of the same function so have two keys.
+     pub(crate) constant_views: bool,
++    /// The colour a render content's fragment function writes zero to beside its descriptor
++    /// (`crate::render`, `stores_kept_by`); none for a kernel.
++    pub(crate) zeroed: Option<u8>,
+ }
+ 
+ impl KernelKey {
+@@ -80,6 +83,7 @@ impl KernelKey {
+             amplified: None,
+             constant_views: core.constant_views
+                 && matches!(descriptor.kernel, crate::StageSource::Function(_)),
++            zeroed: None,
+         }
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index a0e8adf310224642d266cab66c77bf6f312db747..7c4ef3d409d5c444fcf226fc8028c432d37e64f6 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -156,10 +156,16 @@ impl RenderPipelineState {
+         let Some(descriptor) = &self.inner.descriptor else {
+             return "?";
+         };
+-        match descriptor.fragment.as_ref().unwrap_or(&descriptor.vertex) {
+-            StageSource::Function(f) => f.function.info().name,
+-            _ => "?",
+-        }
++        function_name(descriptor)
++    }
++}
++
++/// The name of `descriptor`'s fragment function, or of the vertex function where it has none; `?`
++/// for a function the consumer compiled.
++fn function_name(descriptor: &RenderPipelineDescriptor) -> &str {
++    match descriptor.fragment.as_ref().unwrap_or(&descriptor.vertex) {
++        StageSource::Function(f) => f.function.info().name,
++        _ => "?",
+     }
+ }
+ 
+@@ -247,7 +253,7 @@ pub(crate) struct RenderInner {
+ #[derive(PartialEq)]
+ enum Taken {
+     Pass(u8, u8),
+-    Draws(MadeFor),
++    Draws((u8, u64, Aliases, Chroma, Option<Amplified>)),
+ }
+ 
+ /// The vertex function's index in a draw's tables, and the fragment function's.
+@@ -570,6 +576,9 @@ pub(crate) struct RenderCompiled {
+     stages: Vec<Module>,
+     /// The fixed-function state every `VkPipeline` of the content takes.
+     fixed: Fixed,
++    /// Whether the fragment function stores to memory while every colour write mask is empty: a
++    /// driver with `DriverBug::DroppedStores` never runs it ([`stores_kept_by`]).
++    stores_alone: bool,
+     /// The content's `VkPipeline`s of [`stages`](Self::stages).
+     cells: Cells,
+     /// The graphics pipeline libraries every `VkPipeline` of the content links, its words twin's
+@@ -659,8 +668,10 @@ pub(crate) struct RenderCompiled {
+ /// colour `i`), the buffer slots it holds to what their accesses need (bit `i` the vertex
+ /// function's slot `i`, bit `32 + i` the fragment function's), the texture slots it declares as
+ /// their bound textures' storage aliases, and the 4:2:2 textures and those held in two planes it
+-/// reads; and, for draws of one vertex amplification each, what they are.
+-pub(crate) type MadeFor = (u8, u64, Aliases, Chroma, Option<Amplified>);
++/// reads; for draws of one vertex amplification each, what they are; and the colour its fragment
++/// function writes zero to so that the driver runs it for its stores ([`stores_kept_by`]), whose
++/// draws turn the colour writes off.
++pub(crate) type MadeFor = (u8, u64, Aliases, Chroma, Option<Amplified>, Option<u8>);
+ 
+ /// Metal's `maxTotalThreadgroupsPerMeshGrid` of a mesh descriptor that states 0, as an M3 Max
+ /// answers it (macOS 27.0.1, the conformance probe `mesh_pipeline_limits.m`, `plain`).
+@@ -1616,12 +1627,30 @@ impl crate::Device {
+         // driver drop the function; so does one whose written form the translator refuses.
+         let shared = (core.color_writes.as_ref())
+             .and_then(|_| unwritten(descriptor))
+-            .and_then(|written| self.render_content(&written, made_for).ok())
++            .and_then(|written| self.render_content(&written, made_for, None).ok())
+             .filter(|compiled| compiled.sets_color_writes());
+-        let (compiled, unwritten) = match shared {
++        let (mut compiled, mut unwritten) = match shared {
+             Some(compiled) => (compiled, true),
+-            None => (self.render_content(descriptor, made_for)?, false),
++            None => (self.render_content(descriptor, made_for, None)?, false),
+         };
++        // A driver that drops a function whose stores are all it does runs it for a colour it
++        // writes: the first of the state's that takes one.
++        if core.drops_lone_stores && compiled.stores_alone {
++            let mut refused = Vec::new();
++            let kept = (stores_kept_by(core, descriptor).into_iter()).find_map(|color| {
++                (self.render_content(descriptor, made_for, Some(color)))
++                    .map_err(|error| refused.push(error.to_string()))
++                    .ok()
++            });
++            match kept {
++                Some(kept) => (compiled, unwritten) = (kept, true),
++                None => eprintln!(
++                    "metal2vulkan: the driver drops the stores of a fragment function that draws \
++                     nothing else: {} {refused:?}",
++                    function_name(descriptor)
++                ),
++            }
++        }
+         let numbered = number_samplers(
+             core,
+             compiled.numbered.clone(),
+@@ -1644,7 +1673,8 @@ impl crate::Device {
+     }
+ 
+     /// The content of `descriptor` for what [`render_pipeline_state`](Self::render_pipeline_state)
+-    /// states beside it: the device's map's, else made here and kept there.
++    /// states beside it, and with `zeroed`, the content whose fragment function writes zero to
++    /// that colour ([`stores_kept_by`]): the device's map's, else made here and kept there.
+     fn render_content(
+         &self,
+         descriptor: &RenderPipelineDescriptor,
+@@ -1656,6 +1686,7 @@ impl crate::Device {
+             Option<Amplified>,
+             bool,
+         ),
++        zeroed: Option<u8>,
+     ) -> Result<Arc<RenderCompiled>, Error> {
+         let core = self.core();
+         let key = KernelKey {
+@@ -1668,6 +1699,7 @@ impl crate::Device {
+             rows: false,
+             amplified,
+             constant_views: false,
++            zeroed,
+         };
+         let compiled = match core.kernels.find_render(&key) {
+             Some(compiled) => compiled,
+@@ -1699,14 +1731,17 @@ impl crate::Device {
+                         digest
+                     };
+                     // A content for a pass's 2D arrays or for its draws' bindings has no record of
+-                    // its own.
++                    // its own, nor has one that writes zero to a colour, which is lowered beside
++                    // the descriptor's own.
+                     let own = (arrays, words, aliases.any(), chroma.any()) == (0, 0, false, false)
+-                        && amplified.is_none();
++                        && amplified.is_none()
++                        && zeroed.is_none();
+                     let record = match own {
+                         true => recorded(core, descriptor, content),
+                         false => None,
+                     };
+-                    let made_for: MadeFor = (arrays, words, aliases.clone(), chroma, amplified);
++                    let made_for: MadeFor =
++                        (arrays, words, aliases.clone(), chroma, amplified, zeroed);
+                     // The lowerings a record names, or those made now, which a content of its own
+                     // keeps in its record, its no inputs form's fragment lowering with them where
+                     // it needs one ([`Bare`]).
+@@ -1808,6 +1843,25 @@ fn writes_plainly(descriptor: &RenderPipelineDescriptor) -> bool {
+         )
+ }
+ 
++/// The colours of `descriptor` through which a fragment function whose stores are all it does can
++/// be kept on a driver that drops it (`DriverBug::DroppedStores`): the function writes zero to one
++/// of them (`VariantKey::zeroed_colors`), which its pipeline writes whole, and the draw turns the
++/// colour writes off, so that the attachment keeps its texels. None where the draw cannot turn
++/// them off, or where a colour takes part in the coverage or in a logic operation.
++fn stores_kept_by(core: &Core, descriptor: &RenderPipelineDescriptor) -> Vec<u8> {
++    let able = core.color_writes.is_some()
++        && !descriptor.alpha_to_coverage
++        && !descriptor.private.logic_operation_enabled
++        && !descriptor.support_indirect_command_buffers
++        && matches!(descriptor.fragment, Some(StageSource::Function(_)));
++    let attached = descriptor.color_attachments.iter().map(Option::is_some);
++    (0..)
++        .zip(attached)
++        .filter(|&(_, attached)| able && attached)
++        .map(|(at, _)| at)
++        .collect()
++}
++
+ /// Whether the fragment stage of `stages` decides more than its colours: it ends invocations
+ /// (`OpKill`, `OpTerminateInvocation`, `OpDemoteToHelperInvocation`), or stores a coverage, a
+ /// depth or a stencil reference. A driver keeps what those take of the function under an empty
+@@ -1963,6 +2017,10 @@ fn draws(
+             // A depth range twin's vertex function, which folds the range its push field holds
+             // (`FieldValue::DepthRangeFold`) into its position (`Fixed::fold`).
+             RuntimeFact::DepthRangeFold => {}
++            // A fragment function that writes zero to a colour, which its pipeline has attached:
++            // the draw supplies nothing, and turns the colour writes off where the zero only
++            // keeps the function ([`stores_kept_by`]).
++            RuntimeFact::ZeroedColor { .. } => {}
+             // An object or mesh function's threadgroups at the state's maximum: its workgroup of
+             // that many threads in one row, a multiple of its subgroup size, within the stage's
+             // device limits, which the state's creation specializes ([`MeshThreads`]), and each
+@@ -2670,13 +2728,14 @@ fn lower_stages(
+ /// object of the own inputs form (`VariantKey::input_attachments`, `crate::render_pass`), and
+ /// else not, for the no inputs form ([`Bare`]); on a device with coherent tile-image reads
+ /// (`Core::tile_reads`), the content's fragment function reading the colours it
+-/// fetches in place through their tile images (`VariantKey::tile_image_attachments`); and for draws
+-/// of one vertex amplification each, its functions reading theirs from the push bytes
+-/// (`VariantKey::amplification_draws`).
++/// fetches in place through their tile images (`VariantKey::tile_image_attachments`); for draws of
++/// one vertex amplification each, its functions reading theirs from the push bytes
++/// (`VariantKey::amplification_draws`); and with `zeroed`, the fragment function writing zero to
++/// that colour ([`stores_kept_by`]), which the answer writes whole and unblended.
+ fn lowered_content(
+     core: &Core,
+     descriptor: &RenderPipelineDescriptor,
+-    (arrays, words, aliases, chroma, amplified): &MadeFor,
++    (arrays, words, aliases, chroma, amplified, zeroed): &MadeFor,
+     (fold, inputs): (bool, bool),
+     budget: &Budget,
+ ) -> Result<(RenderPipelineDescriptor, Lowerings), Error> {
+@@ -2689,8 +2748,19 @@ fn lowered_content(
+         amplified.map(|a| metal2vulkan::pipeline::AmplificationDraws::new(a.layered, false));
+     variant.input_attachments = inputs && core.use_inputs(descriptor.raster_sample_count);
+     variant.tile_image_attachments = core.tile_reads(descriptor.raster_sample_count);
++    // The translator zeroes a colour its pipeline lacks, and links the function with it attached.
++    let mut own = std::borrow::Cow::Borrowed(descriptor);
++    let mut lacking = own.clone();
++    if let Some(at) = zeroed.map(usize::from) {
++        if let Some(color) = lacking.to_mut().color_attachments[at].take() {
++            variant.zeroed_colors.insert(at as u32, color.pixel_format);
++            own.to_mut().color_attachments[at] =
++                Some(crate::ColorAttachmentDescriptor::new(color.pixel_format));
++        }
++    }
++    let descriptor = &*own;
+     let mut keys = translating(core, TranslatorCall::Render, || {
+-        (core.translator).render_variant_key(descriptor, &variant, budget, entries)
++        (core.translator).render_variant_key(&lacking, &variant, budget, entries)
+     })
+     .map_err(Error::translation)?;
+     let (arrays, words, chroma) = (*arrays, *words, *chroma);
+@@ -3026,7 +3096,7 @@ impl RenderCompiled {
+             class: PrimitiveTopologyClass::Unspecified,
+             indirect: d.support_indirect_command_buffers,
+             writes_plainly: false,
+-            made_for: (0, 0, Aliases::default(), Chroma::default(), None),
++            made_for: (0, 0, Aliases::default(), Chroma::default(), None, None),
+             // A mesh state lowers no function apart from its compile, so a fragment function of
+             // its AIR is taken to read it.
+             reads_position_depth: match &d.fragment {
+@@ -3164,11 +3234,15 @@ impl RenderCompiled {
+         };
+         let fixed = Fixed {
+             planes: metal2vulkan::metal::format::second_plane_attachments(&content.colors).len(),
+-            color_writes: core.color_writes.is_some()
+-                && content.writes_plainly
+-                && decides_coverage(&pipeline.stages),
++            color_writes: content.made_for.5.is_some()
++                || core.color_writes.is_some()
++                    && content.writes_plainly
++                    && decides_coverage(&pipeline.stages),
+             ..Fixed::of(pipeline)
+         };
++        let stores_alone = pipeline.graphics.fragment_writes_memory
++            && !fixed.discard
++            && (fixed.blends.iter()).all(|blend| blend.color_write_mask.is_empty());
+         let made = (|| {
+             if !core.use_inputs(samples) {
+                 return Ok((None, None));
+@@ -3218,6 +3292,7 @@ impl RenderCompiled {
+             pass,
+             stages,
+             fixed,
++            stores_alone,
+             cells: Cells::default(),
+             parts: Parts::default(),
+             named,
+@@ -4354,8 +4429,8 @@ impl RenderPipelineState {
+         }
+         let compiled = &self.inner.compiled;
+         // The twin is of the content's own descriptor, which writes the colours the state's draws
+-        // turn off.
+-        let written = (self.inner.unwritten)
++        // turn off; a content that writes zero to one is made of the state's.
++        let written = (self.inner.unwritten && compiled.content.5.is_none())
+             .then(|| unwritten(descriptor))
+             .flatten();
+         let twin = compiled.depth_range_twin(written.as_ref().unwrap_or(descriptor))?;
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index f043f6a3f79ffd3e442d68a7aa3f45a4485d3180..173e26e777523edf0913d8b0ff33350867aadb15 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -53,6 +53,20 @@ fn the_listed_view_channels_row_applies_to_qualcomm_alone() {
+     }
+ }
+ 
++/// The row of the dropped stores applies to Qualcomm's driver from the version it was measured at,
++/// its range being open, and to no other driver on the same cards.
++#[test]
++fn the_dropped_stores_row_applies_to_qualcomm_alone() {
++    let affected = |id, version| applying_to(id, version, b"").contains(&DriverBug::DroppedStores);
++    let qualcomm = vk::DriverId::QUALCOMM_PROPRIETARY;
++    assert!(!affected(qualcomm, 0x8035_6fff));
++    assert!(affected(qualcomm, 0x8035_7000));
++    assert!(affected(qualcomm, u32::MAX));
++    for driver in (0..=64).map(vk::DriverId::from_raw) {
++        assert!(driver == qualcomm || !affected(driver, 0x8035_7000));
++    }
++}
++
+ /// Verified-clean ARM Mali r49p1 DDK `driverInfo` builds captured on MediaTek MT6991
+ /// (Mali-G925 MC11) and MediaTek MT6899 (Mali-G720 MC7).
+ const MALI_R49P1_03BET0_VERIFIED: &[&[u8]] = &[
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 9a0d6c1896677b76a6ddee51fbf227bfcde8f017..3b35c98da8f6bacb76a5f2951cbb767f702c40a4 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -217,6 +217,7 @@ labels! {
+     CoherentTexels = "coherent_texels",
+     CoherentTexelsBetweenThreadgroups = "coherent_texels_between_threadgroups",
+     ColorWrites = "color_writes",
++    StoresAlone = "stores_alone",
+     CommandAbandon = "command_abandon",
+     CommandBurst = "command_burst",
+     CommandCalibration = "command_calibration",
+@@ -403,6 +404,7 @@ labels! {
+     DmaBufModifierPlaneLayout = "dma_buf_modifier_plane_layout",
+     DmaBufRule = "dma_buf_rule",
+     DmaBufsSubmitCost = "dma_bufs_submit_cost",
++    DroppedStores = "dropped_stores",
+     DrawAbsentRead = "draw_absent_read",
+     DrawAfterSampleCopy = "draw_after_sample_copy",
+     DrawAmplificationCount = "draw_amplification_count",
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index e1a80ae7676018389957f7577fb9aa2f4ddbb8e7..24cb34158485a52be24fd82f4f5df94adaf8e1a2 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -245,6 +245,7 @@ mod storage_alias;
+ mod storage_element;
+ mod storage_levels;
+ mod stored_slot_pointers;
++mod stores_alone;
+ mod subgroup_sizes;
+ mod submit_infos;
+ mod surface;
+diff --git a/crates/metal2vulkan-runtime/src/tests/stores_alone.rs b/crates/metal2vulkan-runtime/src/tests/stores_alone.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f1836fc85929471a4c6b37de3dbab8562fe4eca
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/stores_alone.rs
+@@ -0,0 +1,197 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++
++//! Fragment functions that store to memory and draw nothing else (`crate::render`,
++//! `stores_kept_by`), as RealityKit's occlusion queries do: they run for every pixel they cover,
++//! and the colours stay as they were. Qualcomm's driver runs none of them
++//! (`DriverBug::DroppedStores`), so such a function writes zero to a colour there, its colour
++//! writes off at the draw.
++//!
++//! Under a device cfg, on every device of the cfg's kind, in its own form and once more as a device
++//! of that driver (`DeviceOptions::drops_lone_stores`), each function draws the fullscreen triangle
++//! over two 8 x 8 colours at 1 and 4 samples, under full and under empty colour write masks:
++//!
++//! - `psc_counter` (the owned fixture `engine/psc_sample_coverage`), which returns nothing, counts
++//!   its runs a pixel and leaves both colours as cleared under either mask;
++//! - `cfb_dn_count` and `cfb_dn_count_early` (`engine/cfb_depth_never`), which count their runs in
++//!   one word and return red, write the first colour under the full mask alone.
++//!
++//! `llvm-as` assembles the functions; without it the test skips visibly.
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod on_device {
++    use crate::tests::command::on_device::{each_device, each_device_with, finished};
++    use crate::tests::draw::on_device::{library, state, Buffers, SIDE};
++    use crate::tests::labels::Label;
++    use crate::{
++        Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, Device, DeviceOptions, Error,
++        FunctionDescriptor, Library, LoadAction, PixelFormat, PrimitiveType, RenderPassDescriptor,
++        RenderPipelineDescriptor, StageSource, StorageMode, StoreAction, TextureDescriptor,
++        TexturePlace, TextureType, TextureUsage,
++    };
++    use metal2vulkan::metal::ColorWriteMask;
++    use metal2vulkan_devtools::engine_dir;
++
++    /// The width, in pixels, `psc_counter` lays its two words a pixel out by.
++    const STRIDE: usize = 16;
++    /// What each colour is cleared to, and what `cfb_dn_count` returns.
++    const CLEAR: [u8; 4] = [51, 0, 102, 255];
++    const RED: [u8; 4] = [255, 0, 0, 255];
++
++    fn bytes(buffer: &Buffer) -> Vec<u8> {
++        let contents = buffer.contents().expect("a Shared buffer");
++        // SAFETY: the buffer is alive, `length` bytes long, and no GPU work uses it.
++        unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }.to_vec()
++    }
++
++    /// A target of `samples` samples.
++    fn target(name: &str, device: &Device, samples: u32) -> crate::Texture {
++        let kind = match samples {
++            1 => TextureType::Type2D,
++            _ => TextureType::Type2DMultisample,
++        };
++        let mut d = TextureDescriptor::new(kind, PixelFormat::RGBA8Unorm, SIDE, SIDE);
++        d.sample_count = samples;
++        d.usage = TextureUsage::RENDER_TARGET;
++        d.storage_mode = StorageMode::Private;
++        (device.new_texture_for_views(&d)).unwrap_or_else(|e| panic!("{name}: {e}"))
++    }
++
++    /// Draws `fragment` over two cleared colours with `mask` at `samples` and answers its buffer's
++    /// words and each colour's texels.
++    fn drawn(
++        name: &str,
++        device: &Device,
++        (library, vertex, fragment): (&Library, &str, &str),
++        mask: ColorWriteMask,
++        samples: u32,
++    ) -> (Vec<u32>, [Vec<u8>; 2]) {
++        let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
++        let stage = |function| {
++            StageSource::Function(FunctionDescriptor::new(
++                library.function(function).expect("the function"),
++            ))
++        };
++        let mut d = RenderPipelineDescriptor::new(stage(vertex));
++        d.fragment = Some(stage(fragment));
++        d.raster_sample_count = samples;
++        let mut pass = RenderPassDescriptor::default();
++        let resolved = [(); 2].map(|()| target(name, device, 1));
++        for (at, resolved) in resolved.iter().enumerate() {
++            let mut color = ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm);
++            color.write_mask = mask;
++            d.color_attachments[at] = Some(color);
++            let c = &mut pass.color_attachments[at];
++            c.load_action = LoadAction::Clear;
++            c.clear_color = ClearColor::new(0.2, 0.0, 0.4, 1.0);
++            if samples == 1 {
++                c.texture = Some(resolved.clone());
++                c.store_action = StoreAction::Store;
++            } else {
++                c.texture = Some(target(name, device, samples));
++                c.resolve_texture = Some(resolved.clone());
++                c.store_action = StoreAction::MultisampleResolve;
++            }
++        }
++        let state = state(name, device, &d);
++        // A driver that drops lone stores runs them for a colour, its writes off at the draw.
++        let zeroed = fragment == "psc_counter" || mask == ColorWriteMask::NONE;
++        if device.core().drops_lone_stores && device.core().color_writes.is_some() {
++            assert_eq!(
++                state.inner.unwritten, zeroed,
++                "{name}: {fragment} under {mask:?}"
++            );
++        }
++        let mut buffers = Buffers::new(device);
++        let texels = (SIDE * SIDE) as usize;
++        let runs = buffers.of(device, &vec![0; 4 * 2 * STRIDE * SIDE as usize]);
++        let out = [(); 2].map(|()| buffers.of(device, &vec![0xee; 4 * texels]));
++
++        let queue = device.new_command_queue(4).expect("a queue");
++        let command_buffer = queue.command_buffer().expect("a command buffer");
++        let mut encoder = (command_buffer.render_command_encoder(&pass))
++            .unwrap_or_else(|e| panic!("{name}: {e}"));
++        ok(encoder.set_render_pipeline_state(&state));
++        ok(encoder.set_fragment_buffer(Some(&runs), 0, 0));
++        ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++        encoder.end_encoding();
++        let mut blit =
++            (command_buffer.blit_command_encoder()).unwrap_or_else(|e| panic!("{name}: {e}"));
++        for (texture, out) in resolved.iter().zip(&out) {
++            let place = TexturePlace {
++                slice: 0,
++                level: 0,
++                origin: [0; 3],
++            };
++            let tight = BufferLayout {
++                offset: 0,
++                bytes_per_row: 4 * u64::from(SIDE),
++                bytes_per_image: 4 * u64::from(SIDE * SIDE),
++            };
++            ok(blit.copy_from_texture_to_buffer(texture, place, [SIDE, SIDE, 1], out, tight));
++        }
++        blit.end_encoding();
++        command_buffer.commit().expect("a commit");
++        finished(name, &command_buffer);
++        assert_eq!(command_buffer.error(), None, "{name}");
++        let words = (bytes(&runs).chunks_exact(4))
++            .map(|word| u32::from_ne_bytes(word.try_into().expect("a word")))
++            .collect();
++        (words, out.each_ref().map(bytes))
++    }
++
++    /// Every function runs for every pixel, and writes the colours its mask keeps and no other.
++    fn runs_for_its_stores(name: &str, device: &Device, [psc, cfb]: [&Library; 2]) {
++        let texels = (SIDE * SIDE) as usize;
++        let functions = [
++            (psc, "psc_vertex", "psc_counter"),
++            (cfb, "cfb_dn_full", "cfb_dn_count"),
++            (cfb, "cfb_dn_full", "cfb_dn_count_early"),
++        ];
++        for function in functions {
++            for mask in [ColorWriteMask::ALL, ColorWriteMask::NONE] {
++                for samples in [1, 4] {
++                    let what = format!("{name}: {} under {mask:?} at {samples}", function.2);
++                    let (words, colors) = drawn(name, device, function, mask, samples);
++                    let returns = function.2 != "psc_counter";
++                    if returns {
++                        assert!(words[0] >= texels as u32, "{what}: {} runs", words[0]);
++                    } else {
++                        for (at, pixel) in words.chunks_exact(2).enumerate() {
++                            let inside = at % STRIDE < SIDE as usize;
++                            let every = (1 << samples) - 1;
++                            let want = [u32::from(inside), if inside { every } else { 0 }];
++                            assert!(pixel[0] >= want[0], "{what}: pixel {at}: {pixel:?}");
++                            assert_eq!(pixel[1], want[1], "{what}: pixel {at}: {pixel:?}");
++                        }
++                    }
++                    let first = match returns && mask == ColorWriteMask::ALL {
++                        true => RED,
++                        false => CLEAR,
++                    };
++                    assert_eq!(colors[0], first.repeat(texels), "{what}: colour 0");
++                    assert_eq!(colors[1], CLEAR.repeat(texels), "{what}: colour 1");
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn every_device_runs_a_fragment_function_for_its_stores_alone() {
++        let fixture = |stem: &str| library(&engine_dir().join(format!("{stem}.ll")));
++        let (Some(psc), Some(cfb)) = (fixture("psc_sample_coverage"), fixture("cfb_depth_never"))
++        else {
++            return;
++        };
++        each_device(Label::StoresAlone, |name, _, device| {
++            runs_for_its_stores(name, &device, [&psc, &cfb]);
++        });
++        let dropping = || DeviceOptions {
++            drops_lone_stores: true,
++            ..DeviceOptions::default()
++        };
++        each_device_with(Label::DroppedStores, dropping, |name, _, device| {
++            assert!(device.core().drops_lone_stores, "{name}");
++            runs_for_its_stores(name, &device, [&psc, &cfb]);
++        });
++    }
++}
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f5a45cc8c2881a9f4920099fc5e787ca22c477fb..109d7754f72b0df8abe5eb4eee6abfde921c7bf7 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 643;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2669;
++pub const RUNTIME_VERSION: u32 = 2670;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 1fdedf7872dca916ab9ec460523ac9d28746e1a1..28fe962925350c436f8be009a54a4801daa7e160 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -9445,6 +9445,7 @@ variant	metal2vulkan-runtime::YCbCrRange::Video	Video
+ variant	metal2vulkan-runtime::floor::DriverBug::BlockingSyncFdExport	BlockingSyncFdExport
+ variant	metal2vulkan-runtime::floor::DriverBug::DeclaredSharedHeapCoherence	DeclaredSharedHeapCoherence
+ variant	metal2vulkan-runtime::floor::DriverBug::LinearPlanePitch	LinearPlanePitch
++variant	metal2vulkan-runtime::floor::DriverBug::DroppedStores	DroppedStores
+ variant	metal2vulkan-runtime::floor::DriverBug::ListedViewChannels	ListedViewChannels
+ variant	metal2vulkan-runtime::floor::DriverBug::MultisampleTileRead	MultisampleTileRead
+ variant	metal2vulkan-runtime::floor::DriverBug::OptimalColorAfbc	OptimalColorAfbc

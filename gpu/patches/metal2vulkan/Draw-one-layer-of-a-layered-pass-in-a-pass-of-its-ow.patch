@@ -1,0 +1,423 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:49:37 +0800
+Subject: [PATCH] Draw one layer of a layered pass in a pass of its own
+
+An Adreno 840's driver reads an input attachment at the first layer
+whatever layer the fragment renders, with 1 and with 4 samples, so what
+fetches in visionOS's second eye blended over the first eye's picture. In a
+pass of one layer there is one to read.
+
+RenderPassDescriptor::drawn_layer says that a pass is layer n of a layered
+one: it is given all of that pass's draws and draws the vertex
+amplifications whose mapping names layer n. The functions read the amplification, its count and the layer as
+before. A state whose vertex function chooses its layer is refused there,
+which RenderPipelineState::leaves_the_layer_to_its_draws answers ahead.
+
+The tests hold each layer's pass to what Metal draws for the layered one:
+the amplification cases of an M6, and fetches in passes of 4 samples, the last also on drivers that read the first layer.
+
+Upstream-Status: Pending
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  9 ++-
+ crates/metal2vulkan-runtime/src/error.rs      |  4 +-
+ crates/metal2vulkan-runtime/src/pass.rs       | 16 ++++
+ crates/metal2vulkan-runtime/src/render.rs     | 15 ++++
+ .../src/render_encoder.rs                     | 44 ++++++++++-
+ .../src/tests/amplification.rs                | 32 +++++++-
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 73 +++++++++++--------
+ crates/metal2vulkan/tests/api_signatures.tsv  |  2 +
+ 8 files changed, 157 insertions(+), 38 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 77e28ded90dd17bb3bf58005806b14ed2a0fa6d5..ae0d192ff29c1a2b355b45bd0b70948c349429f3 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -8969,7 +8969,14 @@ side by side in one layer, nor mappings in another order. A viewport offset is t
+ apply where the vertex function writes no viewport index, so it needs `multiViewport` only for the
+ viewports themselves. A mesh draw, a patch draw, an indirect command buffer's draw and a draw of a
+ function the consumer compiled are refused under a count above 1 or an offset (`Gap::Draw` of
+-`DrawKind::VertexAmplification`). Tests: `tests::amplification`, whose expected values are an M6's.
++`DrawKind::VertexAmplification`). A layered pass may also be drawn as a pass for
++each layer (`RenderPassDescriptor::drawn_layer`), each given every draw and drawing the
++amplifications of its own layer, for states whose functions choose none
++(`RenderPipelineState::leaves_the_layer_to_its_draws`): an Adreno 840's driver reads an input
++attachment at the first layer whatever layer the fragment renders, and in a pass of one layer there is
++one to read; the two passes take it as long as the layered one
++(`every_device_times_two_eyes_by_the_shape_of_their_passes`). Tests: `tests::amplification`, whose
++expected values are an M6's, and `tests::fetch`.
+ 
+ ### Viewport index
+ 
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index 9e9e50aacb8dd1320fd87ac4b38db713feebbdda..b43755e9c12c0b1c32c55ba6ecfc8c5da2a7ffdc 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -2288,7 +2288,9 @@ pub enum DrawKind {
+     /// ([`RenderCommandEncoder::set_vertex_amplification_count`](crate::RenderCommandEncoder::set_vertex_amplification_count)):
+     /// a count of 0 or above 8, or fewer view mappings than the count, refused where it is set;
+     /// or, under a count above 1 or an offset, a mesh, patch or indirect command buffer's draw,
+-    /// or a draw of a function the consumer compiled.
++    /// or a draw of a function the consumer compiled; or, in a pass of one layer of a layered one
++    /// ([`RenderPassDescriptor::drawn_layer`](crate::RenderPassDescriptor::drawn_layer)), a draw of
++    /// a function that chooses its layer.
+     VertexAmplification,
+     /// The triangle fill mode `Lines` (`setTriangleFillMode:`) on a device without
+     /// `fillModeNonSolid`, which a pipeline's `polygonMode` `LINE` needs.
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 95f27b017399392455afa5b6306863f0b643a639..b26c71c30edac85aabe4d4fd63f03b7dc8efadc8 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -506,6 +506,19 @@ pub struct RenderPassDescriptor {
+     /// `no_inputs` and upgrading mid-pass. Leaving this `false` is always safe; any in-place read
+     /// upgrades on demand.
+     pub prefer_own_inputs: bool,
++    /// No Metal counterpart: `[n, count]`, where the pass is layer `n` of a layered one of `count`
++    /// layers, its attachments and resolve textures naming that layer's own slices and its
++    /// `render_target_array_length` 0. It draws the vertex amplifications whose mapping names
++    /// layer `n`
++    /// ([`VertexAmplificationViewMapping::render_target_array_index_offset`](crate::VertexAmplificationViewMapping)),
++    /// one that names a layer at or past `count` and a draw without a mapping being layer 0's; no other
++    /// amplification draws anything. So the passes of every layer, each given all the draws, leave
++    /// what the layered pass leaves, also on a driver that reads an input attachment at the first
++    /// layer whatever layer the fragment renders (Adreno 840, lavapipe). Every function reads the
++    /// amplification, its count and its `[[render_target_array_index]]` as in the layered pass. A
++    /// state whose vertex function chooses its layer is refused at the draw
++    /// ([`RenderPipelineState::leaves_the_layer_to_its_draws`](crate::RenderPipelineState::leaves_the_layer_to_its_draws)).
++    pub drawn_layer: Option<[u32; 2]>,
+ }
+ 
+ impl RenderPassDescriptor {
+@@ -1191,6 +1204,8 @@ pub(crate) struct Pass {
+     /// draw pushes to a vertex function that writes `[[render_target_array_index]]`
+     /// (`PushField::RenderTargetArrayLength`), which stores `Layer` 0 for an index at or past it.
+     pub(crate) layers: u32,
++    /// The one layer of a layered pass this one draws ([`RenderPassDescriptor::drawn_layer`]).
++    pub(crate) drawn_layer: Option<[u32; 2]>,
+     /// Whether any attachment resolves: a pass that resolves nothing walks no resolve as its
+     /// encoder begins and ends ([`Pass::resolves`]).
+     pub(crate) resolving: bool,
+@@ -1972,6 +1987,7 @@ impl Pass {
+             render_area: vk::Rect2D::default(),
+             samples: vk::SampleCountFlags::empty(),
+             layers,
++            drawn_layer: d.drawn_layer,
+             resolving: any_resolve,
+             boxes_draws,
+             positions: None,
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 7c4ef3d409d5c444fcf226fc8028c432d37e64f6..6123e87f7967f83ab36597f1b07ff41b699dac44 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -4758,6 +4758,21 @@ impl RenderPipelineState {
+         (masks[VERTEX], masks[FRAGMENT])
+     }
+ 
++    /// No Metal counterpart: whether the layer its draws render is known without running them, the
++    /// one their vertex amplification names or the first: its vertex function, lowered here,
++    /// writes no `[[render_target_array_index]]`. What a pass of one layer of a layered one draws
++    /// ([`RenderPassDescriptor::drawn_layer`](crate::RenderPassDescriptor::drawn_layer)).
++    pub fn leaves_the_layer_to_its_draws(&self) -> bool {
++        // A function that chooses its layer is pushed the pass's count of them.
++        let chooses = |&(.., value): &(_, _, FieldValue)| {
++            matches!(value, FieldValue::RenderTargetArrayLength)
++        };
++        let compiled = &self.inner.compiled;
++        self.lowers_every_stage()
++            && compiled.mesh.is_none()
++            && !compiled.draws.fields.iter().any(chooses)
++    }
++
+     /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
+     /// with this pipeline may write. Returns `(u32::MAX, u32::MAX)` if any shader writes through
+     /// an unbound address (`writes_unbound`).
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index f62bd382a08de2b1c997ee75dd84a2986789c56f..e902c83d2f9fe02bad88b6ebf15ee08f916f8d0e 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -317,6 +317,24 @@ impl Amplification {
+         self.count > 1 || self.mappings[0] != VertexAmplificationViewMapping::default()
+     }
+ 
++    /// Whether amplification `at` draws in a pass of layer `n` alone of `count`, or of every layer
++    /// (`None`): Metal draws one at or past the count into the first.
++    fn draws(&self, at: usize, layer: Option<[u32; 2]>) -> bool {
++        layer.is_none_or(
++            |[n, count]| match self.mappings[at].render_target_array_index_offset {
++                offset if offset < count => offset == n,
++                _ => n == 0,
++            },
++        )
++    }
++
++    /// How many of its amplifications draw there ([`draws`](Self::draws)).
++    fn drawn(&self, layer: Option<[u32; 2]>) -> usize {
++        (0..self.count as usize)
++            .filter(|&at| self.draws(at, layer))
++            .count()
++    }
++
+     /// Writes amplification `at`'s words into the push bytes `push` at `places`
+     /// (`Draws::amplification`).
+     fn write(&self, at: u32, places: &[(u32, AmplificationWord)], push: &mut [u8]) {
+@@ -2087,7 +2105,8 @@ impl RenderCommandEncoder {
+     /// What every draw is refused for under the pipeline state, the viewports set and the depth
+     /// clip mode ([`refused`](Self::refused)), and whether draws go through the state's depth
+     /// range twin ([`fold`](Self::fold)): [`DrawKind::AttachmentFormats`] where the state does not
+-    /// render into the pass's formats. Else, where a viewport the draws reach (the first, or any
++    /// render into the pass's formats; [`DrawKind::VertexAmplification`] where the
++    /// state's layer is not known and the pass draws one layer alone. Else, where a viewport the draws reach (the first, or any
+     /// set for a vertex function that writes `[[viewport_array_index]]`) has a depth range past
+     /// `[0, 1]` ([`set_viewport`](Self::set_viewport)) and the pass has a depth attachment or the
+     /// fragment function may read `[[position]]`'s z or w, where that range shows: the twin under
+@@ -2102,6 +2121,12 @@ impl RenderCommandEncoder {
+         let Some(compiled) = self.base.as_ref().map(|state| &state.inner.compiled) else {
+             return (None, false);
+         };
++        if self.pass.drawn_layer.is_some() {
++            let left = (self.base.as_ref()).is_some_and(|s| s.leaves_the_layer_to_its_draws());
++            if !left {
++                return (Some(DrawKind::VertexAmplification), false);
++            }
++        }
+         let selects = compiled.draws.selects_viewport || self.amplification.offsets_viewport();
+         let past = match selects {
+             true => self.depths.any,
+@@ -3024,7 +3049,9 @@ impl RenderCommandEncoder {
+     /// Err: [`Gap::Draw`] of [`DrawKind::VertexAmplification`] for a count of 0 or above 8, or
+     /// for fewer mappings than the count, the encoder's amplification unchanged. A draw answers
+     /// it too under a count above 1 or an offset: a mesh, patch or indirect command buffer's
+-    /// draw, or one of a function the consumer compiled.
++    /// draw, or one of a function the consumer compiled; and, in a pass of one layer of a layered
++    /// one ([`RenderPassDescriptor::drawn_layer`](crate::RenderPassDescriptor::drawn_layer)), a
++    /// draw of a vertex function that chooses its layer.
+     pub fn set_vertex_amplification_count(
+         &mut self,
+         count: u32,
+@@ -4939,6 +4966,12 @@ impl RenderCommandEncoder {
+         let Some(state) = &self.pipeline else {
+             return Err(Error::Refused(Refusal::NoPipeline));
+         };
++        let layer = self.pass.drawn_layer;
++        if layer.is_some() && self.amplification.drawn(layer) == 0 {
++            // Every amplification lies in layers of other passes.
++            self.fetch_hazards = fetch_hazards;
++            return Ok(());
++        }
+         let compiled = &state.inner.compiled;
+         let mesh = matches!(call, Call::Mesh(..));
+         if compiled.mesh.is_some() != mesh {
+@@ -5926,7 +5959,7 @@ impl RenderCommandEncoder {
+                     Call::Commands { sequences, .. } => (u64::from(sequences), None),
+                     Call::Patches { .. } | Call::Indirect { .. } | Call::Mesh(..) => (1, None),
+                 };
+-                let amplifications = u64::from(self.amplification.count);
++                let amplifications = self.amplification.drawn(self.pass.drawn_layer) as u64;
+                 let draws = draws * amplifications;
+                 let vertices = vertices.map(|v| v * instances * amplifications);
+                 let name = state.map_or("?", |state| state.traced_name());
+@@ -7104,7 +7137,12 @@ impl RenderCommandEncoder {
+             }
+             region
+         };
++        let drawn = self.pass.drawn_layer;
+         for (at, mapping) in self.amplification.mapped().iter().enumerate() {
++            // A pass of one layer draws its own amplifications: a draw of none ends before this.
++            if !self.amplification.draws(at, drawn) {
++                continue;
++            }
+             // The first viewport for an offset at or past the count.
+             let first = match mapping.viewport_array_index_offset as usize {
+                 offset if offset < count && !selects => offset,
+diff --git a/crates/metal2vulkan-runtime/src/tests/amplification.rs b/crates/metal2vulkan-runtime/src/tests/amplification.rs
+index 821e20f9a62a7f78191ab49dd69d5791099a6441..2aceba7fd7ad9e1c9aaf0f8f31c4d861dedfb2c5 100644
+--- a/crates/metal2vulkan-runtime/src/tests/amplification.rs
++++ b/crates/metal2vulkan-runtime/src/tests/amplification.rs
+@@ -264,13 +264,24 @@ mod on_device {
+                 let d = descriptor(&plain, functions, PixelFormat::R32Uint);
+                 let state = state(name, &device, &d);
+                 let slices = buffers.of(&device, &words(&[own; 4]));
+-                for by in [By::Direct, By::Indexed, By::Indirect] {
+-                    let what = format!("{name}: {case}, {by:?}");
++                // A pass of two layers, and a pass for each of them, where no function chooses one.
++                let ways = [By::Direct, By::Indexed, By::Indirect]
++                    .into_iter()
++                    .flat_map(|by| [(by, None), (by, Some(0)), (by, Some(1))]);
++                let apart = |only: Option<u32>| only.is_none() || layers == 2;
++                for (by, only) in ways.filter(|&(_, only)| apart(only)) {
++                    let what = format!("{name}: {case}, {by:?}, layer {only:?}");
+                     let t = target(&device, PixelFormat::R32Uint, [2 * SIDE, SIDE, layers]);
+                     let mut p = pass(&t, None);
+                     p.color_attachments[0].clear_color = clear(f64::from(CLEAR));
+                     p.color_attachments[0].store_action = crate::StoreAction::Store;
+-                    p.render_target_array_length = if layers > 1 { layers } else { 0 };
++                    match only {
++                        Some(layer) => {
++                            p.color_attachments[0].slice = layer;
++                            p.drawn_layer = Some([layer, layers]);
++                        }
++                        None => p.render_target_array_length = if layers > 1 { layers } else { 0 },
++                    }
+                     let ok = |r: Result<(), Error>| r.unwrap_or_else(|e| panic!("{what}: {e}"));
+                     let command_buffer = queue.command_buffer().expect("a command buffer");
+                     let mut encoder = (command_buffer.render_command_encoder(&p))
+@@ -284,6 +295,18 @@ mod on_device {
+                     ok(encoder.set_viewports(&halves));
+                     ok(encoder.set_scissor_rects(&cuts));
+                     let triangle = PrimitiveType::Triangle;
++                    assert_eq!(state.leaves_the_layer_to_its_draws(), functions != OWN);
++                    if only.is_some() && functions == OWN {
++                        let refusal = encoder.draw_primitives(triangle, 0, 3, instances, 0);
++                        let gap = Error::Unsupported(Gap::Draw {
++                            kind: DrawKind::VertexAmplification,
++                        });
++                        let refusal = refusal.expect_err("a refusal").to_string();
++                        assert_eq!(refusal, gap.to_string(), "{what}");
++                        encoder.end_encoding();
++                        run(&what, &command_buffer);
++                        continue;
++                    }
+                     let index = IndexBuffer {
+                         buffer: &indices,
+                         offset: 0,
+@@ -302,6 +325,9 @@ mod on_device {
+                     encoder.end_encoding();
+                     run(&what, &command_buffer);
+                     for (layer, want) in want.iter().enumerate() {
++                        if only.is_some_and(|only| only as usize != layer) {
++                            continue;
++                        }
+                         for (half, want) in want.iter().enumerate() {
+                             let at = [half as u32 * SIDE, 0, SIDE, SIDE];
+                             let got = texels(&t, at, layer as u32, 1);
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index a9bf3a59db37862ea940bbad6372d2c0aed56ed2..62fe4e9c52d876826432c7ff1a2555f1b4f48f86 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -2155,7 +2155,7 @@ done:
+                 (PixelFormat::RGBA16Float, 8u64),
+                 (PixelFormat::BGRA8UnormSRGB, 4),
+             ] {
+-                let mut resolved = |slices: u32, draws: &[u32], amplified: bool| {
++                let mut resolved = |slices: u32, draws: &[u32], amplified: bool, apart: bool| {
+                     let array = slices > 1;
+                     let mut d = RenderPipelineDescriptor::new(match array && !amplified {
+                         true => function(&layered, "rt6_layered_vertex"),
+@@ -2197,31 +2197,41 @@ done:
+                     c.resolve_texture = Some(shown.clone());
+                     c.load_action = LoadAction::Clear;
+                     c.store_action = crate::StoreAction::MultisampleResolve;
+-                    pass.render_target_array_length = if array { slices } else { 0 };
++                    pass.render_target_array_length = if array && !apart { slices } else { 0 };
+                     let command_buffer = queue.command_buffer().expect("a command buffer");
+-                    let mut e = (command_buffer.render_command_encoder(&pass))
+-                        .unwrap_or_else(|e| panic!("{name}: {format:?}: the pass: {e}"));
+-                    (e.set_render_pipeline_state(&state))
+-                        .unwrap_or_else(|e| panic!("{name}: {format:?}: the state: {e}"));
+-                    e.set_vertex_buffer(Some(&named), 0, 0).expect("the layers");
+-                    // The layer each draw names, and past them both, once an amplification.
+-                    let into = |layer| crate::VertexAmplificationViewMapping {
+-                        viewport_array_index_offset: 0,
+-                        render_target_array_index_offset: layer,
+-                    };
+-                    for at in 0..draws.len() as u32 {
+-                        if amplified {
+-                            let views = match draws[at as usize] {
+-                                layer @ 0..2 => vec![into(layer)],
+-                                _ => vec![into(0), into(1)],
+-                            };
+-                            (e.set_vertex_amplification_count(views.len() as u32, Some(&views)))
++                    for layer in 0..if apart { slices } else { 1 } {
++                        if apart {
++                            pass.color_attachments[0].slice = layer;
++                            pass.color_attachments[0].resolve_slice = layer;
++                            pass.drawn_layer = Some([layer, slices]);
++                        }
++                        let mut e = (command_buffer.render_command_encoder(&pass))
++                            .unwrap_or_else(|e| panic!("{name}: {format:?}: the pass: {e}"));
++                        (e.set_render_pipeline_state(&state))
++                            .unwrap_or_else(|e| panic!("{name}: {format:?}: the state: {e}"));
++                        e.set_vertex_buffer(Some(&named), 0, 0).expect("the layers");
++                        // The layer each draw names, and past them both, once an amplification.
++                        let into = |layer| crate::VertexAmplificationViewMapping {
++                            viewport_array_index_offset: 0,
++                            render_target_array_index_offset: layer,
++                        };
++                        for at in 0..draws.len() as u32 {
++                            if amplified {
++                                let views = match draws[at as usize] {
++                                    layer @ 0..2 => vec![into(layer)],
++                                    _ => vec![into(0), into(1)],
++                                };
++                                (e.set_vertex_amplification_count(
++                                    views.len() as u32,
++                                    Some(&views),
++                                ))
+                                 .unwrap_or_else(|e| panic!("{name}: {format:?}: {e}"));
++                            }
++                            (e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, at))
++                                .unwrap_or_else(|e| panic!("{name}: {format:?}: a draw: {e}"));
+                         }
+-                        (e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, at))
+-                            .unwrap_or_else(|e| panic!("{name}: {format:?}: a draw: {e}"));
++                        e.end_encoding();
+                     }
+-                    e.end_encoding();
+                     run(name, &command_buffer);
+                     let row = u64::from(SIDE) * texel;
+                     (0..slices)
+@@ -2239,20 +2249,23 @@ done:
+                         .collect::<Vec<_>>()
+                 };
+                 let alone: Vec<Vec<u8>> = (0..=LAYERS.len())
+-                    .map(|n| resolved(1, &LAYERS[..n], false).remove(0))
++                    .map(|n| resolved(1, &LAYERS[..n], false, false).remove(0))
+                     .collect();
+                 assert!(
+                     (1..alone.len()).all(|n| alone[n] != alone[n - 1]),
+                     "{name}: {format:?}: each draw changes what the next one reads"
+                 );
+-                for (how, draws, amplified) in [
+-                    ("by the function", &LAYERS[..], false),
+-                    ("by the amplification", &LAYERS[..], true),
+-                    ("both at once", &[BOTH, BOTH], true),
+-                    ("both, then one", &[BOTH, 0, BOTH], true),
++                for (how, draws, amplified, apart) in [
++                    ("by the function", &LAYERS[..], false, false),
++                    ("by the amplification", &LAYERS[..], true, false),
++                    ("both at once", &[BOTH, BOTH], true, false),
++                    ("both, then one", &[BOTH, 0, BOTH], true, false),
++                    // A pass for each layer reads its own on every driver.
++                    ("one, a pass each", &LAYERS[..], true, true),
++                    ("both, a pass each", &[BOTH, 1, BOTH], true, true),
+                 ] {
+-                    for (layer, bytes) in (0..).zip(resolved(2, draws, amplified)) {
+-                        let count = held(draws, layer, reads_the_first_layer(name));
++                    for (layer, bytes) in (0..).zip(resolved(2, draws, amplified, apart)) {
++                        let count = held(draws, layer, !apart && reads_the_first_layer(name));
+                         if bytes != alone[count] {
+                             wrong.push((format, how, layer, bytes[..8] == alone[count][..8]));
+                         }
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 28fe962925350c436f8be009a54a4801daa7e160..ac1f77f4860ebb41589fc6f7202b77dee2a7efd4 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -2031,6 +2031,7 @@ field	metal2vulkan-runtime::RenderPassDepthAttachmentDescriptor.texture	pub text
+ field	metal2vulkan-runtime::RenderPassDescriptor.color_attachments	pub color_attachments: [RenderPassColorAttachmentDescriptor; MAX_COLOR_ATTACHMENTS]
+ field	metal2vulkan-runtime::RenderPassDescriptor.default_raster_sample_count	pub default_raster_sample_count: u32
+ field	metal2vulkan-runtime::RenderPassDescriptor.depth_attachment	pub depth_attachment: RenderPassDepthAttachmentDescriptor
++field	metal2vulkan-runtime::RenderPassDescriptor.drawn_layer	pub drawn_layer: Option<[u32; 2]>
+ field	metal2vulkan-runtime::RenderPassDescriptor.prefer_own_inputs	pub prefer_own_inputs: bool
+ field	metal2vulkan-runtime::RenderPassDescriptor.render_area_hint	pub render_area_hint: Option<[u32; 4]>
+ field	metal2vulkan-runtime::RenderPassDescriptor.render_target_array_length	pub render_target_array_length: u32
+@@ -6635,6 +6636,7 @@ method	metal2vulkan-runtime::RenderPipelineState::finish_pipeline	pub fn finish_
+ method	metal2vulkan-runtime::RenderPipelineState::function_handle	pub fn function_handle(&self, function: &LinkedFunction, stage: Stage) -> Option<FunctionHandle>
+ method	metal2vulkan-runtime::RenderPipelineState::imageblock_memory_length_for_dimensions	pub fn imageblock_memory_length_for_dimensions(&self, dimensions: [u32; 3]) -> Result<u64, Error>
+ method	metal2vulkan-runtime::RenderPipelineState::imageblock_sample_length	pub fn imageblock_sample_length(&self) -> Result<u32, Error>
++method	metal2vulkan-runtime::RenderPipelineState::leaves_the_layer_to_its_draws	pub fn leaves_the_layer_to_its_draws(&self) -> bool
+ method	metal2vulkan-runtime::RenderPipelineState::max_total_threadgroups_per_mesh_grid	pub fn max_total_threadgroups_per_mesh_grid(&self) -> u32
+ method	metal2vulkan-runtime::RenderPipelineState::max_total_threads_per_mesh_threadgroup	pub fn max_total_threads_per_mesh_threadgroup(&self) -> u32
+ method	metal2vulkan-runtime::RenderPipelineState::max_total_threads_per_object_threadgroup	pub fn max_total_threads_per_object_threadgroup(&self) -> u32

@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:39:57 +0800
+Subject: [PATCH] End the host pipeline timer after a guarded compiler fault
+
+A recovered compiler fault skips the loader wrapper on return.
+Tell the optional host timer to finish the call on this thread
+before returning the failure, so the display can keep watching
+for a real freeze.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/driver_guard.rs | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/driver_guard.rs b/crates/metal2vulkan-runtime/src/driver_guard.rs
+index f06fc57388561cc5c84839be95d2e25dcd6cd599..75ae8fcb6b44190c570f2b2adf515a13bcf29d6a 100644
+--- a/crates/metal2vulkan-runtime/src/driver_guard.rs
++++ b/crates/metal2vulkan-runtime/src/driver_guard.rs
+@@ -162,7 +162,19 @@ mod imp {
+         slot.tid.store(0, Ordering::Release);
+         match (whole, answer) {
+             (true, Some(answer)) => Ok(answer),
+-            _ => Err(signal),
++            _ => {
++                // The jump also skipped the optional loader's pipeline timer. End this
++                // thread's count here, once outside the handler and no longer armed.
++                // SAFETY: the name is terminated. The host keeps the shim loaded for
++                // the life of the process and exports this function with no arguments.
++                unsafe {
++                    let end = libc::dlsym(libc::RTLD_DEFAULT, c"idroid_pipeline_aborted".as_ptr());
++                    if !end.is_null() {
++                        std::mem::transmute::<*mut libc::c_void, extern "C" fn()>(end)();
++                    }
++                }
++                Err(signal)
++            }
+         }
+     }
+ }

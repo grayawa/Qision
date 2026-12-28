@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:03:09 +0800
+Subject: [PATCH] Bound a display handoff at GPU submission
+
+Close admission and group submission under the work lock. Wait only for progress values assigned before that point, leaving completion and the event machinery live. Reopen on a signal or deadline, including a lost display link. Exercise both paths on a queued fill and a new commit.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    |  2 +-
+ crates/metal2vulkan-runtime/src/device.rs     | 19 ++++++++
+ crates/metal2vulkan-runtime/src/submit.rs     | 45 +++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/command.rs | 36 +++++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
+ 5 files changed, 102 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 86de2a2edf3ac6999a166dcf5db6e39a7938eb9b..e89728c1a9b4c3d7743e99a35321452640a37fe3 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1218,7 +1218,7 @@ impl CommandBuffer {
+         let began = crate::host_time();
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         (core.work.counting).store(true, std::sync::atomic::Ordering::SeqCst);
+-        let work = core.work.lock();
++        let work = core.work.admit(core.work.lock());
+         core.counters
+             .commit_lock_wait(crate::host_time().saturating_sub(began));
+         if work.closed() {
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 8819667a89dd5d17a20997b24b2288d449789e96..04ea3935ce9b1db362f7873eb13c4ac73db4ef1f 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1905,6 +1905,25 @@ impl Device {
+         complete::lose(&self.shared.core, loss, None);
+     }
+ 
++    /// Temporarily stop admitting commits and submitting groups while the display
++    /// changes hands. Wait up to `drain` for already assigned GPU work, outside
++    /// the work lock. Guest event waits with no assigned value do not block the
++    /// handoff. A zero hold releases the gate. Overlapping holds cannot extend it.
++    /// Returns whether the earlier work drained, or the gate was released.
++    pub fn display_handoff(&self, hold: Duration, drain: Duration) -> bool {
++        let core = self.core();
++        if hold.is_zero() {
++            core.work.handoff(None);
++            return true;
++        }
++        let now = Instant::now();
++        let hold = hold.min(Duration::from_millis(1200));
++        let value = core.work.handoff(Some(now + hold));
++        !core.closed()
++            && core.wait_progress(value, Some(now + drain.min(hold)))
++            && self.loss().is_none()
++    }
++
+     /// No Metal counterpart: waits, up to `timeout`, until every command buffer committed is no
+     /// longer in flight (each completed on the GPU, its writes to Shared memory the host's, or
+     /// ended without running) and every upload recorded (a buffer's zeroing, a texture's bytes, a
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index c020f8368a731d024fdca326c2b93154f526590c..ab95a3d9ef6de1b114b7debacff42f78d2f81313 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -96,6 +96,7 @@ use std::cell::Cell;
+ use std::collections::{HashMap, VecDeque};
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
++use std::time::Instant;
+ 
+ /// The command buffers one submission ends at most. A larger group is fewer submissions, until
+ /// the group grows past what a completion can release: on the UHD 630, sixteen ran a burst of 160
+@@ -219,6 +220,8 @@ pub(crate) struct Work {
+     /// call takes the work lock while it holds the staging lock.
+     state: Mutex<WorkState>,
+     changed: Condvar,
++    /// Separate from changed: a waiting commit must never consume the submit thread's wake.
++    resume_gpu: Condvar,
+     /// The staging lock: the staging regions and the calls that wait on them. Lock order: the
+     /// work lock ([`Work::state`]), then this one; no call takes the work lock or the pool's lock
+     /// while it holds this one.
+@@ -272,6 +275,8 @@ pub(crate) struct Work {
+ }
+ 
+ pub(crate) struct WorkState {
++    /// Latest instant a display transition may hold commits and submissions.
++    handoff: Option<Instant>,
+     /// The queues with command buffers enqueued, committed, held or in flight.
+     fifos: Vec<Fifo>,
+     /// The device's queues made, those dropped since the last was made left out: whose last
+@@ -1089,6 +1094,7 @@ impl Work {
+     pub(crate) fn new() -> Work {
+         Work {
+             state: Mutex::new(WorkState {
++                handoff: None,
+                 fifos: Vec::new(),
+                 queues: Vec::new(),
+                 queues_made: 0,
+@@ -1119,6 +1125,7 @@ impl Work {
+                 parked: false,
+             }),
+             changed: Condvar::new(),
++            resume_gpu: Condvar::new(),
+             staging: Mutex::new(Staging {
+                 regions: [const { None }; REGIONS],
+                 region_making: false,
+@@ -1181,6 +1188,40 @@ impl Work {
+         state
+     }
+ 
++    /// Close the gate under the same lock that assigns submission values. A group
++    /// between assignment and vkQueueSubmit is included in the returned watermark.
++    pub(crate) fn handoff(&self, until: Option<Instant>) -> u64 {
++        let mut state = self.lock();
++        state.handoff = match (state.handoff, until) {
++            (Some(old), Some(new)) if old > Instant::now() => Some(old.min(new)),
++            _ => until,
++        };
++        self.resume_gpu.notify_all();
++        state.progress
++    }
++
++    pub(crate) fn admit<'a>(
++        &self,
++        mut state: MutexGuard<'a, WorkState>,
++    ) -> MutexGuard<'a, WorkState> {
++        while let Some(until) = state.handoff {
++            if state.stop || state.lost() {
++                break;
++            }
++            let left = until.saturating_duration_since(Instant::now());
++            if left.is_zero() {
++                state.handoff = None;
++                break;
++            }
++            state = self
++                .resume_gpu
++                .wait_timeout(state, left)
++                .unwrap_or_else(PoisonError::into_inner)
++                .0;
++        }
++        state
++    }
++
+     /// The staging lock ([`Work::staging`]).
+     fn staging(&self) -> MutexGuard<'_, Staging> {
+         lock(&self.staging)
+@@ -2160,6 +2201,7 @@ impl Work {
+         state.closed = true;
+         state.stop = true;
+         state.dirty = true;
++        self.resume_gpu.notify_all();
+         self.wake();
+         let mut staging = self.staging();
+         staging.closed = true;
+@@ -2176,6 +2218,7 @@ impl Work {
+         }
+         state.loss.get_or_insert(loss);
+         state.dirty = true;
++        self.resume_gpu.notify_all();
+         self.wake();
+         let mut staging = self.staging();
+         staging.lost = true;
+@@ -3415,6 +3458,8 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+     // passes it, so no waiter goes ahead of a signal it staged.
+     let mut then: Option<usize> = None;
+     loop {
++        // Also catches commits and uploads already queued before the handoff.
++        state = work.admit(state);
+         let now = times::host_time();
+         let step = match then.take() {
+             Some(index) => Step::Goes(index),
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index 0c093ba599f81c41f398b38f9d9350523aa8519a..e956485ff870b9c6691fb8d996ce50129b280018 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -3439,6 +3439,42 @@ pub(crate) mod on_device {
+         command_buffer
+     }
+ 
++    #[test]
++    fn every_device_releases_a_display_handoff_or_times_it_out() {
++        each_device(Label::DisplayHandoff, |name, _, device| {
++            let mut arena = Arena::new(&device);
++            let buffer = arena.buffer();
++            let queue = queue(&device);
++            let first = queue_fill(&queue, &buffer, 1);
++            finished(name, &first);
++            let core = device.core();
++            core.work.pause();
++            let queued = queue_fill(&queue, &buffer, 2);
++            let before = core.work.progress();
++            assert!(device.display_handoff(Duration::from_secs(1), Duration::from_millis(100)));
++            core.work.resume();
++            std::thread::scope(|scope| {
++                let next = scope.spawn(|| queue_fill(&queue, &buffer, 3));
++                std::thread::sleep(Duration::from_millis(30));
++                assert!(!next.is_finished());
++                assert_eq!(core.work.progress(), before);
++                assert!(device.display_handoff(Duration::ZERO, Duration::ZERO));
++                let last = next.join().unwrap();
++                finished(name, &queued);
++                finished(name, &last);
++                assert_eq!(word(&buffer), 3);
++            });
++            let start = Instant::now();
++            assert!(device.display_handoff(Duration::from_millis(40), Duration::from_millis(20)));
++            assert!(device.display_handoff(Duration::from_secs(1), Duration::from_millis(20)));
++            let last = queue_fill(&queue, &buffer, 4);
++            assert!(start.elapsed() >= Duration::from_millis(40));
++            assert!(start.elapsed() < Duration::from_millis(900));
++            finished(name, &last);
++            assert_eq!(word(&buffer), 4);
++        });
++    }
++
+     /// A group is held only while three of its queue's submissions are not seen complete, and the
+     /// completion that leaves fewer sends it: a command buffer committed behind three running ones,
+     /// with no later commit and no host wait, runs once the first of them completes.
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 1131b4b95803de74f234e899f25e9954bdbbd9df..251bf42e8018f89afb411d6c71fd6d390c27a053 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -256,6 +256,7 @@ labels! {
+     CommandRelease = "command_release",
+     CommandRoomInARound = "command_room_in_a_round",
+     CommandReadyJoin = "command_ready_join",
++    DisplayHandoff = "display_handoff",
+     CommandReadyJoinBarriers = "command_ready_join_barriers",
+     CommandSendNow = "command_send_now",
+     CommandSignalParts = "command_signal_parts",

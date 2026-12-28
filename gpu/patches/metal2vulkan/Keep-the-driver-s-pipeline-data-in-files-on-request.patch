@@ -1,0 +1,1157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 16:28:08 +0800
+Subject: [PATCH] Keep the driver's pipeline data in files on request
+
+The runtime makes every pipeline through one VkPipelineCache, which a
+driver keeps whole in memory from the device's start and never thins out.
+On an Adreno 840 that was 38 MB on one day and 207 MB four days later,
+the data of every earlier build's shaders among it, and past 256 MiB all
+of it goes at once. The blob is written as the cache grew by an eighth or
+at an orderly end, so a host that Android kills loses what a session
+compiled: 540 pipelines in one of nine minutes, 220 s of compiling, which
+the next session does again.
+
+With M2V_PIPELINE_FILES=1 a creation goes through a cache of its own
+shader modules' pipelines, read from a small file and destroyed as the
+creation ends, written back first where it grew. Memory holds the data of
+the running creations. The files are in a Store of their own, in two
+generations, so what nothing asks for goes. A group is named by the
+checksums of its modules' words and the driver's header; the driver still
+finds the pipeline by its own key, so a name shared by chance costs a
+longer file and no wrong pipeline.
+
+Without it nothing changes. The first device with it compiles what it is
+asked for once more, as no driver tells the blob's entries apart.
+
+The tests of the files run against a stand-in for the driver, and one on
+each device whose driver keeps what it compiled.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  15 +
+ crates/metal2vulkan-runtime/src/cache.rs      | 121 +++++++-
+ crates/metal2vulkan-runtime/src/device.rs     |   1 +
+ crates/metal2vulkan-runtime/src/lib.rs        |   1 +
+ crates/metal2vulkan-runtime/src/make_trace.rs |   9 -
+ crates/metal2vulkan-runtime/src/pipeline.rs   |  27 +-
+ .../src/pipeline_files.rs                     | 223 ++++++++++++++
+ crates/metal2vulkan-runtime/src/render.rs     |  16 +-
+ .../metal2vulkan-runtime/src/tests/cache.rs   |   2 +-
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
+ .../src/tests/one_path.rs                     |   6 +
+ .../src/tests/pipeline_files.rs               | 291 ++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/stage.rs   |   6 +-
+ .../src/tests/translate.rs                    |  54 ++++
+ 14 files changed, 740 insertions(+), 33 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/pipeline_files.rs
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/pipeline_files.rs
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 6ddbcb1587c2efa558895ee958af72adf7057d6a..3c0bfd3725a4055173aa65db03e4a5cfa29816de 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -5712,6 +5712,21 @@ expected to hold about 512 MiB there. `Gauges::pipeline_cache_bytes` is the cach
+ reaper's last look, and is zero once the device is torn down. With no directory the cache is the
+ same, made empty, and nothing is written.
+ 
++**The pipeline data in files.** `M2V_PIPELINE_FILES=1` in the environment, read once as the device is
++made, keeps the driver's data in small files under `driver-pipelines/` in place of the one cache and
++its blob, for a host whose memory is short. The one cache holds everything the driver ever made there,
++from the device's start: 207 MB on an Adreno 840 after five days of new builds, the old builds' shaders
++among them, and at 256 MiB all of it goes at once. With files, a creation goes
++through a `VkPipelineCache` of its own shader modules' pipelines, by the checksums of the modules'
++words: read as it starts, written back by the creating thread where it grew, destroyed as it ends, so
++memory holds the data of the running creations alone. The files are in two generations as the
++lowerings are, at most 1 GiB in all, so what no creation asks for goes and what each run asks for
++stays, whichever translator made it. The price: a creation reads a file, and pipelines of different
++modules no longer share what the driver compiled for one of them. The first device with it finds no
++files, compiles what it is asked for once more, and removes the driver's blob. A create the driver
++ends with a signal leaves its group's cache as it is, untouched, and the next one starts from the
++file.
++
+ **The lowerings** live in two generations, `g<N>/` (young) and `g<N-1>/` (old), each holding at most
+ half of `DeviceOptions::pipeline_cache_cap` (128 MiB where it is `None`: half of it is about seven
+ times the 9.16 MB a long recorded session's 282 lowerings fill). A lookup tries young, then old, and
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index b00803714a86329d3620793e49a5f681a34da25a..6951f2334c9020f80417d90b0f725b33f5f7e753 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -65,6 +65,12 @@
+ //! another skip. [`Gauges::pipeline_cache_bytes`] is the
+ //! cache's size at the reaper's last look. Without a directory the cache is the same, and nothing is on disk.
+ //!
++//! **In files instead.** With `M2V_PIPELINE_FILES=1` in the environment and a cache directory, a
++//! creation goes through a cache of its own shader modules' pipelines, read from a small file and
++//! written back where it grew ([`crate::pipeline_files`]), and the device holds no pipeline data
++//! between creations. The one cache is then made empty, for its header, and used only where the
++//! driver makes none for a creation; the blob is neither read nor written, and is removed.
++//!
+ //! **The lowerings.** The store keeps one file per lowered function (a kernel, or a render
+ //! pipeline's vertex or fragment function) under `translations/`, named by the hex of its
+ //! `FunctionCompileKey`, which covers everything that changes the lowering's output: the
+@@ -149,6 +155,7 @@
+ use crate::counters::{Counters, Gauge, Metric};
+ use crate::device::{lock, Core};
+ use crate::pipeline::VariantRefusal;
++use crate::pipeline_files::{module_checksum, Driver, Files, Held};
+ use crate::times::host_time;
+ use ash::vk;
+ use metal2vulkan::cache::{Hash256, ARTIFACT_FORMAT_VERSION, SEMANTICS_VERSION};
+@@ -1071,6 +1078,11 @@ fn recorded_stage(bytes: &[u8]) -> Option<(Option<Hash256>, &[u8])> {
+ /// is made through, with its blob.
+ pub(crate) struct Caches {
+     store: Option<Arc<Store>>,
++    /// The driver's pipeline data in files, where the device keeps it so.
++    files: Option<Files<vk::PipelineCache>>,
++    /// The first bytes of the driver's data of an empty cache, its header among them, by which
++    /// [`Caches::files`]' names tell drivers apart. Set before `made`.
++    driver: OnceLock<Vec<u8>>,
+     /// The cache directory, where there is one.
+     dir: Option<PathBuf>,
+     /// The device's blob in it, named once the reaper has read the device's header.
+@@ -1145,6 +1157,8 @@ thread_local! {
+     static HOLD_NEXT_SEED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+     /// How long the seed of the caches made next on this thread waits at its start, for a test.
+     static DELAY_NEXT_SEED: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
++    /// Whether the caches made next on this thread keep the driver's data in files, for a test.
++    static FILES_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+ }
+ 
+ /// A point the reaper waits at while a test holds it.
+@@ -1359,16 +1373,28 @@ impl Pending {
+ pub(crate) struct Creation<'a> {
+     core: &'a Core,
+     cache: Option<Arc<PipelineCache>>,
++    /// The cache of the pipeline's modules, where the device keeps files: taken before the other.
++    held: Option<Held<vk::PipelineCache>>,
++    /// The driver ended the create with a signal: its cache is not to be touched again.
++    abandoned: std::cell::Cell<bool>,
+     _shared: RwLockReadGuard<'a, ()>,
+ }
+ 
+ impl Creation<'_> {
+     /// The cache to make the pipeline through; null where the driver made none.
+     pub(crate) fn handle(&self) -> vk::PipelineCache {
++        if let Some(held) = &self.held {
++            return held.cache;
++        }
+         self.cache
+             .as_ref()
+             .map_or(vk::PipelineCache::null(), |cache| cache.0)
+     }
++
++    /// Says that the driver ended the create with a signal.
++    pub(crate) fn abandon(&self) {
++        self.abandoned.set(true);
++    }
+ }
+ 
+ impl Drop for Creation<'_> {
+@@ -1376,6 +1402,18 @@ impl Drop for Creation<'_> {
+         let caches = &self.core.caches;
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         caches.sharing.fetch_sub(1, SeqCst);
++        if let (Some(files), Some(held)) = (&caches.files, self.held.take()) {
++            if self.abandoned.get() {
++                files.abandon(&held);
++            } else {
++                match files.end(&self.core.device, held) {
++                    Some(bytes) => self.core.counters.cache_written(bytes),
++                    None => (self.core.counters).count(Metric::PipelineCacheWritesSkipped),
++                }
++            }
++            caches.creating.fetch_sub(1, SeqCst);
++            return;
++        }
+         caches.created.fetch_max(host_time(), Relaxed);
+         caches.creating.fetch_sub(1, SeqCst);
+         // The first creation since the reaper's last look tells it to look again once creation
+@@ -1389,7 +1427,14 @@ impl Drop for Creation<'_> {
+ /// A creation through `core`'s `VkPipelineCache`: where the reaper has not made the cache yet,
+ /// which it does first when it starts, the calling thread waits for it, and where the reaper's
+ /// look holds [`Caches::creations`], for that look.
++#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+ pub(crate) fn creation(core: &Core) -> Creation<'_> {
++    creation_of(core, &[])
++}
++
++/// As a creation through the one cache, or, where the device keeps the driver's data in files,
++/// through the cache of the pipelines made of `modules` ([`crate::pipeline_files`]).
++pub(crate) fn creation_of<'a>(core: &'a Core, modules: &[u64]) -> Creation<'a> {
+     let caches = &core.caches;
+     caches.creating.fetch_add(1, SeqCst);
+     let shared = caches.share(&core.counters);
+@@ -1405,9 +1450,13 @@ pub(crate) fn creation(core: &Core) -> Creation<'_> {
+     drop(pipelines);
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     caches.shared_by_a_creation();
++    let held = (caches.files.as_ref().zip(caches.driver.get()))
++        .and_then(|(files, header)| files.begin(&core.device, header, modules));
+     Creation {
+         core,
+         cache,
++        held,
++        abandoned: std::cell::Cell::new(false),
+         _shared: shared,
+     }
+ }
+@@ -1447,11 +1496,42 @@ unsafe fn data_size(device: &ash::Device, cache: vk::PipelineCache) -> u64 {
+     }
+ }
+ 
++impl Driver for ash::Device {
++    type Cache = vk::PipelineCache;
++
++    fn make(&self, data: &[u8]) -> Option<vk::PipelineCache> {
++        // SAFETY: the data is empty, or what `vkGetPipelineCacheData` gave, whole, as its file's
++        // length and checksum show.
++        unsafe { make_cache(self, data) }
++    }
++
++    fn size(&self, cache: vk::PipelineCache) -> u64 {
++        // SAFETY: `Files` gives caches this device made.
++        unsafe { data_size(self, cache) }
++    }
++
++    fn data(&self, cache: vk::PipelineCache) -> Option<Vec<u8>> {
++        // SAFETY: as for the size.
++        unsafe { self.get_pipeline_cache_data(cache) }.ok()
++    }
++
++    fn destroy(&self, cache: vk::PipelineCache) {
++        // SAFETY: as for the size; `Files` destroys a cache once no creation holds it.
++        unsafe { self.destroy_pipeline_cache(cache, None) };
++    }
++}
++
+ impl Caches {
+-    /// A device's caches, in `dir` where there is one, the lowerings at most `cap` bytes; its
+-    /// removal thread counts in `counters`' thread gauge.
+-    pub(crate) fn new(dir: Option<&Path>, cap: u64, counters: &Counters) -> Caches {
++    /// A device's caches, in `dir` where there is one, the lowerings at most `cap` bytes, the
++    /// driver's pipeline data in files where `files`; its removal threads count in `counters`'
++    /// thread gauge.
++    pub(crate) fn new(dir: Option<&Path>, cap: u64, files: bool, counters: &Counters) -> Caches {
++        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++        let files = files || FILES_NEXT.with(std::cell::Cell::take);
+         Caches {
++            files: (dir.filter(|_| files))
++                .map(|dir| Files::open(dir, crate::pipeline_files::CAP, counters.clone())),
++            driver: OnceLock::new(),
+             store: dir
+                 .map(|dir| Store::open(dir.to_owned(), cap, counters.clone(), Versions::BUILT)),
+             dir: dir.map(Path::to_owned),
+@@ -1515,6 +1595,12 @@ impl Caches {
+         DELAY_NEXT_SEED.with(|delay| delay.set(by));
+     }
+ 
++    /// Makes the device made next on this thread keep the driver's data in files, for a test.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn files_next() {
++        FILES_NEXT.with(|files| files.set(true));
++    }
++
+     /// Creations that have not ended, those waiting for [`Caches::creations`] among them.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fn creating(&self) -> usize {
+@@ -1551,6 +1637,15 @@ impl Caches {
+         }
+     }
+ 
++    /// The checksum of a module's words where the device's files or the trace of its creates name
++    /// pipelines by them; 0 where neither does.
++    pub(crate) fn module_checksum(&self, words: &[u32]) -> u64 {
++        match self.files.is_some() || crate::make_trace::on() {
++            true => module_checksum(words),
++            false => 0,
++        }
++    }
++
+     /// The device's blob, where it has a cache directory and the reaper has seeded the cache.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fn blob(&self) -> Option<&Path> {
+@@ -1740,6 +1835,7 @@ impl Caches {
+         let header = empty.and_then(|empty| {
+             // SAFETY: the cache is the device's.
+             let data = unsafe { device.get_pipeline_cache_data(empty) }.ok()?;
++            let _ = self.driver.set(data[..data.len().min(32)].to_vec());
+             usable_header(&data)
+         });
+         // SAFETY: the cache is the device's.
+@@ -1755,10 +1851,14 @@ impl Caches {
+         pipelines.last_write_at = None;
+         pipelines.idle_used = false;
+         pipelines.made = true;
+-        pipelines.seeding = self.dir.is_some() && header.is_some();
++        let blob = self.dir.as_ref().filter(|_| self.files.is_none());
++        pipelines.seeding = blob.is_some() && header.is_some();
+         drop(pipelines);
+         self.made.notify_all();
+-        if let (Some(dir), Some(header)) = (&self.dir, header) {
++        if let (Some(_), Some(dir), Some(header)) = (&self.files, &self.dir, header) {
++            let _ = fs::remove_file(dir.join(blob_name(&header)));
++        }
++        if let (Some(dir), Some(header)) = (blob, header) {
+             let name = blob_name(&header);
+             prune_blobs(dir, &name);
+             let path = dir.join(name);
+@@ -2028,6 +2128,9 @@ impl Caches {
+         if let Some(store) = &self.store {
+             store.join_removal();
+         }
++        if let Some(files) = &self.files {
++            files.join_removal();
++        }
+     }
+ 
+     /// At the reaper's end, a quiesce's or the device's teardown: writes the blob where the
+@@ -2133,7 +2236,7 @@ unsafe fn destroy(device: &ash::Device, caches: impl IntoIterator<Item = Arc<Pip
+ 
+ #[test]
+ fn one_idle_checkpoint_keeps_subthreshold_growth() {
+-    let c = Caches::new(None, 1000, &Counters::new());
++    let c = Caches::new(None, 1000, false, &Counters::new());
+     lock(&c.pipelines).install_seeded(vk::PipelineCache::null(), 800);
+     assert!(!c.should_write(800, 800, false, 0));
+     assert!(!c.should_write(899, 800, false, 0));
+@@ -2159,7 +2262,7 @@ fn one_idle_checkpoint_keeps_subthreshold_growth() {
+ 
+ #[test]
+ fn seeded_cache_persists_two_growth_bursts_across_idle_checkpoint() {
+-    let c = Caches::new(None, 1000, &Counters::new());
++    let c = Caches::new(None, 1000, false, &Counters::new());
+     let mib = 1024 * 1024;
+     let seed_size = 4 * mib;
+     lock(&c.pipelines).install_seeded(vk::PipelineCache::null(), seed_size);
+@@ -2222,7 +2325,7 @@ fn seeded_cache_persists_two_growth_bursts_across_idle_checkpoint() {
+ 
+ #[test]
+ fn cold_boot_initial_write_throttling_and_replacement_reset() {
+-    let c = Caches::new(None, 1000, &Counters::new());
++    let c = Caches::new(None, 1000, false, &Counters::new());
+     assert_eq!(QUIET_NANOS, 250_000_000);
+     assert_eq!(SEEDED_WRITE_GROWTH_QUARTERS, 1);
+     assert_eq!(COLD_WRITE_GROWTH_QUARTERS, 2);
+@@ -2325,7 +2428,7 @@ fn cold_boot_initial_write_throttling_and_replacement_reset() {
+ 
+ #[test]
+ fn look_in_checks_active_creations_before_timestamps_and_prioritizes_wakeups() {
+-    let c = Caches::new(None, 1000, &Counters::new());
++    let c = Caches::new(None, 1000, false, &Counters::new());
+     c.creating.store(1, SeqCst);
+     assert_eq!(c.look_in(5_000_000_000), None);
+ 
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 92158db021005b6d61a281e662bc36716cb41ae2..3a1c77a886a91a1344951df6c090334b44c7f822 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1185,6 +1185,7 @@ impl Device {
+         let caches = Caches::new(
+             options.pipeline_cache_dir.as_deref(),
+             (options.pipeline_cache_cap).unwrap_or(cache::DEFAULT_CAP),
++            std::env::var_os("M2V_PIPELINE_FILES").is_some_and(|on| on == "1"),
+             &counters,
+         );
+         // The translator's window: the device's `maxPushConstantsSize` up to 256 bytes.
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 4f34d2ed2645470d2cbb49eea004562a00a2420e..b4161f6bb2e2d534951c2d4242f0168e38d67272 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -58,6 +58,7 @@ mod own;
+ mod pass;
+ mod pass_trace;
+ mod pipeline;
++mod pipeline_files;
+ mod pixel_format_info;
+ mod places;
+ mod positions;
+diff --git a/crates/metal2vulkan-runtime/src/make_trace.rs b/crates/metal2vulkan-runtime/src/make_trace.rs
+index bb8d19621a3b37a21ffc43f750d7dcc11e351c40..f810bc0928f49309d43443a4f21fc2a30fc07731 100644
+--- a/crates/metal2vulkan-runtime/src/make_trace.rs
++++ b/crates/metal2vulkan-runtime/src/make_trace.rs
+@@ -14,15 +14,6 @@ pub(crate) fn on() -> bool {
+     *ON.get_or_init(|| std::env::var_os("M2V_TRACE_MAKES").is_some())
+ }
+ 
+-/// The checksum of a module's words, 0 where the trace is off.
+-pub(crate) fn checksum(words: &[u32]) -> u64 {
+-    if !on() {
+-        return 0;
+-    }
+-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+-    crate::cache::checksum(&bytes)
+-}
+-
+ /// Runs `make`, a driver's create of what `what` says, and says so where the trace is on.
+ pub(crate) fn traced<T, D: Display>(what: impl FnOnce() -> D, make: impl FnOnce() -> T) -> T {
+     if !on() {
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index f91d8abdf1ae7c2853bfc64e5e1c68c1e1304098..4efaa1056d6e904095938e0aee2fa8edbf11388a 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1921,25 +1921,39 @@ pub(crate) fn made_through_cache(
+     call: &'static str,
+     create: impl FnOnce(vk::PipelineCache, &mut vk::PipelineCreationFeedbackCreateInfo<'_>) -> Created,
+ ) -> Result<vk::Pipeline, Error> {
+-    let pipeline = created_through_cache(core, call, create)?;
++    made_of_modules(core, &[], call, create)
++}
++
++/// As [`made_through_cache`], naming the shader modules the pipeline is made of by their words'
++/// checksums (`Caches::module_checksum`): the driver's data of pipelines of the same modules is
++/// one file where the device keeps files (`crate::pipeline_files`).
++pub(crate) fn made_of_modules(
++    core: &Core,
++    modules: &[u64],
++    call: &'static str,
++    create: impl FnOnce(vk::PipelineCache, &mut vk::PipelineCreationFeedbackCreateInfo<'_>) -> Created,
++) -> Result<vk::Pipeline, Error> {
++    let pipeline = created_of_modules(core, modules, call, create)?;
+     core.counters.count(Metric::PipelinesCreated);
+     core.counters.rise(Gauge::Pipelines);
+     Ok(pipeline)
+ }
+ 
+-/// As [`made_through_cache`], counting only its call's time and feedback: for a graphics pipeline
++/// As [`made_of_modules`], counting only its call's time and feedback: for a graphics pipeline
+ /// library, which its caller counts as one.
+-pub(crate) fn created_through_cache(
++pub(crate) fn created_of_modules(
+     core: &Core,
++    modules: &[u64],
+     call: &'static str,
+     create: impl FnOnce(vk::PipelineCache, &mut vk::PipelineCreationFeedbackCreateInfo<'_>) -> Created,
+ ) -> Result<vk::Pipeline, Error> {
+-    let creation = cache::creation(core);
++    let creation = cache::creation_of(core, modules);
+     let cache = creation.handle();
+     // Guard the driver call alone. Keep Vulkan's creation feedback and count failed calls too.
+     let made = timed_creation(core, |feedback| {
+         crate::driver_guard::guarded(|| create(cache, feedback)).unwrap_or_else(|signal| {
+             eprintln!("metal2vulkan: the driver ended {call} with signal {signal}: the pipeline is not made");
++            creation.abandon();
+             Err((Vec::new(), vk::Result::ERROR_UNKNOWN))
+         })
+     });
+@@ -3594,10 +3608,11 @@ impl Kernel {
+                 // fixed, for the features device creation enabled.
+                 let module = unsafe { core.device.create_shader_module(&info, None) }
+                     .map_err(Error::vulkan("vkCreateShaderModule"))?;
+-                let sum = make_trace::checksum(&words);
++                let sum = core.caches.module_checksum(&words);
+                 let what = || format!("kernel {:?} modules [\"{sum:016x}\"]", self.entry);
+                 let made = make_trace::traced(what, || {
+-                    made_through_cache(core, "vkCreateComputePipelines", |cache, feedback| {
++                    let call = "vkCreateComputePipelines";
++                    made_of_modules(core, &[sum], call, |cache, feedback| {
+                         create(module, cache, vk::PipelineCreateFlags::empty(), feedback)
+                     })
+                 });
+diff --git a/crates/metal2vulkan-runtime/src/pipeline_files.rs b/crates/metal2vulkan-runtime/src/pipeline_files.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a58e638036628a8891bc3983ae31343d7843c7ff
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/pipeline_files.rs
+@@ -0,0 +1,223 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! The driver's pipeline data in small files (`M2V_PIPELINE_FILES`), in place of the device's one
++//! `VkPipelineCache` and its blob ([`crate::cache`]).
++//!
++//! The one cache holds the data of every pipeline ever made on the device, whole, in the process's
++//! memory, from the device's start: a driver keeps what it was seeded with, and names no entry of
++//! its own, so nothing old can be left out. On an Adreno it grew from 38 to 207 MB in five days of
++//! new builds, and at [`crate::cache::PIPELINE_CACHE_BOUND`] all of it goes at once.
++//!
++//! Here each creation has a `VkPipelineCache` of its own **group**: the pipelines made of the same
++//! shader modules, by the checksums of their words, with the same driver. Its file is read as the
++//! creation starts, and the cache destroyed as the creation ends, written back first where it grew.
++//! So memory holds the data of the creations that are running. The pipelines of one group, the
++//! forms of a pair of shaders for other formats, share what the driver compiled as they did in the
++//! one cache; pipelines of different modules do not.
++//!
++//! A group only says where to look. The driver finds the pipeline in the data by its own key, or
++//! compiles it, so two sets of modules under one name cost a longer file and nothing else.
++//!
++//! The files are in a [`Store`] of their own, under [`DIR`] in the cache directory: two generations,
++//! a hit in the old one moved to the young one, and the old one removed as the young one fills. So
++//! what no creation asks for any more goes, a file at a time in effect, and never everything. The
++//! store's version is fixed: the words of a module hold all a new translator changes, and a new
++//! driver has another header, which is in the name.
++//!
++//! Creations of one group at the same time share its cache, and the last to end writes it, so no
++//! creation runs through a cache whose data is read. One that begins while the last one writes reads
++//! the file from before; if both compiled, the later write stays, and the other's pipeline is
++//! compiled again in a later run. The write is on the creating thread, after a compile, which takes
++//! a hundred times as long.
++use crate::cache::{checksum, frame, hex, unframe, Store, Versions};
++use crate::counters::Counters;
++use crate::device::lock;
++use sha2::{Digest as _, Sha256};
++use std::collections::HashMap;
++use std::path::Path;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, Mutex};
++
++/// The directory of the files, under the cache directory. The host's app keeps it by this name
++/// where it clears the lowerings.
++pub(crate) const DIR: &str = "driver-pipelines";
++/// The directory of the groups, under a generation.
++const GROUPS: &str = "groups";
++/// The most bytes the files take: each half holds a generation. The largest set seen, five days of
++/// an Adreno's pipelines with every old build's among them, was 207 MB. A group written again
++/// counts again, so half is more than twice that.
++pub(crate) const CAP: u64 = 1 << 30;
++/// The most bytes of one group's data that are written: past it the group starts anew at its next
++/// creation, so that a creation never reads much more than its pipeline.
++pub(crate) const GROUP_BOUND: u64 = 8 << 20;
++
++/// The store's versions, the same for every build (the module's doc).
++const VERSIONS: Versions = Versions {
++    semantics: 1,
++    format: 1,
++};
++
++/// What a group's cache is made, read and destroyed with: the driver, or a test's stand-in.
++pub(crate) trait Driver {
++    /// A cache.
++    type Cache: Copy;
++    /// A cache started from `data`, none where the driver refuses.
++    fn make(&self, data: &[u8]) -> Option<Self::Cache>;
++    /// The bytes of `cache`'s data.
++    fn size(&self, cache: Self::Cache) -> u64;
++    /// `cache`'s data.
++    fn data(&self, cache: Self::Cache) -> Option<Vec<u8>>;
++    /// Destroys `cache`, which no creation uses.
++    fn destroy(&self, cache: Self::Cache);
++}
++
++/// A group's name: the driver's header and the modules' checksums, hashed.
++type Name = [u8; 32];
++
++/// The cache of a group while creations run through it.
++struct Open<C> {
++    /// Its number, for a group opened anew under the name after one was abandoned.
++    serial: u64,
++    cache: C,
++    /// The bytes of its data as it was made.
++    was: u64,
++    /// The creations that run through it.
++    users: usize,
++}
++
++/// The pipeline data files of a device, whose caches are `C`.
++pub(crate) struct Files<C> {
++    store: Arc<Store>,
++    open: Mutex<HashMap<Name, Open<C>>>,
++    serials: AtomicU64,
++}
++
++/// A creation's hold on its group's cache, given back with [`Files::end`].
++pub(crate) struct Held<C> {
++    name: Name,
++    serial: u64,
++    pub(crate) cache: C,
++}
++
++/// The checksum of a module's words, by which a group is named.
++pub(crate) fn module_checksum(words: &[u32]) -> u64 {
++    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
++    checksum(&bytes)
++}
++
++/// Where the group `name` is, under a generation: 256 directories, so none gets long.
++fn file(name: &Name) -> String {
++    let name = hex(name);
++    format!("{GROUPS}/{}/{name}", &name[..2])
++}
++
++impl<C: Copy> Files<C> {
++    /// The files under the cache directory `dir`.
++    pub(crate) fn open(dir: &Path, cap: u64, counters: Counters) -> Files<C> {
++        Files {
++            store: Store::open(dir.join(DIR), cap, counters, VERSIONS),
++            open: Mutex::new(HashMap::new()),
++            serials: AtomicU64::new(0),
++        }
++    }
++
++    /// The cache for a creation of `modules`, by their checksums in the order of their stages, on
++    /// the driver of `header`: the one another creation holds, else one made of the group's file,
++    /// else an empty one. None where the driver makes none.
++    pub(crate) fn begin(
++        &self,
++        driver: &impl Driver<Cache = C>,
++        header: &[u8],
++        modules: &[u64],
++    ) -> Option<Held<C>> {
++        let mut hash = Sha256::new();
++        hash.update((header.len() as u64).to_le_bytes());
++        hash.update(header);
++        for module in modules {
++            hash.update(module.to_le_bytes());
++        }
++        let name: Name = hash.finalize().into();
++        let join = |open: &mut HashMap<Name, Open<C>>| {
++            open.get_mut(&name).map(|group| {
++                group.users += 1;
++                Held {
++                    name,
++                    serial: group.serial,
++                    cache: group.cache,
++                }
++            })
++        };
++        if let Some(held) = join(&mut lock(&self.open)) {
++            return Some(held);
++        }
++        // Read outside the lock: creations of other groups go on.
++        let read = |bytes: &[u8]| unframe(bytes).and_then(|data| driver.make(data));
++        let cache = (self.store.get(&file(&name), read)).or_else(|| driver.make(&[]))?;
++        let was = driver.size(cache);
++        let mut open = lock(&self.open);
++        if let Some(held) = join(&mut open) {
++            drop(open);
++            // Another creation of the group was faster.
++            driver.destroy(cache);
++            return Some(held);
++        }
++        let serial = self.serials.fetch_add(1, Relaxed);
++        let group = Open {
++            serial,
++            cache,
++            was,
++            users: 1,
++        };
++        open.insert(name, group);
++        Some(Held {
++            name,
++            serial,
++            cache,
++        })
++    }
++
++    /// Ends a creation: the last one of its group writes the group's data where it grew, and
++    /// destroys the cache. The bytes written, 0 where nothing was; none where what grew was not
++    /// kept, or the group was abandoned.
++    pub(crate) fn end(&self, driver: &impl Driver<Cache = C>, held: Held<C>) -> Option<u64> {
++        let group = {
++            let mut open = lock(&self.open);
++            let group = (open.get_mut(&held.name)).filter(|group| group.serial == held.serial)?;
++            group.users -= 1;
++            if group.users > 0 {
++                return Some(0);
++            }
++            open.remove(&held.name)?
++        };
++        let written = match driver.size(group.cache) {
++            size if size <= group.was => Some(0),
++            size if size > GROUP_BOUND => {
++                // Not kept, and what is there goes too, so the group starts anew.
++                self.store.put(&file(&held.name), &[]);
++                None
++            }
++            _ => driver.data(group.cache).and_then(|data| {
++                let mut bytes = frame(&data).to_vec();
++                bytes.extend_from_slice(&data);
++                let kept = self.store.put(&file(&held.name), &bytes);
++                kept.then_some(bytes.len() as u64)
++            }),
++        };
++        driver.destroy(group.cache);
++        written
++    }
++
++    /// Ends a creation the driver ended with a signal: its cache may be left locked, so the group
++    /// is forgotten as it is, never read, written or destroyed, and its next creation starts from
++    /// the file.
++    pub(crate) fn abandon(&self, held: &Held<C>) {
++        let mut open = lock(&self.open);
++        if (open.get(&held.name)).is_some_and(|group| group.serial == held.serial) {
++            open.remove(&held.name);
++        }
++    }
++
++    /// Waits for the store's removal thread, at the device's teardown.
++    pub(crate) fn join_removal(&self) {
++        self.store.join_removal();
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index d3937290e232b9d0e1c5d96e4822bf5f89fdb79a..13b15817048af21ee80e90a3244f89ac34e86266 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -113,9 +113,9 @@ use crate::kernel_map::{Aliases, Amplified, Chroma, KernelKey, Memo};
+ use crate::make_trace;
+ use crate::pass::Pass;
+ use crate::pipeline::{
+-    access, created_through_cache, loaded, lower, made_through_cache, number_samplers,
+-    of_the_device, reads_input_attachments, reads_second_planes, slot_usage, texture_access,
+-    translating, AmplificationWord, FieldValue, Numbered,
++    access, created_of_modules, loaded, lower, made_of_modules, made_through_cache,
++    number_samplers, of_the_device, reads_input_attachments, reads_second_planes, slot_usage,
++    texture_access, translating, AmplificationWord, FieldValue, Numbered,
+ };
+ use crate::reaper::{Free, Job};
+ use crate::ring::CHUNK;
+@@ -1476,7 +1476,7 @@ pub(crate) struct Module {
+     /// Metal's 32, on a device that lists the stage in `requiredSubgroupSizeStages`), which its
+     /// SIMD-group operations are lowered for; `None` where it pins none.
+     pub(crate) subgroup_size: Option<u32>,
+-    /// Its words' checksum for [`make_trace`], 0 where that is off.
++    /// Its words' checksum (`Caches::module_checksum`), 0 where nothing asks for it.
+     pub(crate) checksum: u64,
+ }
+ 
+@@ -4484,7 +4484,8 @@ impl RenderCompiled {
+         };
+         let made = make_trace::traced(what, || {
+             if subset.is_empty() {
+-                return made_through_cache(core, "vkCreateGraphicsPipelines", |cache, feedback| {
++                let call = "vkCreateGraphicsPipelines";
++                return made_of_modules(core, &checksums, call, |cache, feedback| {
+                     let info = info.push_next(feedback);
+                     // SAFETY: the modules, the layout and the cache are the device's; each module
+                     // holds its constants fixed; the formats are the attachments' the translator
+@@ -4495,7 +4496,8 @@ impl RenderCompiled {
+             }
+             let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(subset);
+             let info = (info.flags(vk::PipelineCreateFlags::LIBRARY_KHR)).push_next(&mut library);
+-            created_through_cache(core, "vkCreateGraphicsPipelines", |cache, feedback| {
++            let call = "vkCreateGraphicsPipelines";
++            created_of_modules(core, &checksums, call, |cache, feedback| {
+                 let info = info.push_next(feedback);
+                 // SAFETY: as for a whole pipeline; device creation enabled graphics pipeline
+                 // libraries (`Core::pipeline_libraries`), whose subset this is.
+@@ -4578,7 +4580,7 @@ fn stage_module(
+         stage: kind,
+         flags,
+         subgroup_size: stage.required_subgroup_size,
+-        checksum: make_trace::checksum(&words),
++        checksum: core.caches.module_checksum(&words),
+     })
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/cache.rs b/crates/metal2vulkan-runtime/src/tests/cache.rs
+index 340101bb06909d2c886f5811441377519192ddb3..027396549072750999608747fae8d7e33add359b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/cache.rs
++++ b/crates/metal2vulkan-runtime/src/tests/cache.rs
+@@ -765,7 +765,7 @@ fn a_torn_file_is_a_miss_and_is_removed() {
+ #[test]
+ fn a_variant_refusal_is_read_back_in_one_lookup_of_its_file() {
+     let scratch = Scratch::new("store-refused");
+-    let caches = Caches::new(Some(&scratch.0), 1000, &Counters::new());
++    let caches = Caches::new(Some(&scratch.0), 1000, false, &Counters::new());
+     let writer = Store::open(scratch.0.clone(), 1000, Counters::new(), Versions::BUILT);
+     let store = caches.store_for_test().expect("a store");
+     let opens = || store.file_opens.load(Relaxed);
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index a0dcfff0fbf673ab1f8cc1576f4494f7020b2825..dcbad95553a93091a8650691fa00116858b2bc32 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -187,6 +187,7 @@ mod pass_counts;
+ mod patch;
+ mod payload_flags;
+ mod pipeline_creations;
++mod pipeline_files;
+ mod pipeline_libraries;
+ mod pixel_format_info;
+ mod pixel_interlock;
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 89035d946013321b8de619d87bac59e2abdf6474..52693b155ff6108c084f98f8ec4f837b48bdd516 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -95,6 +95,12 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/device.rs",
+         "memory::idle_long_bytes(std::env::var(\"M2V_IDLE_LONG_MIB\").ok().as_deref()),",
+     ),
++    // Where every device keeps the driver's pipeline data, in memory or in files: a host's choice,
++    // which names no device and chooses no rendering path.
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "std::env::var_os(\"M2V_PIPELINE_FILES\").is_some_and(|on| on == \"1\"),",
++    ),
+     // Diagnostics only: samples GPU timestamps without choosing a rendering path.
+     (
+         "metal2vulkan-runtime/src/pass_trace.rs",
+diff --git a/crates/metal2vulkan-runtime/src/tests/pipeline_files.rs b/crates/metal2vulkan-runtime/src/tests/pipeline_files.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a2eb1c0dd9ecc3456cac4d4d1ae1876bfe6155e
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/pipeline_files.rs
+@@ -0,0 +1,291 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! The driver's pipeline data in files, against a driver that keeps the names it compiled: a later
++//! run finds what an earlier one made, nothing is held between creations, creations of one group
++//! share a cache, what no run asks for goes and what each asks for stays, and a file that does not
++//! check, a group past its bound and a create the driver ended with a signal cost a compile alone.
++
++use crate::cache::{frame, unframe};
++use crate::counters::Counters;
++use crate::device::lock;
++use crate::pipeline_files::{Driver, Files, CAP, DIR, GROUP_BOUND};
++use std::collections::HashMap;
++use std::fs;
++use std::path::{Path, PathBuf};
++use std::sync::Mutex;
++
++/// A driver whose cache holds one entry of a fixed length for each pipeline compiled in it.
++#[derive(Default)]
++struct Fake {
++    caches: Mutex<HashMap<u32, Vec<u8>>>,
++    made: Mutex<u32>,
++}
++
++/// The bytes of an entry of [`Fake`]'s: the pipeline's name first.
++const ENTRY: usize = 1000;
++
++impl Fake {
++    /// Makes the pipeline `name` through `cache`: whether it was a hit.
++    fn compile(&self, cache: u32, name: u64) -> bool {
++        self.compile_of(cache, name, ENTRY)
++    }
++
++    fn compile_of(&self, cache: u32, name: u64, len: usize) -> bool {
++        let mut caches = lock(&self.caches);
++        let data = caches.get_mut(&cache).expect("a live cache");
++        if (data.chunks(ENTRY)).any(|entry| entry.starts_with(&name.to_le_bytes())) {
++            return true;
++        }
++        let at = data.len();
++        data.resize(at + len, 0);
++        data[at..at + 8].copy_from_slice(&name.to_le_bytes());
++        false
++    }
++
++    fn live(&self) -> usize {
++        lock(&self.caches).len()
++    }
++}
++
++impl Driver for Fake {
++    type Cache = u32;
++
++    fn make(&self, data: &[u8]) -> Option<u32> {
++        let mut made = lock(&self.made);
++        *made += 1;
++        lock(&self.caches).insert(*made, data.to_vec());
++        Some(*made)
++    }
++
++    fn size(&self, cache: u32) -> u64 {
++        lock(&self.caches)[&cache].len() as u64
++    }
++
++    fn data(&self, cache: u32) -> Option<Vec<u8>> {
++        lock(&self.caches).get(&cache).cloned()
++    }
++
++    fn destroy(&self, cache: u32) {
++        let gone = lock(&self.caches).remove(&cache);
++        assert!(gone.is_some(), "a cache destroyed twice");
++    }
++}
++
++struct Scratch(PathBuf);
++
++impl Scratch {
++    fn new(test: &str) -> Scratch {
++        let name = format!("m2v-rt-files-{test}-{}", std::process::id());
++        let dir = std::env::temp_dir().join(name);
++        let _ = fs::remove_dir_all(&dir);
++        Scratch(dir)
++    }
++
++    fn files(&self, cap: u64) -> Files<u32> {
++        Files::open(&self.0, cap, Counters::new())
++    }
++
++    /// The groups' files.
++    fn kept(&self) -> Vec<PathBuf> {
++        fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
++            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
++                match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
++                    true => walk(&entry.path(), found),
++                    false if entry.file_name() != "state" => found.push(entry.path()),
++                    false => {}
++                }
++            }
++        }
++        let mut found = Vec::new();
++        walk(&self.0.join(DIR), &mut found);
++        found
++    }
++}
++
++impl Drop for Scratch {
++    fn drop(&mut self) {
++        let _ = fs::remove_dir_all(&self.0);
++    }
++}
++
++const HEADER: &[u8] = &[7; 32];
++
++/// One creation of `pipeline`, of `modules`: whether it was a hit, and the bytes written.
++fn create(
++    files: &Files<u32>,
++    driver: &Fake,
++    modules: &[u64],
++    pipeline: u64,
++) -> (bool, Option<u64>) {
++    let held = files.begin(driver, HEADER, modules).expect("a cache");
++    let hit = driver.compile(held.cache, pipeline);
++    (hit, files.end(driver, held))
++}
++
++#[test]
++fn a_later_run_finds_every_pipeline_and_nothing_is_held_between() {
++    let scratch = Scratch::new("later");
++    let driver = Fake::default();
++    let files = scratch.files(CAP);
++    for pipeline in 0..50 {
++        let (hit, written) = create(&files, &driver, &[pipeline / 5, 9], pipeline);
++        assert!(!hit);
++        assert!(written.is_some_and(|bytes| bytes > 0));
++        assert_eq!(driver.live(), 0, "a cache held after its creation");
++    }
++    assert_eq!(scratch.kept().len(), 10, "a file for each pair of modules");
++    drop(files);
++    let files = scratch.files(CAP);
++    for pipeline in 0..50 {
++        let found = create(&files, &driver, &[pipeline / 5, 9], pipeline);
++        assert_eq!(found, (true, Some(0)), "a hit, which writes nothing");
++    }
++}
++
++#[test]
++fn other_modules_another_order_and_another_driver_are_groups_of_their_own() {
++    let scratch = Scratch::new("groups");
++    let driver = Fake::default();
++    let files = scratch.files(CAP);
++    assert!(!create(&files, &driver, &[1, 2], 5).0);
++    assert!(create(&files, &driver, &[1, 2], 5).0);
++    for modules in [&[2, 1][..], &[1], &[1, 2, 0], &[]] {
++        assert!(!create(&files, &driver, modules, 5).0, "{modules:?}");
++    }
++    let held = files.begin(&driver, &[8; 32], &[1, 2]).expect("a cache");
++    assert!(!driver.compile(held.cache, 5), "another driver's data");
++    files.end(&driver, held);
++}
++
++#[test]
++fn creations_of_a_group_at_once_share_a_cache_which_the_last_writes() {
++    let scratch = Scratch::new("shared");
++    let driver = Fake::default();
++    let files = scratch.files(CAP);
++    let first = files.begin(&driver, HEADER, &[1]).expect("a cache");
++    let second = files.begin(&driver, HEADER, &[1]).expect("a cache");
++    assert_eq!(driver.live(), 1);
++    assert!(!driver.compile(first.cache, 5));
++    assert!(driver.compile(second.cache, 5), "found while the first ran");
++    assert!(!driver.compile(second.cache, 6));
++    assert_eq!(files.end(&driver, second), Some(0), "the first still runs");
++    assert!(scratch.kept().is_empty());
++    assert!(files.end(&driver, first).is_some_and(|bytes| bytes > 0));
++    assert_eq!(driver.live(), 0);
++    assert!(create(&files, &driver, &[1], 5).0);
++    assert!(create(&files, &driver, &[1], 6).0);
++}
++
++#[test]
++fn threads_lose_no_cache_and_keep_what_each_group_compiled_alone() {
++    let scratch = Scratch::new("threads");
++    let driver = Fake::default();
++    let files = scratch.files(CAP);
++    std::thread::scope(|scope| {
++        for thread in 0..8u64 {
++            let (files, driver) = (&files, &driver);
++            scope.spawn(move || {
++                for pipeline in 0..200 {
++                    // Groups every thread uses, and groups of this thread's own.
++                    create(files, driver, &[pipeline % 7], pipeline);
++                    create(
++                        files,
++                        driver,
++                        &[100 + thread],
++                        1000 * thread + pipeline % 20,
++                    );
++                }
++            });
++        }
++    });
++    assert_eq!(driver.live(), 0);
++    for thread in 0..8 {
++        for pipeline in 0..20 {
++            let found = create(&files, &driver, &[100 + thread], 1000 * thread + pipeline);
++            assert_eq!(found, (true, Some(0)));
++        }
++    }
++}
++
++#[test]
++fn what_no_run_asks_for_goes_and_what_each_asks_for_stays() {
++    let scratch = Scratch::new("used");
++    let driver = Fake::default();
++    let len = (ENTRY + frame(&[]).len()) as u64;
++    // Each generation holds twenty files. Ten pipelines each build asks for, and eight that a
++    // build alone does.
++    let cap = 40 * len;
++    for build in 0..20u64 {
++        let files = scratch.files(cap);
++        for pipeline in 0..10 {
++            let (hit, _) = create(&files, &driver, &[pipeline], pipeline);
++            assert_eq!(hit, build > 0, "build {build}, pipeline {pipeline}");
++        }
++        for pipeline in 0..8 {
++            let own = 1000 * (build + 1) + pipeline;
++            assert!(!create(&files, &driver, &[own], own).0);
++        }
++        files.join_removal();
++        let kept = scratch.kept().len() as u64;
++        assert!(kept * len <= cap, "{kept} files in build {build}");
++    }
++    let files = scratch.files(cap);
++    assert!(
++        !create(&files, &driver, &[1000], 1000).0,
++        "the first build's"
++    );
++}
++
++#[test]
++fn a_file_that_does_not_check_is_a_compile_and_is_written_anew() {
++    let scratch = Scratch::new("torn");
++    let driver = Fake::default();
++    let files = scratch.files(CAP);
++    create(&files, &driver, &[1], 5);
++    let path = scratch.kept().remove(0);
++    let whole = fs::read(&path).expect("the file");
++    assert_eq!(unframe(&whole).map(<[u8]>::len), Some(ENTRY));
++    let mut flipped = whole.clone();
++    flipped[500] ^= 1;
++    for bytes in [&whole[..700], &[], &flipped] {
++        fs::write(&path, bytes).expect("written");
++        assert!(!create(&files, &driver, &[1], 5).0);
++        assert_eq!(fs::read(&path).expect("the file"), whole);
++    }
++}
++
++#[test]
++fn a_group_past_its_bound_starts_anew() {
++    let scratch = Scratch::new("bound");
++    let driver = Fake::default();
++    let files = scratch.files(CAP);
++    create(&files, &driver, &[1], 5);
++    let held = files.begin(&driver, HEADER, &[1]).expect("a cache");
++    driver.compile_of(held.cache, 6, GROUP_BOUND as usize);
++    assert_eq!(files.end(&driver, held), None, "not kept");
++    assert_eq!(driver.live(), 0);
++    assert!(!create(&files, &driver, &[1], 7).0);
++    assert!(create(&files, &driver, &[1], 7).0);
++    assert!(!create(&files, &driver, &[1], 5).0, "gone with the rest");
++}
++
++#[test]
++fn a_cache_whose_create_ended_with_a_signal_is_not_touched_again() {
++    let scratch = Scratch::new("signal");
++    let driver = Fake::default();
++    let files = scratch.files(CAP);
++    create(&files, &driver, &[1], 5);
++    let kept = scratch.kept();
++    let ended = files.begin(&driver, HEADER, &[1]).expect("a cache");
++    let beside = files.begin(&driver, HEADER, &[1]).expect("a cache");
++    driver.compile(ended.cache, 6);
++    files.abandon(&ended);
++    // The group's next creation has a cache of its own, from the file.
++    let next = files.begin(&driver, HEADER, &[1]).expect("a cache");
++    assert_ne!(next.cache, ended.cache);
++    assert!(driver.compile(next.cache, 5));
++    // The one that ran beside it ends, and touches neither.
++    assert_eq!(files.end(&driver, beside), None);
++    assert_eq!(files.end(&driver, next), Some(0));
++    assert_eq!(driver.live(), 1, "the ended one's cache alone is left");
++    assert_eq!(scratch.kept(), kept);
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/stage.rs b/crates/metal2vulkan-runtime/src/tests/stage.rs
+index 801524a82feffa1efa1feea5a5b9f088cb989d22..1850f253813c7c622a522366d96584a552be235b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/stage.rs
++++ b/crates/metal2vulkan-runtime/src/tests/stage.rs
+@@ -589,7 +589,11 @@ mod on_device {
+             );
+             let scratch = Scratch::new("stage-fill");
+             let device = on(name, physical, Some(&scratch.0), 0);
+-            if !crate::tests::keeps_a_blob(name, &device) {
++            // Asked of the header, as a device on files keeps no blob (`crate::pipeline_files`).
++            crate::tests::command::on_device::within("the seed", || {
++                device.core().caches.is_seeded()
++            });
++            if device.core().caches.header().is_none() {
+                 let refused = make(&device).err();
+                 assert!(
+                     matches!(
+diff --git a/crates/metal2vulkan-runtime/src/tests/translate.rs b/crates/metal2vulkan-runtime/src/tests/translate.rs
+index e95ae3e2d07465eaf74292d9ff8c5609121826c8..06e92ce54dc828491699fd03b86f2b069046fe8b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/translate.rs
++++ b/crates/metal2vulkan-runtime/src/tests/translate.rs
+@@ -2767,6 +2767,60 @@ attributes #1 = { convergent nounwind willreturn }
+         }
+     }
+ 
++    /// The driver's pipeline data in files (`crate::pipeline_files`), on a directory a device with
++    /// the one cache used: the blob goes, the first device compiles each kernel's pipeline and
++    /// keeps a file for it, and a device after it finds both in the driver's data and writes
++    /// nothing. Neither holds more than an empty cache once its creations ended.
++    #[test]
++    fn every_device_finds_its_pipelines_in_files() {
++        let (Some(one), Some(other)) = (
++            descriptor("a1_bool_from_float"),
++            descriptor("a1_sign_and_division"),
++        ) else {
++            return;
++        };
++        let instance = crate::tests::validation::instance(&[]);
++        let devices = devices_of_the_cfgs_kind(&instance);
++        assert!(!devices.is_empty(), "no device of this cfg's kind");
++        for (name, physical) in &devices {
++            if !keeps_creations(name, physical, |device| drop(state(name, device, &one))) {
++                continue;
++            }
++            let dir = std::env::temp_dir().join(format!("m2v-rt-in-files-{}", std::process::id()));
++            let _ = std::fs::remove_dir_all(&dir);
++            let before = on_directory(name, physical, &dir);
++            let kept = keeps_a_blob(name, &before);
++            drop((state(name, &before, &one), before));
++            within("the blob", || !kept || blobs(&files(&dir)).len() == 1);
++            let groups = |dir: &Path| {
++                let groups = |(file, ..): &(String, u64, SystemTime)| file.contains("/groups/");
++                files(dir).into_iter().filter(groups).collect::<Vec<_>>()
++            };
++            let mut first = Vec::new();
++            for round in 0..2 {
++                crate::cache::Caches::files_next();
++                let device = on_directory(name, physical, &dir);
++                let states = (state(name, &device, &one), state(name, &device, &other));
++                let metrics = device.counters().metrics();
++                let counted = (metrics.pipeline_cache_hits, metrics.pipeline_cache_misses);
++                println!("{name}: device {round}: {counted:?} hits and misses");
++                let held = device.counters().gauges().pipeline_cache_bytes;
++                assert!(held < 1024, "{name}: {held} bytes held");
++                drop((states, device));
++                assert!(blobs(&files(&dir)).is_empty(), "{name}: the blob is left");
++                if round == 0 {
++                    first = groups(&dir);
++                    assert_eq!(first.len(), 2, "{name}: a file for each kernel");
++                } else {
++                    // Lavapipe leaves the feedback's flags invalid, which counts neither.
++                    assert_eq!(counted.1, 0, "{name}: compiled again");
++                    assert_eq!(groups(&dir), first, "{name}: a file written again");
++                }
++            }
++            let _ = std::fs::remove_dir_all(&dir);
++        }
++    }
++
+     /// `scan_static` ([`scan_kernel`]) over declared threadgroup memory of the device's
+     /// `maxComputeSharedMemorySize`, whose partial-threadgroups variant the translator refuses for
+     /// its vote word: a device on a cache directory keeps the refusal with its reason (the

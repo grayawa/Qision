@@ -1,0 +1,820 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 07:42:55 +0800
+Subject: [PATCH] Clear a depth inside the pass that draws nothing on
+ Qualcomm's driver
+
+A pass of a depth or a stencil attachment and no colour that only clears it
+faults on the GPU now and then on Qualcomm's driver, while another process
+works on the GPU: a read of an unmapped address, after which the queue
+stands still until the kernel recovers it, about half a second. WebKit
+makes such a pass for each small canvas, and visionOS's picture stood still
+as Safari opened. All nine faults of six traced starts were this pass.
+
+Where the driver has the bug (DriverBug::DrawlessDepthClear), such a pass
+begins as a dynamic rendering whose load does not care, and
+vkCmdClearAttachments clears its render area inside. Its stores and
+resolves stay its own.
+
+Measured on an Adreno 840, driverVersion 0x80357000, with the repro in
+metal2vulkan-devtools beside visionOS's Home View: every form that stores
+the depth its load cleared first faulted after 2 to 214 passes, the form
+used here had no fault in 2,024. In visionOS, Safari's canvases made 8 such
+passes a start: 2 faults in the start without this change, none in the two
+with it. Not measured there: a stencil, more layers than one, and a pass
+that only resolves a depth. The new test runs both forms on every device.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../repros/drawless_depth_clear/main.c        | 150 +++++++++++++
+ crates/metal2vulkan-runtime/README.md         |  13 ++
+ crates/metal2vulkan-runtime/src/device.rs     |  22 ++
+ .../metal2vulkan-runtime/src/driver_bugs.rs   |  18 ++
+ crates/metal2vulkan-runtime/src/floor.rs      |   6 +
+ crates/metal2vulkan-runtime/src/pass.rs       |  68 +++++-
+ .../src/render_encoder.rs                     |  20 +-
+ .../src/tests/depth_clears.rs                 | 208 ++++++++++++++++++
+ .../src/tests/driver_bugs.rs                  |  38 +++-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   2 +
+ crates/metal2vulkan/tests/api_signatures.tsv  |   1 +
+ 12 files changed, 534 insertions(+), 13 deletions(-)
+ create mode 100644 crates/metal2vulkan-devtools/repros/drawless_depth_clear/main.c
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/depth_clears.rs
+
+diff --git a/crates/metal2vulkan-devtools/repros/drawless_depth_clear/main.c b/crates/metal2vulkan-devtools/repros/drawless_depth_clear/main.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e811d30058a6012520d21797b25c0d6166ca477
+--- /dev/null
++++ b/crates/metal2vulkan-devtools/repros/drawless_depth_clear/main.c
+@@ -0,0 +1,150 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//
++// floor::DriverBug::DrawlessDepthClear: a render pass that only clears the depth of a target, with no
++// colour beside it and no draw, faults now and then on Qualcomm's driver (an Adreno 840, driverVersion
++// 0x80357000) while another process works on the GPU, and the queue stands still for about half a
++// second. Alone the program shows nothing: run it beside something that renders all the time.
++//
++//   $NDK_BIN/aarch64-linux-android33-clang -O1 -o clr main.c -lvulkan
++//   clr FORM SECONDS     (the kernel log tells which form faults; the longest wait tells it here)
++//
++// Each round makes a target of 300 x 150 texels and 4 samples in a block of memory with other
++// contents, moves it home, zeroes it outside a pass and clears it by a pass. FORM is any of these
++// words together, or as-is: colour (a colour attachment beside it), attach (the load does not care,
++// and vkCmdClearAttachments clears), nopass (no pass: the clear outside it is the only one), lazy
++// (lazily allocated memory, not stored), object (a render pass object with a raster order flag and a
++// dependency on itself; noflag, nodep: without), split (the pass in a command buffer of its own),
++// nozero (no clear before it), one (one sample), notime (no time stamps), clean (the memory not
++// written before), optimal (the attachment layout, not the general one), big (1024 x 1024).
++//
++// Measured beside visionOS's Home View: as-is, object, split, nozero, one, notime, clean, optimal and
++// big each faulted first after 2 to 214 rounds; colour, attach, nopass and lazy had no fault in 1,814
++// to 3,436 rounds each.
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <vulkan/vulkan.h>
++#define V(x) do { VkResult r_ = (x); if (r_) { printf("%s: %d\n", #x, r_); fflush(stdout); exit(1); } } while (0)
++static VkPhysicalDevice P; static VkDevice D; static VkQueue Q;
++static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
++static int type_of(uint32_t bits, VkFlags want, VkFlags not) {
++    VkPhysicalDeviceMemoryProperties m; vkGetPhysicalDeviceMemoryProperties(P, &m);
++    for (uint32_t i = 0; i < m.memoryTypeCount; i++)
++        if ((bits >> i & 1) && (m.memoryTypes[i].propertyFlags & want) == want && !(m.memoryTypes[i].propertyFlags & not)) return i;
++    return -1;
++}
++static uint32_t W = 300, H = 150;
++static VkImage image(VkFormat f, int samples, VkImageUsageFlags u) {
++    VkImage i;
++    V(vkCreateImage(D, &(VkImageCreateInfo){VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f,
++        .extent = {W, H, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = samples, .usage = u}, 0, &i));
++    return i;
++}
++static VkImageView view(VkImage i, VkFormat f, VkImageAspectFlags a) {
++    VkImageView v;
++    V(vkCreateImageView(D, &(VkImageViewCreateInfo){VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = i, .viewType = VK_IMAGE_VIEW_TYPE_2D,
++        .format = f, .subresourceRange = {a, 0, 1, 0, 1}}, 0, &v));
++    return v;
++}
++static void barrier(VkCommandBuffer c, VkImage i, VkImageAspectFlags a, VkImageLayout from, VkImageLayout to) {
++    VkImageMemoryBarrier2 b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
++        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, from, to,
++        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, i, {a, 0, 1, 0, 1}};
++    vkCmdPipelineBarrier2(c, &(VkDependencyInfo){VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
++}
++int main(int n, char **v) {
++    const char *form = n > 1 ? v[1] : "as-is"; double most = n > 2 ? atof(v[2]) : 4;
++    int transfer = !strstr(form, "nozero"), pass = !strstr(form, "nopass"), colour = strstr(form, "colour") != 0;
++    int samples = strstr(form, "one") ? 1 : 4, lazy = strstr(form, "lazy") != 0, stamps = !strstr(form, "notime");
++    int dirty = !strstr(form, "clean"), split = strstr(form, "split") != 0, optimal = strstr(form, "optimal") != 0;
++    int object = strstr(form, "object") != 0, flag = object && !strstr(form, "noflag"), depends = object && !strstr(form, "nodep");
++    int attach = strstr(form, "attach") != 0; if (strstr(form, "big")) W = 1024, H = 1024;
++    VkInstance I; VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
++    V(vkCreateInstance(&(VkInstanceCreateInfo){VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app}, 0, &I));
++    uint32_t one = 1; vkEnumeratePhysicalDevices(I, &one, &P);
++    float pr = 1; VkDeviceQueueCreateInfo q = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &pr};
++    VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = 1, .synchronization2 = 1};
++    VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT order = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT, .rasterizationOrderColorAttachmentAccess = 1};
++    const char *ext = VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME;
++    if (flag) f13.pNext = &order;
++    V(vkCreateDevice(P, &(VkDeviceCreateInfo){VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f13, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q, .enabledExtensionCount = flag, .ppEnabledExtensionNames = &ext}, 0, &D));
++    VkRenderPass rp = 0;
++    if (object) {
++        VkAttachmentDescription2 ad = {VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2, .format = VK_FORMAT_D32_SFLOAT, .samples = samples, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
++            .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL};
++        VkAttachmentReference2 ref = {VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, 0, 0, VK_IMAGE_LAYOUT_GENERAL, 0};
++        VkSubpassDescription2 sub = {VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2, .flags = flag ? VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT : 0, .pDepthStencilAttachment = &ref};
++        VkSubpassDependency2 dep = {VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, 0, 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT, 0};
++        V(vkCreateRenderPass2(D, &(VkRenderPassCreateInfo2){VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2, .attachmentCount = 1, .pAttachments = &ad, .subpassCount = 1, .pSubpasses = &sub, .dependencyCount = depends, .pDependencies = &dep}, 0, &rp));
++    }
++    vkGetDeviceQueue(D, 0, 0, &Q);
++    VkCommandPool cp; V(vkCreateCommandPool(D, &(VkCommandPoolCreateInfo){VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT}, 0, &cp));
++    VkCommandBuffer c[2]; V(vkAllocateCommandBuffers(D, &(VkCommandBufferAllocateInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, 0, cp, 0, 2}, c));
++    VkFence fe; V(vkCreateFence(D, &(VkFenceCreateInfo){VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, 0, &fe));
++    VkQueryPool qp; V(vkCreateQueryPool(D, &(VkQueryPoolCreateInfo){VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 4}, 0, &qp));
++    VkImageUsageFlags moves = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
++    VkImageUsageFlags du = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | (lazy ? VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT : moves);
++    // One block both images are placed in, and a buffer over it that dirties it.
++    const VkDeviceSize block = 64 << 20;
++    VkBuffer over; V(vkCreateBuffer(D, &(VkBufferCreateInfo){VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = block, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT}, 0, &over));
++    VkImage t = image(VK_FORMAT_D32_SFLOAT, samples, du); VkMemoryRequirements r, rb; vkGetImageMemoryRequirements(D, t, &r); vkGetBufferMemoryRequirements(D, over, &rb);
++    int ty = type_of(r.memoryTypeBits & (lazy ? ~0u : rb.memoryTypeBits), lazy ? VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, lazy ? 0 : VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT);
++    if (ty < 0) { printf("%s: no memory type\n", form); return 0; }
++    vkDestroyImage(D, t, 0);
++    VkDeviceMemory m; V(vkAllocateMemory(D, &(VkMemoryAllocateInfo){VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, lazy ? r.size : block, ty}, 0, &m));
++    if (!lazy) V(vkBindBufferMemory(D, over, m, 0));
++    int rounds = 0, slow = 0; double end = now() + most, longest = 0; VkDeviceSize at = 0; unsigned seed = 1;
++    while (now() < end && slow < 2) {
++        VkImage di = image(VK_FORMAT_D32_SFLOAT, samples, du), ci = 0; VkImageView dv, cv = 0;
++        vkGetImageMemoryRequirements(D, di, &r); if (lazy || at + r.size * 2 + r.alignment * 2 + (2 << 20) > block) at = 0;
++        at = (at + r.alignment - 1) / r.alignment * r.alignment; V(vkBindImageMemory(D, di, m, lazy ? 0 : at)); at += lazy ? 0 : r.size;
++        dv = view(di, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT);
++        if (colour) {
++            ci = image(VK_FORMAT_R8G8B8A8_UNORM, samples, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | moves); vkGetImageMemoryRequirements(D, ci, &r);
++            at = (at + r.alignment - 1) / r.alignment * r.alignment; V(vkBindImageMemory(D, ci, m, at)); at += r.size; cv = view(ci, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT);
++        }
++        VkCommandBuffer x = c[0]; V(vkBeginCommandBuffer(x, &(VkCommandBufferBeginInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
++        if (dirty && !lazy) {
++            for (int k = 0; k < 16; k++) vkCmdFillBuffer(x, over, (VkDeviceSize)k << 20, 1 << 20, rand_r(&seed) * 2654435761u ^ rand_r(&seed));
++            vkCmdPipelineBarrier2(x, &(VkDependencyInfo){VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &(VkMemoryBarrier2){VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, 0,
++                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT}});
++        }
++        VkImageLayout home = optimal ? VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
++        VkImageSubresourceRange all = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}, allc = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++        if (transfer && !lazy) {
++            barrier(x, di, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++            vkCmdClearDepthStencilImage(x, di, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &(VkClearDepthStencilValue){0, 0}, 1, &all);
++            barrier(x, di, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, home);
++        } else barrier(x, di, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, home);
++        if (colour) { barrier(x, ci, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL); vkCmdClearColorImage(x, ci, VK_IMAGE_LAYOUT_GENERAL, &(VkClearColorValue){{0}}, 1, &allc);
++            barrier(x, ci, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL); }
++        int used = 1;
++        if (split) { V(vkEndCommandBuffer(x)); x = c[1]; used = 2; V(vkBeginCommandBuffer(x, &(VkCommandBufferBeginInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO})); }
++        if (stamps) { vkCmdResetQueryPool(x, qp, 0, 4); vkCmdWriteTimestamp2(x, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, qp, 0); vkCmdWriteTimestamp2(x, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qp, 1); }
++        VkFramebuffer fb = 0;
++        if (pass && object) {
++            V(vkCreateFramebuffer(D, &(VkFramebufferCreateInfo){VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = 1, .pAttachments = &dv, .width = W, .height = H, .layers = 1}, 0, &fb));
++            vkCmdBeginRenderPass2(x, &(VkRenderPassBeginInfo){VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, 0, rp, fb, {{0, 0}, {W, H}}, 1, &(VkClearValue){.depthStencil = {1, 0}}}, &(VkSubpassBeginInfo){VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO});
++            vkCmdEndRenderPass2(x, &(VkSubpassEndInfo){VK_STRUCTURE_TYPE_SUBPASS_END_INFO});
++        } else if (pass) {
++            VkRenderingAttachmentInfo da = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = home, .loadOp = attach ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = lazy ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE, .clearValue.depthStencil = {1, 0}};
++            VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = cv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
++            vkCmdBeginRendering(x, &(VkRenderingInfo){VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {W, H}}, .layerCount = 1, .colorAttachmentCount = colour, .pColorAttachments = &ca, .pDepthAttachment = &da});
++            if (attach) vkCmdClearAttachments(x, 1, &(VkClearAttachment){VK_IMAGE_ASPECT_DEPTH_BIT, 0, {.depthStencil = {1, 0}}}, 1, &(VkClearRect){{{0, 0}, {W, H}}, 0, 1});
++            vkCmdEndRendering(x);
++        }
++        if (stamps) { vkCmdWriteTimestamp2(x, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qp, 2); vkCmdWriteTimestamp2(x, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qp, 3); }
++        V(vkEndCommandBuffer(x));
++        double a = now(); VkResult s = VK_SUCCESS;
++        for (int k = 0; k < used && !s; k++) s = vkQueueSubmit(Q, 1, &(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &c[k]}, k + 1 == used ? fe : 0);
++        if (!s) s = vkWaitForFences(D, 1, &fe, 1, 5000000000ull);
++        double took = now() - a; rounds++;
++        if (took > longest) longest = took;
++        if (took > .15 || s) { slow++; printf("  %s: round %d took %.0f ms, answer %d\n", form, rounds, took * 1e3, s); fflush(stdout); }
++        if (s) break;
++        vkResetFences(D, 1, &fe); if (fb) vkDestroyFramebuffer(D, fb, 0); vkDestroyImageView(D, dv, 0); vkDestroyImage(D, di, 0); if (colour) { vkDestroyImageView(D, cv, 0); vkDestroyImage(D, ci, 0); }
++    }
++    printf("%-24s %5d rounds, %d slow, longest %.1f ms\n", form, rounds, slow, longest * 1e3); fflush(stdout); _Exit(0);
++}
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 5b2c21704f2a9d3d3341fc38b97a755f63eb75f9..d80eb7cb1614f6e4f196338b05cf425885f71af2 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -9631,6 +9631,19 @@ where the device reports it:
+ |---|---|---|
+ | `colorWriteEnable` | `VkPhysicalDeviceColorWriteEnableFeaturesEXT` | the colour writes of a content that states of a full and of an empty write mask share, set at each draw where they change |
+ 
++### Passes that only clear a depth
++
++A pass that draws nothing, has no colour attachment and clears its depth or its stencil clears by
++its rendering's load. On Qualcomm's driver from version `0x80357000` that load faults on the GPU now
++and then while another process works on the GPU, and the queue stands still for about half a second
++until the kernel recovers it (`floor::DriverBug::DrawlessDepthClear`, measured on an Adreno 840; its
++repro is `crates/metal2vulkan-devtools/repros/drawless_depth_clear/`). WebKit clears such a target
++for each small canvas it makes. There the load does not care, and `vkCmdClearAttachments` clears the
++render area inside a dynamic rendering; the stores and the resolves stay the pass's own (test
++`every_device_clears_a_depth_in_a_pass_that_draws_nothing`, which runs both forms on every device).
++Not measured there: whether a pass faults that loads its depth, draws nothing and resolves it; it is
++left as it is.
++
+ ### Fragment stores alone
+ 
+ A fragment function that stores to memory and draws nothing else runs for every fragment, as Metal
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 0039731f5bc29ffddc59273a1640e82ca86c4545..8819667a89dd5d17a20997b24b2288d449789e96 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -385,6 +385,12 @@ pub(crate) struct Core {
+     /// are all it does writes zero to a colour, its colour writes off at the draw
+     /// (`crate::render`, `stores_kept_by`).
+     pub(crate) drops_lone_stores: bool,
++    /// `DriverBug::DrawlessDepthClear` applies to this device's driver
++    /// ([`clears_depth_inside`](Self::clears_depth_inside)).
++    faults_at_depth_clears: bool,
++    /// For the device tests: every device takes the form that works around it.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) clears_depth_inside_anyway: AtomicBool,
+     /// `DriverBug::DeclaredSharedHeapCoherence` applies to this device's driver: keep full cache
+     /// maintenance for runtime-allocated Shared heaps declared via `use_heap`.
+     pub(crate) keep_declared_shared_heap_coherence: bool,
+@@ -1446,6 +1452,11 @@ impl Device {
+             drops_lone_stores: capabilities
+                 .driver_bugs
+                 .contains(&floor::DriverBug::DroppedStores),
++            faults_at_depth_clears: capabilities
++                .driver_bugs
++                .contains(&floor::DriverBug::DrawlessDepthClear),
++            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++            clears_depth_inside_anyway: AtomicBool::new(false),
+             keep_declared_shared_heap_coherence: capabilities
+                 .driver_bugs
+                 .contains(&floor::DriverBug::DeclaredSharedHeapCoherence),
+@@ -2508,6 +2519,17 @@ impl Core {
+         self.tile_image_color_read && (samples == 1 || !self.avoid_multisample_tile_read)
+     }
+ 
++    /// Whether a pass that draws nothing and has no colour clears its depth and stencil by a
++    /// command inside its rendering, not by the rendering's load
++    /// (`floor::DriverBug::DrawlessDepthClear`).
++    pub(crate) fn clears_depth_inside(&self) -> bool {
++        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++        if self.clears_depth_inside_anyway.load(Ordering::Relaxed) {
++            return true;
++        }
++        self.faults_at_depth_clears
++    }
++
+     /// Multisample draws whose tile read is unavailable need a subpass for
+     /// blends that cannot be expressed by fixed-function blending.
+     pub(crate) fn use_inputs(&self, samples: u32) -> bool {
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index c3d7762b8d5f1c0440245a5c7fc41e6a1f1c66a2..f4f76f404720fe8a42b25c0d4cf80f6b090cdac7 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -227,6 +227,24 @@ const ROWS: &[Row] = rows! {
+         versions: 0x8035_7000..,
+         repro: "crates/metal2vulkan-devtools/repros/dropped_stores/main.c",
+     },
++    // Qualcomm's driver (measured on an Adreno 840, driverVersion 0x80357000, a PICO Space Pro):
++    // a render pass that only clears a depth attachment, with no colour beside it and no draw,
++    // faults now and then while another process works on the GPU (the kernel log: a read of an
++    // unmapped address). Beside visionOS's rendering the repro's form of it first did so after 2
++    // to 214 passes in every variant: 1 and 4 samples, 300 x 150 and 1024 x 1024 texels, in dynamic
++    // rendering and by a render pass object, in the general and the attachment layout, zeroed
++    // before or not. It never did alone, in 888 to 1,813 passes each. No fault came in 1,814 to
++    // 3,436 passes each beside the same work where the pass has a colour attachment, where its load
++    // does not care and vkCmdClearAttachments clears, where vkCmdClearDepthStencilImage clears with
++    // no pass, or where its store does not care either. Not measured: a stencil, more than one
++    // layer, a pass whose only work is a depth resolve, and an earlier driver. No fixed one is
++    // known.
++    DriverBug {
++        bug: DriverBug::DrawlessDepthClear,
++        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
++        versions: 0x8035_7000..,
++        repro: "crates/metal2vulkan-devtools/repros/drawless_depth_clear/main.c",
++    },
+ };
+ 
+ /// The bugs of the rows that apply to a driver of ID `driver` at version `version` and
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 0b31ca9e9f4692bcbad28391405538e7690e7b09..6f1bc824051126e0b9877a033c74585f1e536a82 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1392,6 +1392,12 @@ pub enum DriverBug {
+     /// nothing else. RealityKit's occlusion queries mark what they see so. Such a function writes
+     /// zero to a colour of its pass, and the draw turns the colour writes off.
+     DroppedStores,
++    /// The clear a render pass of a depth or a stencil attachment and no colour begins with
++    /// (`VK_ATTACHMENT_LOAD_OP_CLEAR`) faults on the GPU now and then where nothing is drawn in the
++    /// pass and another process works on the GPU: the read of an address no memory is at, after
++    /// which the queue stands still until the kernel recovers it, about half a second, and the
++    /// submission's work is lost. Such a pass begins without its clear and clears by a command.
++    DrawlessDepthClear,
+     /// Runtime-allocated non-coherent Shared heaps declared via `use_heap` require full cache
+     /// maintenance during rapid compositing/scrolling; direct host-pointer imports keep
+     /// declaration tracking unchanged.
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index b26c71c30edac85aabe4d4fd63f03b7dc8efadc8..2e565d5c81a0ea3fdfffe23109622bd8911e6a87 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1269,6 +1269,11 @@ impl Pass {
+         (self.each_target()).any(|t| t.load == vk::AttachmentLoadOp::CLEAR)
+     }
+ 
++    /// Whether its rendering's load clears a depth or a stencil attachment beside no colour.
++    pub(crate) fn clears_depth_alone(&self) -> bool {
++        self.colors.iter().all(Option::is_none) && self.planes.is_empty() && self.clears_any()
++    }
++
+     /// Whether its rendering's load writes an attachment: one it clears or does not care for.
+     pub(crate) fn loads_write(&self) -> bool {
+         (self.each_target()).any(|t| t.load != vk::AttachmentLoadOp::LOAD)
+@@ -1336,13 +1341,13 @@ impl Pass {
+         }
+         // SAFETY: as the caller states.
+         unsafe {
+-            self.begin_dynamic(
++            let _area = self.begin_dynamic(
+                 device,
+                 command,
+                 resumed,
+                 vk::RenderingFlags::empty(),
+                 DiscardMask::EMPTY,
+-            )
++            );
+         };
+     }
+ 
+@@ -1384,17 +1389,64 @@ impl Pass {
+         }
+         // SAFETY: as the caller states.
+         unsafe {
+-            self.begin_dynamic(
++            let _area = self.begin_dynamic(
+                 device,
+                 command,
+                 false,
+                 vk::RenderingFlags::empty(),
+                 self.discard,
+-            )
++            );
+         };
+         self.discard
+     }
+ 
++    /// Begins a final drawless rendering that clears a depth or a stencil attachment beside no
++    /// colour ([`clears_depth_alone`](Self::clears_depth_alone)), without the load that faults on
++    /// some drivers (`floor::DriverBug::DrawlessDepthClear`): each aspect the load would clear is
++    /// not cared for, and cleared by a command over the whole render area. Always a dynamic
++    /// rendering, which the pass ends as such from now. The attachments of `discard` are not
++    /// stored.
++    ///
++    /// # Safety
++    ///
++    /// As [`begin`](Self::begin). The rendering must end without interruption.
++    pub(crate) unsafe fn begin_clearing_inside(
++        &mut self,
++        device: &ash::Device,
++        command: vk::CommandBuffer,
++        discard: DiscardMask,
++    ) {
++        self.objects = None;
++        let clears = [
++            (&mut self.depth, vk::ImageAspectFlags::DEPTH),
++            (&mut self.stencil, vk::ImageAspectFlags::STENCIL),
++        ]
++        .into_iter()
++        .filter_map(|(target, aspect)| {
++            let t = (target.as_mut()).filter(|t| t.load == vk::AttachmentLoadOp::CLEAR)?;
++            t.load = vk::AttachmentLoadOp::DONT_CARE;
++            Some(
++                vk::ClearAttachment::default()
++                    .aspect_mask(aspect)
++                    .clear_value(t.clear),
++            )
++        })
++        .collect::<Vec<_>>();
++        // SAFETY: as the caller states.
++        let rect = unsafe {
++            self.begin_dynamic(device, command, false, vk::RenderingFlags::empty(), discard)
++        };
++        let whole = [vk::ClearRect {
++            rect,
++            base_array_layer: 0,
++            layer_count: self.layers,
++        }];
++        // SAFETY: inside the rendering begun above, whose render area and layers the rectangle
++        // is, and whose attachments have the aspects; each clear value is a depth and stencil one
++        // (`Pass::check`).
++        unsafe { device.cmd_clear_attachments(command, &clears, &whole) };
++    }
++
+     /// Begins the pass's first rendering in `command` to execute a deferred secondary command
+     /// buffer, applying `VK_ATTACHMENT_STORE_OP_DONT_CARE` to discardable attachments only when
+     /// `final_store` is true. Returns the omitted store mask.
+@@ -1419,13 +1471,13 @@ impl Pass {
+         };
+         // SAFETY: as the caller states.
+         unsafe {
+-            self.begin_dynamic(
++            let _area = self.begin_dynamic(
+                 device,
+                 command,
+                 false,
+                 vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS,
+                 mask,
+-            )
++            );
+         };
+         mask
+     }
+@@ -1447,6 +1499,7 @@ impl Pass {
+         }
+     }
+ 
++    /// Begins the pass's rendering as a dynamic one, and says which render area it has.
+     unsafe fn begin_dynamic(
+         &self,
+         device: &ash::Device,
+@@ -1454,7 +1507,7 @@ impl Pass {
+         resumed: bool,
+         flags: vk::RenderingFlags,
+         discard: DiscardMask,
+-    ) {
++    ) -> vk::Rect2D {
+         let color_info = |(i, c): (usize, &Option<Target>)| {
+             c.as_ref().map_or_else(Default::default, |t| {
+                 let info = t.info(resumed);
+@@ -1524,6 +1577,7 @@ impl Pass {
+         // `maxFramebufferLayers` (`Pass::check`), and a depth and a stencil attachment both set are
+         // one view.
+         unsafe { device.cmd_begin_rendering(command, &info) };
++        area
+     }
+ 
+     /// Ends the pass's rendering in `command`: `vkCmdEndRendering`, or `vkCmdEndRenderPass2` of a
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index eacdacd659bef15ce042538d8bb636c48a4845da..9c4200b632016f622f76d47a67ae98478fb150c8 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -7305,9 +7305,25 @@ impl RenderCommandEncoder {
+         if self.begun {
+             return Ok(());
+         }
+-        self.ensure_pass_objects()?;
++        let inside = self.core.clears_depth_inside() && self.pass.clears_depth_alone();
++        if !inside {
++            self.ensure_pass_objects()?;
++        }
+         self.begun = true;
+-        if self.discard_allowed && !self.pass.discard.is_empty() {
++        if inside {
++            let mask = match self.discard_allowed {
++                true => self.pass.discard,
++                false => crate::pass::DiscardMask::EMPTY,
++            };
++            // SAFETY: the primary is outside any rendering and ends immediately after this.
++            unsafe {
++                self.pass
++                    .begin_clearing_inside(&self.core.device, self.command, mask)
++            };
++            if let Some(trace) = (self.building.as_mut()).and_then(|b| b.pass_trace()) {
++                trace.discard(mask);
++            }
++        } else if self.discard_allowed && !self.pass.discard.is_empty() {
+             // SAFETY: the primary is outside any rendering and ends immediately after this.
+             let mask = unsafe {
+                 self.pass
+diff --git a/crates/metal2vulkan-runtime/src/tests/depth_clears.rs b/crates/metal2vulkan-runtime/src/tests/depth_clears.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d35d2243868216b8e8d02053643fb66360ee3360
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/depth_clears.rs
+@@ -0,0 +1,208 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! A pass that clears its depth and stencil and draws nothing, with no colour attachment: in the
++//! form its rendering's load clears, and in the form a command inside the rendering does
++//! (`floor::DriverBug::DrawlessDepthClear`), which every device takes here.
++//!
++//! - Every level-0 texel of each of the pass's layers holds the clear depth and stencil: of one
++//!   sample, and of four through their resolve, from a Private texture and from a `Memoryless` one.
++//! - A pass that clears one aspect and loads the other keeps the loaded one.
++//! - A layer the pass does not render keeps its own.
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod on_device {
++    use crate::tests::command::on_device::each_device;
++    use crate::tests::draw::on_device::{run, Buffers, SIDE};
++    use crate::tests::labels::Label;
++    use crate::{
++        BlitOption, BufferLayout, CommandQueue, Device, LoadAction, MultisampleDepthResolveFilter,
++        PixelFormat, RenderPassDescriptor, StorageMode, StoreAction, Texture, TextureDescriptor,
++        TexturePlace, TextureType, TextureUsage,
++    };
++    use std::sync::atomic::Ordering;
++
++    const COMBINED: PixelFormat = PixelFormat::Depth32FloatStencil8;
++
++    fn made(
++        name: &str,
++        device: &Device,
++        (format, samples, layers): (PixelFormat, u32, u32),
++        mode: StorageMode,
++    ) -> Texture {
++        let ty = match (samples, layers) {
++            (1, 1) => TextureType::Type2D,
++            (1, _) => TextureType::Type2DArray,
++            (_, 1) => TextureType::Type2DMultisample,
++            _ => TextureType::Type2DMultisampleArray,
++        };
++        let mut d = TextureDescriptor::new(ty, format, SIDE, SIDE);
++        d.sample_count = samples;
++        d.array_length = layers;
++        d.usage = TextureUsage::RENDER_TARGET;
++        d.storage_mode = mode;
++        (device.new_texture_for_views(&d))
++            .unwrap_or_else(|error| panic!("{name}: {format:?} x{samples} x{layers}: {error}"))
++    }
++
++    /// The depth and stencil actions of a pass of `layers` layers over `texture`: each aspect's
++    /// clear value, or none to load it. No stencil attachment where the format has none.
++    fn over(
++        texture: &Texture,
++        layers: u32,
++        depth: Option<f64>,
++        stencil: Option<u32>,
++    ) -> RenderPassDescriptor {
++        let mut p = RenderPassDescriptor::default();
++        p.render_target_array_length = if layers > 1 { layers } else { 0 };
++        let load = |clears: bool| match clears {
++            true => LoadAction::Clear,
++            false => LoadAction::Load,
++        };
++        let d = &mut p.depth_attachment;
++        d.texture = Some(texture.clone());
++        d.load_action = load(depth.is_some());
++        d.clear_depth = depth.unwrap_or(0.0);
++        d.store_action = StoreAction::Store;
++        if texture.descriptor().pixel_format == COMBINED {
++            let s = &mut p.stencil_attachment;
++            s.texture = Some(texture.clone());
++            s.load_action = load(stencil.is_some());
++            s.clear_stencil = stencil.unwrap_or(0);
++            s.store_action = StoreAction::Store;
++        }
++        p
++    }
++
++    fn passed(name: &str, queue: &CommandQueue, p: &RenderPassDescriptor) {
++        let command_buffer = queue.command_buffer().expect("a command buffer");
++        (command_buffer.render_command_encoder(p))
++            .unwrap_or_else(|error| panic!("{name}: {error}"))
++            .end_encoding();
++        run(name, &command_buffer);
++    }
++
++    /// Every texel of `slice` of `texture`, of one sample: its depth's bits, or its stencil.
++    fn read(
++        name: &str,
++        (device, queue): (&Device, &CommandQueue),
++        texture: &Texture,
++        (slice, stencil): (u32, bool),
++    ) -> Vec<u32> {
++        let unit = if stencil { 1 } else { 4 };
++        let row = u64::from(SIDE) * unit;
++        let bytes = row * u64::from(SIDE);
++        let mut buffers = Buffers::new(device);
++        let out = buffers.of(device, &vec![0xee; bytes as usize]);
++        let option = match (texture.descriptor().pixel_format == COMBINED, stencil) {
++            (true, true) => BlitOption::StencilFromDepthStencil,
++            (true, false) => BlitOption::DepthFromDepthStencil,
++            (false, _) => BlitOption::None,
++        };
++        let command_buffer = queue.command_buffer().expect("a command buffer");
++        let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
++        let place = TexturePlace {
++            slice,
++            ..TexturePlace::default()
++        };
++        let layout = BufferLayout {
++            offset: 0,
++            bytes_per_row: row,
++            bytes_per_image: bytes,
++        };
++        let size = [SIDE, SIDE, 1];
++        (encoder
++            .copy_from_texture_to_buffer_with_options(texture, place, size, &out, layout, option))
++        .unwrap_or_else(|error| panic!("{name}: {error}"));
++        encoder.end_encoding();
++        run(name, &command_buffer);
++        let contents = out.contents().expect("a Shared buffer").cast::<u8>();
++        (0..(SIDE * SIDE) as usize)
++            .map(|at| {
++                // SAFETY: the buffer holds the texels the finished blit wrote.
++                unsafe {
++                    match stencil {
++                        true => u32::from(contents.add(at).read()),
++                        false => contents.add(4 * at).cast::<u32>().read_unaligned(),
++                    }
++                }
++            })
++            .collect()
++    }
++
++    #[test]
++    fn every_device_clears_a_depth_in_a_pass_that_draws_nothing() {
++        each_device(Label::DepthClears, |name, _, device| {
++            let queue = device.new_command_queue(4).expect("a queue");
++            let on = (&device, &queue);
++            for inside in [false, true] {
++                (device.core().clears_depth_inside_anyway).store(inside, Ordering::Relaxed);
++                for (format, layers) in [
++                    (PixelFormat::Depth32Float, 1),
++                    (PixelFormat::Depth32Float, 2),
++                    (COMBINED, 1),
++                    (COMBINED, 2),
++                ] {
++                    let what = format!("{name}: inside={inside} {format:?} x{layers}");
++                    let whole = |slice: u32, stencil: bool, value: u32, of: &Texture| {
++                        let got = read(&what, on, of, (slice, stencil));
++                        let want = vec![value; (SIDE * SIDE) as usize];
++                        assert_eq!(got, want, "{what}: slice {slice}, stencil: {stencil}");
++                    };
++                    let combined = format == COMBINED;
++                    // One sample, in a texture of one layer more than the pass renders.
++                    let one = made(
++                        &what,
++                        &device,
++                        (format, 1, layers + 1),
++                        StorageMode::Private,
++                    );
++                    passed(&what, &queue, &over(&one, layers + 1, Some(1.0), Some(9)));
++                    passed(&what, &queue, &over(&one, layers, Some(0.25), Some(7)));
++                    for slice in 0..layers {
++                        whole(slice, false, 0.25f32.to_bits(), &one);
++                        if combined {
++                            whole(slice, true, 7, &one);
++                        }
++                    }
++                    whole(layers, false, 1.0f32.to_bits(), &one);
++                    if combined {
++                        whole(layers, true, 9, &one);
++                        passed(&what, &queue, &over(&one, layers, None, Some(3)));
++                        whole(0, false, 0.25f32.to_bits(), &one);
++                        whole(0, true, 3, &one);
++                        passed(&what, &queue, &over(&one, layers, Some(0.5), None));
++                        whole(0, false, 0.5f32.to_bits(), &one);
++                        whole(0, true, 3, &one);
++                    }
++                    // Four samples, the depth resolved: beside a stencil its own resolve, as not
++                    // every device resolves the depth of a combined texture alone.
++                    for mode in [StorageMode::Private, StorageMode::Memoryless] {
++                        let four = made(&what, &device, (format, 4, layers), mode);
++                        let into = made(
++                            &what,
++                            &device,
++                            (format, 1, layers + 1),
++                            StorageMode::Private,
++                        );
++                        let mut p = over(&four, layers, Some(0.75), Some(5));
++                        p.depth_attachment.store_action = StoreAction::MultisampleResolve;
++                        p.depth_attachment.resolve_texture = Some(into.clone());
++                        p.depth_attachment.depth_resolve_filter =
++                            MultisampleDepthResolveFilter::Sample0;
++                        if combined {
++                            p.stencil_attachment.store_action = StoreAction::MultisampleResolve;
++                            p.stencil_attachment.resolve_texture = Some(into.clone());
++                        }
++                        passed(&what, &queue, &p);
++                        for slice in 0..layers {
++                            whole(slice, false, 0.75f32.to_bits(), &into);
++                            if combined {
++                                whole(slice, true, 5, &into);
++                            }
++                        }
++                    }
++                }
++                println!("depth clears: {name}: inside={inside}: every texel as cleared");
++            }
++        });
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 173e26e777523edf0913d8b0ff33350867aadb15..e55847d0d9e512d7b2ef29d701bd91b54faa9401 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -67,6 +67,21 @@ fn the_dropped_stores_row_applies_to_qualcomm_alone() {
+     }
+ }
+ 
++/// The row of the drawless depth clear applies to Qualcomm's driver from the version it was measured
++/// at, its range being open, and to no other driver on the same cards.
++#[test]
++fn the_drawless_depth_clear_row_applies_to_qualcomm_alone() {
++    let affected =
++        |id, version| applying_to(id, version, b"").contains(&DriverBug::DrawlessDepthClear);
++    let qualcomm = vk::DriverId::QUALCOMM_PROPRIETARY;
++    assert!(!affected(qualcomm, 0x8035_6fff));
++    assert!(affected(qualcomm, 0x8035_7000));
++    assert!(affected(qualcomm, u32::MAX));
++    for driver in (0..=64).map(vk::DriverId::from_raw) {
++        assert!(driver == qualcomm || !affected(driver, 0x8035_7000));
++    }
++}
++
+ /// Verified-clean ARM Mali r49p1 DDK `driverInfo` builds captured on MediaTek MT6991
+ /// (Mali-G925 MC11) and MediaTek MT6899 (Mali-G720 MC7).
+ const MALI_R49P1_03BET0_VERIFIED: &[&[u8]] = &[
+@@ -83,9 +98,18 @@ const AMDVLK_2025_Q2_1: u32 = (2 << 22) | 349;
+ /// `VK_MAKE_VERSION(26, 3, 2)`.
+ const MESA_26_3_2: u32 = vk::make_api_version(0, 26, 3, 2);
+ 
+-/// The open-ended rows that apply to `driver` at every version.
+-fn rows_of(driver: vk::DriverId) -> &'static [DriverBug] {
++/// The driver version Qualcomm's rows were measured at, an Adreno 840's.
++const ADRENO_840: u32 = 0x8035_7000;
++
++/// The open-ended rows that apply to `driver` at `version`: Qualcomm's from the version they were
++/// measured at, the others' at every version.
++fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
+     match driver {
++        vk::DriverId::QUALCOMM_PROPRIETARY if version >= ADRENO_840 => &[
++            DriverBug::ListedViewChannels,
++            DriverBug::DroppedStores,
++            DriverBug::DrawlessDepthClear,
++        ],
+         vk::DriverId::MESA_LLVMPIPE => &[DriverBug::BlockingSyncFdExport],
+         vk::DriverId::AMD_OPEN_SOURCE | vk::DriverId::AMD_PROPRIETARY => {
+             &[DriverBug::PipelineLibraries]
+@@ -116,6 +140,8 @@ fn each_row_applies_to_its_own_driver_alone() {
+         MESA_26_3_2,
+         MESA_26_3_2 + 1,
+         vk::make_api_version(0, 27, 0, 0),
++        ADRENO_840 - 1,
++        ADRENO_840,
+         u32::MAX,
+     ];
+     let named = [
+@@ -132,7 +158,11 @@ fn each_row_applies_to_its_own_driver_alone() {
+         {
+             let bugs = applying_to(driver, version, b"");
+             let id = driver.as_raw();
+-            assert_eq!(bugs, rows_of(driver), "driver ID {id} at {version:#x}");
++            assert_eq!(
++                bugs,
++                rows_of(driver, version),
++                "driver ID {id} at {version:#x}"
++            );
+         }
+     }
+ }
+@@ -373,7 +403,7 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+                 DriverBug::SecondaryInDynamicRendering,
+             ]
+         } else {
+-            rows_of(driver.driver_id)
++            rows_of(driver.driver_id, version)
+         };
+         assert_eq!(
+             capabilities.driver_bugs,
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 1b0d45ccad148b6f73e69e385c7be24c81e47479..557528eb575160afa122019f8ac4e3b378aae70f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -386,6 +386,7 @@ labels! {
+     DeepThreadgroupsGridWords = "deep_threadgroups_grid_words",
+     DeepThreadgroupsLiteralSizes = "deep_threadgroups_literal_sizes",
+     DefaultSamplePositions = "default_sample_positions",
++    DepthClears = "depth_clears",
+     DepthPlanes = "depth_planes",
+     DepthStencilCopy = "depth_stencil_copy",
+     DepthStencilRoute = "depth_stencil_route",
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index a09b3e7b173435ec6ef9b7fa9ffc6fae8d80954b..0fdf53835869c10a50365acb2949191a13a6479c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -51,6 +51,8 @@ mod d3d11;
+ mod d3d11_reads;
+ mod deep_threadgroups;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod depth_clears;
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod depth_planes;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod depth_stencil_copy;
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index ac1f77f4860ebb41589fc6f7202b77dee2a7efd4..a40835973ddd34ee3829b5c254fe7e5c1c8a2b93 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -9447,6 +9447,7 @@ variant	metal2vulkan-runtime::YCbCrRange::Video	Video
+ variant	metal2vulkan-runtime::floor::DriverBug::BlockingSyncFdExport	BlockingSyncFdExport
+ variant	metal2vulkan-runtime::floor::DriverBug::DeclaredSharedHeapCoherence	DeclaredSharedHeapCoherence
+ variant	metal2vulkan-runtime::floor::DriverBug::LinearPlanePitch	LinearPlanePitch
++variant	metal2vulkan-runtime::floor::DriverBug::DrawlessDepthClear	DrawlessDepthClear
+ variant	metal2vulkan-runtime::floor::DriverBug::DroppedStores	DroppedStores
+ variant	metal2vulkan-runtime::floor::DriverBug::ListedViewChannels	ListedViewChannels
+ variant	metal2vulkan-runtime::floor::DriverBug::MultisampleTileRead	MultisampleTileRead

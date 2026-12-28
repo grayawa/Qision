@@ -1,0 +1,2159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:55:11 +0800
+Subject: [PATCH] Draw each vertex amplification as a draw of its own
+
+setVertexAmplificationCount:viewMappings: was missing and a state that asks
+for more than one amplification was refused, so what visionOS draws once for
+both eyes reached one of them. The encoder now takes a count of 1 to 8 with
+its view mappings and records an amplified draw once an amplification: the
+functions read their amplification and the offsets of its mapping from the
+push bytes, and the encoder draws through the mapping's viewport where the
+vertex function writes no viewport index itself.
+The viewports and scissors of each are found once, as their state is recorded.
+
+A state's functions are compiled for such draws at the first one that is
+amplified, so a state nobody amplifies costs nothing more. The pass trace
+counts an amplified draw as many times as it draws. An amplified mesh, patch
+or indirect command buffer's draw is refused (DrawKind::VertexAmplification).
+
+The expected values of the new device tests are what Metal wrote on an M6
+for the same functions, viewports and mappings.
+
+Upstream-Status: Pending
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  19 +-
+ crates/metal2vulkan-runtime/src/encoder.rs    |   1 +
+ crates/metal2vulkan-runtime/src/error.rs      |   8 +-
+ crates/metal2vulkan-runtime/src/kernel_map.rs |  22 +-
+ crates/metal2vulkan-runtime/src/lib.rs        |   4 +-
+ crates/metal2vulkan-runtime/src/pass.rs       |   2 +-
+ crates/metal2vulkan-runtime/src/pipeline.rs   |  14 +
+ crates/metal2vulkan-runtime/src/render.rs     | 155 +++--
+ .../src/render_encoder.rs                     | 587 ++++++++++++------
+ .../src/tests/amplification.rs                | 414 ++++++++++++
+ .../src/tests/chroma_makes.rs                 |   2 +-
+ crates/metal2vulkan-runtime/src/tests/draw.rs |   5 +-
+ .../src/tests/indirect.rs                     |   2 +
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   2 +
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
+ .../src/tests/translator_fields.rs            |  12 +-
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ crates/metal2vulkan/src/lower/select.rs       |  10 +-
+ crates/metal2vulkan/tests/api_signatures.tsv  |   5 +
+ .../public_fixture_expectations_engine.tsv    |   4 +-
+ docs/CONFORMANCE-COVERAGE.md                  |   7 +-
+ docs/METAL-COVERAGE.md                        |  10 +-
+ scripts/metal-coverage/coverage.tsv           |   2 +-
+ 23 files changed, 1043 insertions(+), 247 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/amplification.rs
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 263eaa3ebb556559539b50c9b4dde1ce9cbc1e17..4d6528071320a9459a58634f9d978d5287320c76 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -6180,8 +6180,7 @@ cache is answered compile-required on both.
+     bind offset on a device whose kernels do not bind their buffers, `SlotBindOffset`; a bound
+     instance acceleration structure's `InstanceCount`; the draw's `BaseVertexInstance`; a
+     stage-in stride, `StageInStride`; a fragment function's depth clamp range, `DepthClampRange`;
+-    a vertex amplification's `AmplificationId`, `AmplificationLayerOffset` and
+-    `AmplificationViewportOffset`; the primitive ID's `VerticesPerPrimitive`,
++    the primitive ID's `VerticesPerPrimitive`,
+     `CaptureIndexAddress` and `CaptureLayout`; a flat or folded dispatch's
+     `ReplayRegionAddress`; and the others the translator pushes beside
+     the identity fields: no test yet;
+@@ -6797,7 +6796,7 @@ cache is answered compile-required on both.
+   (`DepthStencilFormats`: Vulkan's pipeline takes one format for both,
+   `VUID-VkGraphicsPipelineCreateInfo-renderPass-06589`), a `rasterSampleCount` that is not a
+   power of two from 1 to 64 (`SampleCount`: Vulkan's rasterization takes one of its sample
+-  count bits), vertex amplification, a post-tessellation vertex function's per-instance factor
++  count bits), a `maxVertexAmplificationCount` of 0, a post-tessellation vertex function's per-instance factor
+   step function or enabled factor scale (`Tessellation`;
+   a descriptor's tessellation state with any other vertex function is ignored, as Metal ignores it),
+   stages the translator synthesizes beside the functions' and a tessellation's, a specialization
+@@ -8958,6 +8957,20 @@ it and the encoder accepts up to 16 viewports and scissors; elsewhere `set_viewp
+ |---|---|---|
+ | `multiViewport` | `VkPhysicalDeviceFeatures` | several viewports and scissor rectangles (`set_viewports`, `set_scissor_rects`) |
+ 
++### Vertex amplification
++
++`set_vertex_amplification_count` (`setVertexAmplificationCount:viewMappings:`) has one form on
++every device, with no Vulkan feature of its own: each amplification of a draw is a Vulkan draw of
++its own, in Metal's order, with its number and its view mapping's offsets in the push bytes. The
++state's functions are lowered again for such draws at the first of them, once for a pass of one
++layer and once for a pass of several, and kept with the state's other contents. Vulkan's
++multiview draws view `i` into layer `i` alone, so it could not draw the two eyes a program lays
++side by side in one layer, nor mappings in another order. A viewport offset is the encoder's to
++apply where the vertex function writes no viewport index, so it needs `multiViewport` only for the
++viewports themselves. A mesh draw, a patch draw, an indirect command buffer's draw and a draw of a
++function the consumer compiled are refused under a count above 1 or an offset (`Gap::Draw` of
++`DrawKind::VertexAmplification`). Tests: `tests::amplification`, whose expected values are an M6's.
++
+ ### Viewport index
+ 
+ A vertex function's `[[viewport_array_index]]` has one form, its `ViewportIndex` output. Where the
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index c80d23a089b9f7416b0f74af0d7cc3002c3759a7..0aa8df4a0e35d41393adf0b2eb81d02041075f05 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -2592,6 +2592,7 @@ impl Parameters {
+                 | FieldValue::FetchedPlane(_)
+                 | FieldValue::RenderTargetArrayLength
+                 | FieldValue::ViewportCount
++                | FieldValue::Amplification
+                 | FieldValue::DepthRangeFold
+                 | FieldValue::IndirectRange
+                 | FieldValue::IndirectSequence
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index f1c409f5579b25207c7d7217a67e5ef9a5907129..9e9e50aacb8dd1320fd87ac4b38db713feebbdda 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -2096,7 +2096,7 @@ pub enum RenderPipelineKind {
+     /// A `rasterSampleCount` that is not a power of two from 1 to 64: Vulkan's rasterization
+     /// takes one of its sample count bits (`VkSampleCountFlagBits`).
+     SampleCount,
+-    /// Vertex amplification (`maxVertexAmplificationCount` above 1).
++    /// A `maxVertexAmplificationCount` of 0, which Metal's validation stops.
+     VertexAmplification,
+     /// A post-tessellation vertex function's tessellation state that the runtime does not build:
+     /// a per-instance factor step function (`MTLTessellationFactorStepFunctionPerInstance` or
+@@ -2284,6 +2284,12 @@ pub enum SamplePositionsKind {
+ #[non_exhaustive]
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub enum DrawKind {
++    /// Vertex amplification
++    /// ([`RenderCommandEncoder::set_vertex_amplification_count`](crate::RenderCommandEncoder::set_vertex_amplification_count)):
++    /// a count of 0 or above 8, or fewer view mappings than the count, refused where it is set;
++    /// or, under a count above 1 or an offset, a mesh, patch or indirect command buffer's draw,
++    /// or a draw of a function the consumer compiled.
++    VertexAmplification,
+     /// The triangle fill mode `Lines` (`setTriangleFillMode:`) on a device without
+     /// `fillModeNonSolid`, which a pipeline's `polygonMode` `LINE` needs.
+     FillMode,
+diff --git a/crates/metal2vulkan-runtime/src/kernel_map.rs b/crates/metal2vulkan-runtime/src/kernel_map.rs
+index 918a94665508f8b46389b2b8f4d6ee5a82c27041..7b849eee12fc43c295404ab3b09830014832cc92 100644
+--- a/crates/metal2vulkan-runtime/src/kernel_map.rs
++++ b/crates/metal2vulkan-runtime/src/kernel_map.rs
+@@ -42,9 +42,11 @@ pub(crate) const KERNEL_ENTRIES: usize = 2048;
+ /// function's, and the texture slots bound to a texture written through its storage alias
+ /// (`aliases`' first the vertex function's, its second the fragment function's)
+ /// (`RenderPipelineState::for_draws`); for either state's content for a 4:2:2 texture, where
+-/// its draws or dispatches read one ([`Chroma`]); and for a compute state's variant lowered under
++/// its draws or dispatches read one ([`Chroma`]); for a compute state's variant lowered under
+ /// `LoweringInputs::texture_rows` (`rows`), where a dispatch binds a texture held as rows of its
+-/// buffer at a slot that may take them. Each is 0 (or false) for every other content.
++/// buffer at a slot that may take them; and for a render state's content for draws of one vertex
++/// amplification each, what they are ([`Amplified`]). Each is 0 (or false) for every other
++/// content.
+ #[derive(Clone, PartialEq, Eq, Hash)]
+ pub(crate) struct KernelKey {
+     pub(crate) pipeline: PipelineKey,
+@@ -54,6 +56,7 @@ pub(crate) struct KernelKey {
+     pub(crate) arrays: u8,
+     pub(crate) chroma: Chroma,
+     pub(crate) rows: bool,
++    pub(crate) amplified: Option<Amplified>,
+     /// The runtime's ask of a kernel it lowers itself, its constant-space arguments through
+     /// uniform buffers (`Core::constant_views`, `LoweringInputs::uniform_constant_buffers`), which
+     /// the translator's key of its descriptor leaves out: false for a kernel the consumer
+@@ -74,6 +77,7 @@ impl KernelKey {
+             arrays: 0,
+             chroma: Chroma::default(),
+             rows: false,
++            amplified: None,
+             constant_views: core.constant_views
+                 && matches!(descriptor.kernel, crate::StageSource::Function(_)),
+         }
+@@ -180,6 +184,20 @@ impl Chroma {
+     }
+ }
+ 
++/// What a render state's content for vertex amplification is made for
++/// ([`RenderCommandEncoder::set_vertex_amplification_count`](crate::RenderCommandEncoder::set_vertex_amplification_count)):
++/// its functions read their amplification and its view mapping's offsets from the push bytes,
++/// which each amplification's draw holds (`LoweringInputs::amplification_draws`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub(crate) struct Amplified {
++    /// Whether the pass has more than one layer: the vertex function writes the one its
++    /// amplification renders (`AmplificationDraws::layered`).
++    pub(crate) layered: bool,
++    /// The encoder's count, which a function reads as `[[amplification_count]]`; 1 where none of
++    /// the state's reads it, so every count draws through one content.
++    pub(crate) count: u32,
++}
++
+ /// What one content compiles to.
+ #[derive(Clone)]
+ pub(crate) enum Content {
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 081434b87d843b04f1486975b6d14c930f8f3d02..ef341f39905940614cbf9fb43dc9e3ca83c9b477 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -181,8 +181,8 @@ pub use positions::SamplePosition;
+ pub use queue::CommandQueue;
+ pub use render::RenderPipelineState;
+ pub use render_encoder::{
+-    IndexBuffer, PatchIndexBuffers, RenderCommandEncoder, ScissorRect, Viewport,
+-    VisibilityResultMode,
++    IndexBuffer, PatchIndexBuffers, RenderCommandEncoder, ScissorRect,
++    VertexAmplificationViewMapping, Viewport, VisibilityResultMode,
+ };
+ pub use sampler::SamplerState;
+ pub use stage::{serve_stage, StageBreach, StageFill, StageRequest, StageSpans};
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 83d69b91db14c0d7f34c704212488635feaf43d5..91827aecdea461a830da7e2827943d938fcb681f 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -418,7 +418,7 @@ impl Default for RenderPassStencilAttachmentDescriptor {
+ /// `MTLRenderPassDescriptor`: the attachments a render command encoder renders into
+ /// ([`CommandBuffer::render_command_encoder`](crate::CommandBuffer::render_command_encoder)).
+ ///
+-/// Not built, and so not fields: a rasterization rate map, tile sizes, imageblock and threadgroup
++/// Not built, and so not fields: a rasterization rate map, imageblock and threadgroup
+ /// memory lengths and sample buffer attachments.
+ #[derive(Clone, Default)]
+ pub struct RenderPassDescriptor {
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 58ce3848b2615adaa28f391845ada6ac463ee3d9..f1f91d8d3988447a67cac16249f46323a6656f84 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1052,6 +1052,17 @@ pub(crate) fn address_word(address: u64) -> u64 {
+     address.wrapping_sub(1 << 31)
+ }
+ 
++/// A word of a draw of one vertex amplification ([`FieldValue::Amplification`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum AmplificationWord {
++    /// The amplification (`PushField::AmplificationId`).
++    Id,
++    /// Its view mapping's `renderTargetArrayIndexOffset` (`PushField::AmplificationLayerOffset`).
++    Layer,
++    /// Its view mapping's `viewportArrayIndexOffset` (`PushField::AmplificationViewportOffset`).
++    Viewport,
++}
++
+ /// What a parameter holds.
+ #[derive(Clone, Copy)]
+ pub(crate) enum FieldValue {
+@@ -1171,6 +1182,9 @@ pub(crate) enum FieldValue {
+     /// past which a vertex function's `[[viewport_array_index]]` stores `ViewportIndex` 0
+     /// (`PushField::ViewportCount`).
+     ViewportCount,
++    /// A `u32` of the draw's vertex amplification, which each amplification's draw writes
++    /// (`crate::kernel_map::Amplified`).
++    Amplification,
+     /// Two `f32`s: the near depth of the encoder's first viewport and its far depth less its
+     /// near, which a depth range twin's vertex function folds into its position
+     /// (`PushField::DepthRangeFold`, `crate::RenderPipelineState::folded`).
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index d980a48cc21e778ceb7a3fcaa248b34680fe2fa5..a0e8adf310224642d266cab66c77bf6f312db747 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -109,12 +109,12 @@ use crate::error::{
+     DrawInputCause, Error, Gap, Refusal, RenderPipelineKind, StageGap, WorkGroupLimit,
+ };
+ use crate::hazard::Access;
+-use crate::kernel_map::{Aliases, Chroma, KernelKey, Memo};
++use crate::kernel_map::{Aliases, Amplified, Chroma, KernelKey, Memo};
+ use crate::pass::Pass;
+ use crate::pipeline::{
+     access, created_through_cache, loaded, lower, made_through_cache, number_samplers,
+     of_the_device, reads_input_attachments, reads_second_planes, slot_usage, texture_access,
+-    translating, FieldValue, Numbered,
++    translating, AmplificationWord, FieldValue, Numbered,
+ };
+ use crate::reaper::{Free, Job};
+ use crate::ring::CHUNK;
+@@ -529,6 +529,11 @@ pub(crate) struct Draws {
+     /// (`RuntimeFact::StencilBitDraws`): each draw takes the draws of
+     /// [`BitDraws`](crate::depth_stencil::BitDraws), each pushing its bit there.
+     pub(crate) stencil_bit: Option<u32>,
++    /// The push offsets of a draw's amplification words, of a content for draws of one
++    /// amplification each ([`Amplified`]); none of any other.
++    pub(crate) amplification: Vec<(u32, AmplificationWord)>,
++    /// Whether a function reads the encoder's amplification count (`[[amplification_count]]`).
++    pub(crate) reads_amplification_count: bool,
+ }
+ 
+ /// The state Vulkan 1.3 lets a draw set, which every render `VkPipeline` takes as dynamic.
+@@ -654,8 +659,8 @@ pub(crate) struct RenderCompiled {
+ /// colour `i`), the buffer slots it holds to what their accesses need (bit `i` the vertex
+ /// function's slot `i`, bit `32 + i` the fragment function's), the texture slots it declares as
+ /// their bound textures' storage aliases, and the 4:2:2 textures and those held in two planes it
+-/// reads.
+-pub(crate) type MadeFor = (u8, u64, Aliases, Chroma);
++/// reads; and, for draws of one vertex amplification each, what they are.
++pub(crate) type MadeFor = (u8, u64, Aliases, Chroma, Option<Amplified>);
+ 
+ /// Metal's `maxTotalThreadgroupsPerMeshGrid` of a mesh descriptor that states 0, as an M3 Max
+ /// answers it (macOS 27.0.1, the conformance probe `mesh_pipeline_limits.m`, `plain`).
+@@ -978,6 +983,7 @@ impl Bare {
+         content: &Content,
+     ) -> Result<(Vec<Module>, Vec<Module>), Error> {
+         let mesh = content.mesh;
++        let amplifications = content.amplifications();
+         let occupancy = !core
+             .translator
+             .profile()
+@@ -1003,7 +1009,7 @@ impl Bare {
+         };
+         for &twin in twins {
+             for stage in &bare.stages {
+-                match stage_module(core, stage, (content.samples, mesh), twin) {
++                match stage_module(core, stage, (content.samples, amplifications, mesh), twin) {
+                     Ok(module) if twin => made.1.push(module),
+                     Ok(module) => made.0.push(module),
+                     Err(error) => {
+@@ -1444,7 +1450,7 @@ impl crate::Device {
+         let stages = std::iter::once(&descriptor.vertex).chain(&descriptor.fragment);
+         (self.render_pipeline_state(
+             descriptor,
+-            (0, 0, &Aliases::default(), Chroma::default(), false),
++            (0, 0, &Aliases::default(), Chroma::default(), None, false),
+             sampler_ids,
+         ))
+         .map_err(|error| error.of_stages(stages))
+@@ -1570,19 +1576,40 @@ impl crate::Device {
+     /// [`Metrics::content_lookups_at_encode`](crate::Metrics), and a content made here counts in
+     /// [`Metrics::translations_at_encode`](crate::Metrics), and one for `chroma`'s 4:2:2 textures
+     /// in [`Metrics::chroma_contents`](crate::Metrics) too, and for its textures held in two planes
+-    /// in [`Metrics::two_plane_contents`](crate::Metrics).
++    /// in [`Metrics::two_plane_contents`](crate::Metrics). With `amplified`, the content for draws
++    /// of one vertex amplification each ([`Amplified`]).
+     fn render_pipeline_state(
+         &self,
+         descriptor: &RenderPipelineDescriptor,
+-        (arrays, words, aliases, chroma, encode): (u8, u64, &Aliases, Chroma, bool),
++        (arrays, words, aliases, chroma, amplified, encode): (
++            u8,
++            u64,
++            &Aliases,
++            Chroma,
++            Option<Amplified>,
++            bool,
++        ),
+         sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+     ) -> Result<RenderPipelineState, Error> {
+         refuse(descriptor)?;
++        // Metal draws the encoder's count whatever a state's maximum is, and a state's functions
++        // for a count above 1 are its content's for such draws ([`Amplified`]): the state itself
++        // draws one amplification.
++        let single;
++        let descriptor = match descriptor.max_vertex_amplification_count {
++            1 => descriptor,
++            _ => {
++                let mut one = descriptor.clone();
++                one.max_vertex_amplification_count = 1;
++                single = one;
++                &single
++            }
++        };
+         let core = self.core();
+         if encode {
+             core.counters.count(Metric::ContentLookupsAtEncode);
+         }
+-        let made_for = (arrays, words, aliases, chroma, encode);
++        let made_for = (arrays, words, aliases, chroma, amplified, encode);
+         // A state that writes no colour takes the content of the state that writes them all, its
+         // draws turning the writes off, where that content's fragment function runs for more than
+         // its colours. Any other keeps a content of its own, whose static empty mask lets the
+@@ -1621,7 +1648,14 @@ impl crate::Device {
+     fn render_content(
+         &self,
+         descriptor: &RenderPipelineDescriptor,
+-        (arrays, words, aliases, chroma, encode): (u8, u64, &Aliases, Chroma, bool),
++        (arrays, words, aliases, chroma, amplified, encode): (
++            u8,
++            u64,
++            &Aliases,
++            Chroma,
++            Option<Amplified>,
++            bool,
++        ),
+     ) -> Result<Arc<RenderCompiled>, Error> {
+         let core = self.core();
+         let key = KernelKey {
+@@ -1632,6 +1666,7 @@ impl crate::Device {
+             arrays,
+             chroma,
+             rows: false,
++            amplified,
+             constant_views: false,
+         };
+         let compiled = match core.kernels.find_render(&key) {
+@@ -1665,12 +1700,13 @@ impl crate::Device {
+                     };
+                     // A content for a pass's 2D arrays or for its draws' bindings has no record of
+                     // its own.
+-                    let own = (arrays, words, aliases.any(), chroma.any()) == (0, 0, false, false);
++                    let own = (arrays, words, aliases.any(), chroma.any()) == (0, 0, false, false)
++                        && amplified.is_none();
+                     let record = match own {
+                         true => recorded(core, descriptor, content),
+                         false => None,
+                     };
+-                    let made_for: MadeFor = (arrays, words, aliases.clone(), chroma);
++                    let made_for: MadeFor = (arrays, words, aliases.clone(), chroma, amplified);
+                     // The lowerings a record names, or those made now, which a content of its own
+                     // keeps in its record, its no inputs form's fragment lowering with them where
+                     // it needs one ([`Bare`]).
+@@ -1871,6 +1907,7 @@ fn draws(
+     };
+     // The slot's address, rounded down to a multiple of its argument's alignment.
+     let mut aligned = Vec::new();
++    let mut reads_amplification_count = false;
+     for dependency in &pipeline.dependencies {
+         match dependency.fact {
+             RuntimeFact::AddressAlignment {
+@@ -1895,11 +1932,12 @@ fn draws(
+             // `rasterSampleCount`, the count of every pass it draws in (`renders_into`).
+             RuntimeFact::SampleCount => {}
+             // The vertex amplification count (`[[amplification_count]]`): the
+-            // `SpecKey::AmplificationCount` constant, which the state's creation sets to 1, the
+-            // count of every draw of it: the runtime makes no state whose
+-            // `maxVertexAmplificationCount` is above 1 (`RenderPipelineKind::VertexAmplification`),
+-            // and its render encoder sets no count, so each draw has Metal's default.
+-            RuntimeFact::AmplificationCount => {}
++            // `SpecKey::AmplificationCount` constant, which the content's creation sets to the
++            // count of its draws ([`Amplified::count`]), 1 for a state's own.
++            RuntimeFact::AmplificationCount => reads_amplification_count = true,
++            // Each amplification a draw of its own, which pushes its words
++            // (`FieldValue::Amplification`).
++            RuntimeFact::AmplificationDraws { .. } => {}
+             // The pulled attributes and their layouts' strides of a post-tessellation function and
+             // of a state made for indirect command buffers, which pulls every attribute: the
+             // content's own descriptor, whose projection link checked. A stride set per bind is
+@@ -1912,11 +1950,9 @@ fn draws(
+             // A vertex function's `[[render_target_array_index]]`, in its one form: the variant
+             // that writes `Layer`, which reads the pass's length from its push field
+             // (`FieldValue::RenderTargetArrayLength`). The variant that writes none renders every
+-            // index into the pass's first layer, so a draw of it in a layered pass is not
+-            // supplied.
+-            RuntimeFact::RenderTargetArrayLength {
+-                layer_dropped: false,
+-            } => {}
++            // index into the pass's first layer: the content for amplified draws in a pass of one
++            // layer ([`Amplified::layered`]) and no other, so a draw of it is in no layered pass.
++            RuntimeFact::RenderTargetArrayLength { .. } => {}
+             // A vertex function's `[[viewport_array_index]]`, which stores `ViewportIndex` 0 at or
+             // past the encoder's viewport count, read from its push field
+             // (`FieldValue::ViewportCount`).
+@@ -2017,6 +2053,7 @@ fn draws(
+     let mut push_len = 0;
+     let mut blocks = [None; TABLES];
+     let mut stencil_bit = None;
++    let mut amplification = Vec::new();
+     for placement in &translated.push {
+         let at = table(placement.stage)?;
+         if let Some((offset, size)) = placement.push_range {
+@@ -2162,6 +2199,22 @@ fn draws(
+                 // The encoder's viewport count, below which the vertex or mesh function's index
+                 // selects its viewport.
+                 PushField::ViewportCount if at == VERTEX || at == MESH => FieldValue::ViewportCount,
++                // The words of a draw of one amplification, which its functions read past the
++                // buffer addresses alone and so never from a parameter block.
++                PushField::AmplificationId
++                | PushField::AmplificationLayerOffset
++                | PushField::AmplificationViewportOffset => {
++                    let (DrawPlace::Push(pushed), false) = (offset, mesh) else {
++                        return Err(draw_input(DrawInputCause::PushField));
++                    };
++                    let word = match placed.field {
++                        PushField::AmplificationId => AmplificationWord::Id,
++                        PushField::AmplificationLayerOffset => AmplificationWord::Layer,
++                        _ => AmplificationWord::Viewport,
++                    };
++                    amplification.push((pushed, word));
++                    FieldValue::Amplification
++                }
+                 // The viewport's depth range, which a depth range twin's vertex function folds
+                 // into its position.
+                 PushField::DepthRangeFold if at == VERTEX => FieldValue::DepthRangeFold,
+@@ -2294,6 +2347,8 @@ fn draws(
+             .iter()
+             .any(|d| d.fact == RuntimeFact::BaseVertexInstance),
+         stencil_bit,
++        amplification,
++        reads_amplification_count,
+     };
+     Ok((draws, (numbered, constexprs)))
+ }
+@@ -2373,7 +2428,7 @@ fn vertex_textures(sets: &[DescriptorSetLayout]) -> bool {
+ fn refuse(d: &RenderPipelineDescriptor) -> Result<(), Error> {
+     let kind = if !(d.raster_sample_count.is_power_of_two() && d.raster_sample_count <= 64) {
+         RenderPipelineKind::SampleCount
+-    } else if d.max_vertex_amplification_count != 1 {
++    } else if d.max_vertex_amplification_count == 0 {
+         RenderPipelineKind::VertexAmplification
+     } else {
+         return Ok(());
+@@ -2615,17 +2670,23 @@ fn lower_stages(
+ /// object of the own inputs form (`VariantKey::input_attachments`, `crate::render_pass`), and
+ /// else not, for the no inputs form ([`Bare`]); on a device with coherent tile-image reads
+ /// (`Core::tile_reads`), the content's fragment function reading the colours it
+-/// fetches in place through their tile images (`VariantKey::tile_image_attachments`).
++/// fetches in place through their tile images (`VariantKey::tile_image_attachments`); and for draws
++/// of one vertex amplification each, its functions reading theirs from the push bytes
++/// (`VariantKey::amplification_draws`).
+ fn lowered_content(
+     core: &Core,
+     descriptor: &RenderPipelineDescriptor,
+-    (arrays, words, aliases, chroma): &MadeFor,
++    (arrays, words, aliases, chroma, amplified): &MadeFor,
+     (fold, inputs): (bool, bool),
+     budget: &Budget,
+ ) -> Result<(RenderPipelineDescriptor, Lowerings), Error> {
+     let entries = &core.entries;
+     let mut variant = VariantKey::new();
+     variant.depth_range_fold = fold;
++    // The encoder draws an amplification through the viewport its mapping names, so a vertex
++    // function writes no viewport index it does not write itself.
++    variant.amplification_draws =
++        amplified.map(|a| metal2vulkan::pipeline::AmplificationDraws::new(a.layered, false));
+     variant.input_attachments = inputs && core.use_inputs(descriptor.raster_sample_count);
+     variant.tile_image_attachments = core.tile_reads(descriptor.raster_sample_count);
+     let mut keys = translating(core, TranslatorCall::Render, || {
+@@ -2760,6 +2821,14 @@ fn requires_ordered_input(pipeline: &RenderPipeline) -> bool {
+         .contains(&metal2vulkan::device::VkFeature::RasterizationOrderColorAttachmentAccess)
+ }
+ 
++impl Content {
++    /// The vertex amplification count its functions read ([`Amplified::count`]), 1 for a content
++    /// of no amplified draws.
++    fn amplifications(&self) -> u32 {
++        self.made_for.4.map_or(1, |amplified| amplified.count)
++    }
++}
++
+ /// Whether `error` is the translator refusing a `bare` (no-inputs) lowering because the fragment
+ /// shader requires in-place input attachments (an `RGB10A8_2P_XR10` alpha-plane framebuffer fetch
+ /// without `VK_EXT_attachment_feedback_loop_layout`, or a shader-emulated extended-range blend
+@@ -2957,7 +3026,7 @@ impl RenderCompiled {
+             class: PrimitiveTopologyClass::Unspecified,
+             indirect: d.support_indirect_command_buffers,
+             writes_plainly: false,
+-            made_for: (0, 0, Aliases::default(), Chroma::default()),
++            made_for: (0, 0, Aliases::default(), Chroma::default(), None),
+             // A mesh state lowers no function apart from its compile, so a fragment function of
+             // its AIR is taken to read it.
+             reads_position_depth: match &d.fragment {
+@@ -3032,6 +3101,7 @@ impl RenderCompiled {
+             return Err(draw_input(DrawInputCause::DescriptorSet));
+         }
+         let samples = content.samples;
++        let amplifications = content.amplifications();
+         let mut stages = Vec::new();
+         let mut notes: Vec<_> = constexpr_notes(translator.profile(), &constexprs).collect();
+         // Where a stage declares `SpecKey::TexelBufferWords`, whether one reaches a texture buffer
+@@ -3043,7 +3113,7 @@ impl RenderCompiled {
+                     handles = Some(handles.unwrap_or(false) | h);
+                 }
+             }
+-            match stage_module(core, stage, (samples, mesh), false) {
++            match stage_module(core, stage, (samples, amplifications, mesh), false) {
+                 Ok(module) => stages.push(module),
+                 Err(error) => {
+                     release(core, &stages);
+@@ -3058,7 +3128,7 @@ impl RenderCompiled {
+                 core.counters.count(Metric::WordContents);
+                 let mut twin = Vec::new();
+                 for stage in &pipeline.stages {
+-                    match stage_module(core, stage, (samples, mesh), true) {
++                    match stage_module(core, stage, (samples, amplifications, mesh), true) {
+                         Ok(module) => twin.push(module),
+                         Err(error) => {
+                             release(core, &stages);
+@@ -4095,7 +4165,8 @@ impl RenderCompiled {
+ }
+ 
+ /// The module of `stage`, its specialization constants fixed at the content's values: the
+-/// descriptor's raster `samples`, `SpecKey::TexelBufferWords` true for the words twin
++/// descriptor's raster `samples`, the `amplifications` of its draws' count ([`Amplified::count`]),
++/// `SpecKey::TexelBufferWords` true for the words twin
+ /// (`words`), and a mesh state's object and mesh workgroups (`mesh`): each that many threads in
+ /// one row (`ObjectLocalSize` and `ObjectFlatLocalSize`, `LocalSize` and `FlatLocalSize`), the
+ /// object function's grid read from its region (`ObjectMultiRegion` 1) and the mesh function's
+@@ -4109,7 +4180,7 @@ impl RenderCompiled {
+ fn stage_module(
+     core: &Core,
+     stage: &metal2vulkan::pipeline::StageModule,
+-    (samples, mesh): (u32, Option<MeshThreads>),
++    (samples, amplifications, mesh): (u32, u32, Option<MeshThreads>),
+     words: bool,
+ ) -> Result<Module, Error> {
+     let [object, threads] = mesh.map_or([0; 2], |mesh| mesh.workgroups);
+@@ -4117,7 +4188,7 @@ fn stage_module(
+     for constant in &stage.specialization.constants {
+         let value: u32 = match (constant.key, constant.size) {
+             (SpecKey::SampleCount, 4) => samples,
+-            (SpecKey::AmplificationCount, 4) => 1,
++            (SpecKey::AmplificationCount, 4) => amplifications,
+             (SpecKey::TexelBufferWords { .. }, 4) => u32::from(words),
+             (SpecKey::ObjectLocalSize(Axis::X) | SpecKey::ObjectFlatLocalSize, 4) if object > 0 => {
+                 object
+@@ -4229,7 +4300,14 @@ impl RenderPipelineState {
+                 let numbered = (&self.inner.compiled.numbered, &self.inner.numbered.ids);
+                 let state = device.render_pipeline_state(
+                     &descriptor,
+-                    (arrays, 0, &Aliases::default(), Chroma::default(), true),
++                    (
++                        arrays,
++                        0,
++                        &Aliases::default(),
++                        Chroma::default(),
++                        None,
++                        true,
++                    ),
+                     |samplers| match samplers == numbered.0.as_slice() {
+                         true => Ok(numbered.1.clone()),
+                         false => Err(refused()),
+@@ -4361,7 +4439,8 @@ impl RenderPipelineState {
+     /// each of those texture slots declared as its texture's storage alias and converted there
+     /// (`LoweringInputs::storage_images`), as Metal stores and reads the texture's format; and with its reads of the 4:2:2 textures `chroma` reaches decoded
+     /// (`LoweringInputs::chroma_pairs`, `LoweringInputs::chroma_handles`), and of those held in two
+-    /// planes (`LoweringInputs::two_plane_slots`, `LoweringInputs::two_plane_handles`). A content
++    /// planes (`LoweringInputs::two_plane_slots`, `LoweringInputs::two_plane_handles`); and, where
++    /// `amplified`, for draws of one vertex amplification each ([`Amplified`]). A content
+     /// of its own, which this state keeps among the last two it took (`taken`), taking it again
+     /// with no key of the descriptor and no lookup; else the device's map of contents holds it as
+     /// any content, and the calling thread makes it where the device holds none. Its samplers are
+@@ -4373,7 +4452,7 @@ impl RenderPipelineState {
+     pub(crate) fn for_draws(
+         &self,
+         device: &crate::Device,
+-        (words, aliases, chroma): (u64, &Aliases, Chroma),
++        (words, aliases, chroma, amplified): (u64, &Aliases, Chroma, Option<Amplified>),
+     ) -> Result<RenderPipelineState, Error> {
+         let numbered = (&self.inner.compiled.numbered, &self.inner.numbered.ids);
+         let arrays = self.inner.compiled.draws.arrays;
+@@ -4383,7 +4462,9 @@ impl RenderPipelineState {
+             return Ok(self.clone());
+         };
+         let found = lock(&self.inner.taken).find(|taken| match taken {
+-            Taken::Draws((a, w, al, c)) => (*a, *w, *c) == (arrays, words, chroma) && al == aliases,
++            Taken::Draws((a, w, al, c, am)) => {
++                (*a, *w, *c, *am) == (arrays, words, chroma, amplified) && al == aliases
++            }
+             Taken::Pass(..) => false,
+         });
+         if let Some(state) = found {
+@@ -4391,7 +4472,7 @@ impl RenderPipelineState {
+         }
+         let state = device.render_pipeline_state(
+             descriptor,
+-            (arrays, words, aliases, chroma, true),
++            (arrays, words, aliases, chroma, amplified, true),
+             |samplers| match samplers == numbered.0.as_slice() {
+                 true => Ok(numbered.1.clone()),
+                 false => Err(crate::pipeline::gap(
+@@ -4399,7 +4480,7 @@ impl RenderPipelineState {
+                 )),
+             },
+         )?;
+-        let taken = Taken::Draws((arrays, words, aliases.clone(), chroma));
++        let taken = Taken::Draws((arrays, words, aliases.clone(), chroma, amplified));
+         let (state, _gone) = lock(&self.inner.taken).keep(taken, state);
+         Ok(state)
+     }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 8c049315d62cae508bde6581d281b3e180f7379f..f62bd382a08de2b1c997ee75dd84a2986789c56f 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -152,7 +152,7 @@ use crate::function_table::VisibleFunctionTable;
+ use crate::hazard::Access;
+ use crate::indirect::{IndirectCommandBuffer, UNCHECKED_BOUNDS};
+ use crate::kept::{Handle, Lent, Uncounted};
+-use crate::kernel_map::{Aliases, Chroma};
++use crate::kernel_map::{Aliases, Amplified, Chroma};
+ use crate::memory::BlockId;
+ use crate::mesh_draw::{self, Launch, MeshCall, MeshGrid};
+ use crate::over::{self, Reached};
+@@ -160,7 +160,7 @@ use crate::pass::{
+     layout_barrier, ops, resolving, LoadAction, Pass, RenderPassDescriptor, StandIn, StoreAction,
+     Target, VisibilityResultType, YCbCrTarget,
+ };
+-use crate::pipeline::{address_word, FieldValue, PUSH_STAGES};
++use crate::pipeline::{address_word, AmplificationWord, FieldValue, PUSH_STAGES};
+ use crate::record::{memory_barrier, Reach};
+ use crate::render::{
+     BindingStride, DrawBinding, DrawPlace, Draws, OffsetLayout, OffsetUse, Raster,
+@@ -278,6 +278,70 @@ struct PatchReads<'a> {
+ /// `maxViewports` holds on every device with `multiViewport` (Floor).
+ const MAX_VIEWPORTS: usize = 16;
+ 
++/// The most vertex amplifications an encoder draws each vertex by: Metal's most on any GPU family
++/// (`supportsVertexAmplificationCount:`).
++pub(crate) const MAX_AMPLIFICATIONS: usize = 8;
++
++/// `MTLVertexAmplificationViewMapping`: what one amplification adds to the indices its vertices
++/// are drawn at ([`RenderCommandEncoder::set_vertex_amplification_count`]).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
++pub struct VertexAmplificationViewMapping {
++    /// `viewportArrayIndexOffset`.
++    pub viewport_array_index_offset: u32,
++    /// `renderTargetArrayIndexOffset`.
++    pub render_target_array_index_offset: u32,
++}
++
++/// The encoder's vertex amplification: how often it draws each primitive, and each time's view
++/// mapping; Metal's default is one with no offsets.
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct Amplification {
++    count: u32,
++    mappings: [VertexAmplificationViewMapping; MAX_AMPLIFICATIONS],
++}
++
++impl Amplification {
++    /// The mappings of its count.
++    fn mapped(&self) -> &[VertexAmplificationViewMapping] {
++        &self.mappings[..self.count as usize]
++    }
++
++    /// Whether a mapping offsets the viewport.
++    fn offsets_viewport(&self) -> bool {
++        (self.mapped().iter()).any(|m| m.viewport_array_index_offset != 0)
++    }
++
++    /// Whether its draws differ from one draw of a state's own functions: several, or one at an
++    /// offset.
++    fn any(&self) -> bool {
++        self.count > 1 || self.mappings[0] != VertexAmplificationViewMapping::default()
++    }
++
++    /// Writes amplification `at`'s words into the push bytes `push` at `places`
++    /// (`Draws::amplification`).
++    fn write(&self, at: u32, places: &[(u32, AmplificationWord)], push: &mut [u8]) {
++        let mapping = self.mappings[at as usize];
++        for &(offset, word) in places {
++            let word = match word {
++                AmplificationWord::Id => at,
++                AmplificationWord::Layer => mapping.render_target_array_index_offset,
++                AmplificationWord::Viewport => mapping.viewport_array_index_offset,
++            };
++            let offset = offset as usize;
++            push[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
++        }
++    }
++}
++
++/// As many viewports and scissors as a draw takes, those past the encoder's count empty
++/// ([`RenderCommandEncoder::find_regions`]), for one vertex amplification.
++#[derive(Clone, Default)]
++struct Region {
++    amplification: u32,
++    viewports: [vk::Viewport; MAX_VIEWPORTS],
++    scissors: [vk::Rect2D; MAX_VIEWPORTS],
++}
++
+ /// The dynamic state a draw records before it: the viewport and scissor, the cull mode, the
+ /// front face, the depth test, the stencil references, the blend constants, the depth bias, the
+ /// stencil test and the pass's sample locations, where it sets its own. Two setters mark their
+@@ -1113,6 +1177,9 @@ pub struct RenderCommandEncoder {
+     /// The 4:2:2 textures `pipeline`'s content decodes, as [`RenderPipelineState::for_draws`]
+     /// takes them; none where it is `base`.
+     chroma: Chroma,
++    /// The vertex amplification `pipeline`'s content draws, as
++    /// [`RenderPipelineState::for_draws`] takes it; none where it is `base`.
++    amplified: Option<Amplified>,
+     /// Whether `pipeline` is a depth range twin's state ([`RenderPipelineState::folded`]).
+     folded: bool,
+     /// The tessellation factor buffer and its offset, borrowed likewise.
+@@ -1142,8 +1209,15 @@ pub struct RenderCommandEncoder {
+     viewport_count: u32,
+     /// Metal's scissor rectangles cut to Metal's render area (`Pass::area`), per axis
+     /// `[first, end)`, the first `scissor_count` of them set.
+-    scissors: [[[u32; 2]; 2]; MAX_VIEWPORTS],
++    scissors: Box<[[[u32; 2]; 2]; MAX_VIEWPORTS]>,
+     scissor_count: u32,
++    /// What a draw through the viewports and scissors records of them, found as their state is
++    /// recorded: once for each vertex amplification.
++    regions: Vec<Region>,
++    /// The vertex amplification set last (`set_vertex_amplification_count`).
++    amplification: Amplification,
++    /// The last draw drew several regions: the next records the first one's again.
++    region_left: bool,
+     cull_mode: CullMode,
+     winding: Winding,
+     /// The front and back stencil references, saturated to 8 bits.
+@@ -1303,6 +1377,7 @@ impl CommandBuffer {
+                     words: 0,
+                     aliases: Aliases::default(),
+                     chroma: Chroma::default(),
++                    amplified: None,
+                     folded: false,
+                     factors: None,
+                     patch_indices: [0; 2],
+@@ -1320,8 +1395,14 @@ impl CommandBuffer {
+                         zfar: 1.0,
+                     }; MAX_VIEWPORTS],
+                     viewport_count: 1,
+-                    scissors: [[[0, width], [0, height]]; MAX_VIEWPORTS],
++                    scissors: Box::new([[[0, width], [0, height]]; MAX_VIEWPORTS]),
+                     scissor_count: 1,
++                    regions: Vec::new(),
++                    amplification: Amplification {
++                        count: 1,
++                        mappings: Default::default(),
++                    },
++                    region_left: false,
+                     cull_mode: CullMode::None,
+                     winding: Winding::Clockwise,
+                     stencil_reference: [0; 2],
+@@ -1992,7 +2073,13 @@ impl RenderCommandEncoder {
+         self.words = 0;
+         self.aliases = Aliases::default();
+         self.chroma = Chroma::default();
++        self.amplified = None;
+         self.folded = false;
++        // Whether the vertex function selects its viewport decides which one an amplification's
++        // offset draws it through.
++        if self.amplification.offsets_viewport() {
++            self.dirty |= VIEWPORT;
++        }
+         self.route_draws();
+         self.changed();
+     }
+@@ -2015,7 +2102,7 @@ impl RenderCommandEncoder {
+         let Some(compiled) = self.base.as_ref().map(|state| &state.inner.compiled) else {
+             return (None, false);
+         };
+-        let selects = compiled.draws.selects_viewport;
++        let selects = compiled.draws.selects_viewport || self.amplification.offsets_viewport();
+         let past = match selects {
+             true => self.depths.any,
+             false => self.depths.first,
+@@ -2149,18 +2236,41 @@ impl RenderCommandEncoder {
+             }
+         }
+         let words = words & lowers;
+-        if (words, &aliases, chroma, self.fold)
+-            == (self.words, &self.aliases, self.chroma, self.folded)
++        let amplified = match self.amplification.any() {
++            false => None,
++            true if base.lowers_every_stage() && !executes && !draws.patches => Some(Amplified {
++                layered: self.pass.layers > 1,
++                count: match draws.reads_amplification_count {
++                    true => self.amplification.count,
++                    false => 1,
++                },
++            }),
++            // Its functions read no amplification from the push bytes (a mesh state's, a
++            // function's the consumer compiled), or draws of them take their own push bytes.
++            true => {
++                return Err(Error::Unsupported(Gap::Draw {
++                    kind: DrawKind::VertexAmplification,
++                }));
++            }
++        };
++        if (words, &aliases, chroma, amplified, self.fold)
++            == (
++                self.words,
++                &self.aliases,
++                self.chroma,
++                self.amplified,
++                self.folded,
++            )
+         {
+             return Ok(());
+         }
+-        let drawn = match (words, aliases.any(), chroma.any()) {
+-            (0, false, false) => base,
++        let drawn = match (words, aliases.any(), chroma.any(), amplified) {
++            (0, false, false, None) => base,
+             _ => {
+                 let device = &(self.building.as_deref())
+                     .expect("an encoder holds its command buffer's recording until it ends")
+                     .device;
+-                let made = base.for_draws(device, (words, &aliases, chroma))?;
++                let made = base.for_draws(device, (words, &aliases, chroma, amplified))?;
+                 // SAFETY: the encoder holds the borrow, and it ends before its command buffer
+                 // commits.
+                 unsafe { self.building().lend_render_pipeline(&made) }
+@@ -2178,6 +2288,7 @@ impl RenderCommandEncoder {
+         self.words = words;
+         self.aliases = aliases;
+         self.chroma = chroma;
++        self.amplified = amplified;
+         self.folded = self.fold;
+         self.push_filled = false;
+         Ok(())
+@@ -2896,6 +3007,54 @@ impl RenderCommandEncoder {
+         }
+     }
+ 
++    /// `setVertexAmplificationCount:viewMappings:`: each later draw draws each of its primitives
++    /// `count` times, amplification after amplification, as Metal renders them; Metal's default is
++    /// once. A function reads the amplification as `[[amplification_id]]` and the count as
++    /// `[[amplification_count]]`. Each amplification adds its view mapping's offsets to the
++    /// viewport and the render target slice its primitives reach: those its vertex function
++    /// writes, 0 where it writes none; the first at or past the viewports set and the pass's
++    /// layers. `None` maps every amplification to no offset, as Metal's `nil` does. The count
++    /// holds until the next call, across pipeline states, whatever their
++    /// `maxVertexAmplificationCount`.
++    ///
++    /// Each amplification is a draw of its own, not a view of Vulkan's multiview: the layers and
++    /// viewports Metal's mappings may name in any order need no view mask, and both eyes of a
++    /// program that draws them side by side into one layer take the same path.
++    ///
++    /// Err: [`Gap::Draw`] of [`DrawKind::VertexAmplification`] for a count of 0 or above 8, or
++    /// for fewer mappings than the count, the encoder's amplification unchanged. A draw answers
++    /// it too under a count above 1 or an offset: a mesh, patch or indirect command buffer's
++    /// draw, or one of a function the consumer compiled.
++    pub fn set_vertex_amplification_count(
++        &mut self,
++        count: u32,
++        view_mappings: Option<&[VertexAmplificationViewMapping]>,
++    ) -> Result<(), Error> {
++        let used = count as usize;
++        let given = view_mappings.is_none_or(|mappings| mappings.len() >= used);
++        if !(1..=MAX_AMPLIFICATIONS).contains(&used) || !given {
++            return Err(Error::Unsupported(Gap::Draw {
++                kind: DrawKind::VertexAmplification,
++            }));
++        }
++        let mut set = Amplification {
++            count,
++            mappings: Default::default(),
++        };
++        if let Some(mappings) = view_mappings {
++            set.mappings[..used].copy_from_slice(&mappings[..used]);
++        }
++        if set == self.amplification {
++            self.building().count(Metric::RepeatedStateSets);
++            return Ok(());
++        }
++        self.amplification = set;
++        self.dirty |= VIEWPORT;
++        self.route_draws();
++        self.changed();
++        Ok(())
++    }
++
+     /// The first `count` viewports are set: each later draw records them, and one whose vertex
+     /// function writes `[[viewport_array_index]]` pushes the count.
+     fn viewports_set(&mut self, count: usize) {
+@@ -3335,7 +3494,7 @@ impl RenderCommandEncoder {
+                 kind: DrawKind::Viewports,
+             }));
+         }
+-        let mut cut = self.scissors;
++        let mut cut = *self.scissors;
+         for (at, rect) in cut.iter_mut().zip(rects) {
+             *at = self.cut(*rect);
+         }
+@@ -3343,7 +3502,7 @@ impl RenderCommandEncoder {
+         if self.scissor_count as usize == count && cut[..count] == self.scissors[..count] {
+             self.building().count(Metric::RepeatedStateSets);
+         }
+-        self.scissors = cut;
++        *self.scissors = cut;
+         self.scissor_count = count as u32;
+         self.dirty |= VIEWPORT;
+         Ok(())
+@@ -3628,7 +3787,10 @@ impl RenderCommandEncoder {
+ 
+     /// A conservative mask of cells covered by any of the draw's scissors.
+     fn scissor_cells(&self) -> u32 {
+-        scissor_cells(self.pass.area, self.drawn_over(self.viewport_count as usize))
++        scissor_cells(
++            self.pass.area,
++            self.drawn_over(self.viewport_count as usize),
++        )
+     }
+ 
+     /// The pass writes memory outside its draws, a copy of a texture over a buffer or of a
+@@ -5750,6 +5912,10 @@ impl RenderCommandEncoder {
+                     }
+                 }
+             }
++            let places = (self.pipeline.as_ref())
++                .map_or(&[][..], |state| &state.inner.compiled.draws.amplification);
++            let mut pushed = self.regions[0].amplification;
++            self.amplification.write(pushed, places, &mut self.push);
+             building.push_draw(core, command, &self.push);
+             if let Some(trace) = building.pass_trace() {
+                 let state = self.pipeline.as_ref();
+@@ -5760,7 +5926,9 @@ impl RenderCommandEncoder {
+                     Call::Commands { sequences, .. } => (u64::from(sequences), None),
+                     Call::Patches { .. } | Call::Indirect { .. } | Call::Mesh(..) => (1, None),
+                 };
+-                let vertices = vertices.map(|v| v * instances);
++                let amplifications = u64::from(self.amplification.count);
++                let draws = draws * amplifications;
++                let vertices = vertices.map(|v| v * instances * amplifications);
+                 let name = state.map_or("?", |state| state.traced_name());
+                 trace.draw(name, draws, vertices);
+             }
+@@ -5769,6 +5937,10 @@ impl RenderCommandEncoder {
+             let bit_draws = bits
+                 .as_ref()
+                 .map_or(&[][..], |(_, bit_draws)| bit_draws.draws());
++            // A draw that rasterizes nothing runs once an amplification, wherever it would lie.
++            let regions = &self.regions[..];
++            let unseen = hidden || discards;
++            self.region_left = regions.len() > 1 && !unseen;
+             for at in 0..bit_draws.len().max(1) {
+                 if let (Some(draw), Some((offset, _))) = (bit_draws.get(at), &bits) {
+                     record_tests(device, command, draw.tests, self.recorded, (true, true));
+@@ -5792,158 +5964,178 @@ impl RenderCommandEncoder {
+                 if at > 0 && at == counted {
+                     self.results.draw(device, command);
+                 }
+-                match (call, index) {
+-                    (
+-                        Call::Indexed {
+-                            index_count,
+-                            base_vertex,
+-                            ..
+-                        },
+-                        Some((_, buffer, offset, ty)),
+-                    ) => {
+-                        device.cmd_bind_index_buffer(command, buffer, offset, ty);
+-                        device.cmd_draw_indexed(
++                // Each vertex amplification through its own viewports and scissors. (Metal draws
++                // every bit of an amplification before the next: the order shows only where two
++                // amplifications cover the same pixels of a draw by bits.)
++                for (part_of_draw, region) in regions.iter().enumerate() {
++                    let of = region.amplification;
++                    if of != pushed {
++                        pushed = of;
++                        self.amplification.write(of, places, &mut self.push);
++                        building.push_draw(core, command, &self.push);
++                    }
++                    if regions.len() > 1 && !unseen && (part_of_draw > 0 || at > 0) {
++                        let count = self.viewport_count as usize;
++                        device.cmd_set_viewport_with_count(command, &region.viewports[..count]);
++                        device.cmd_set_scissor_with_count(command, &region.scissors[..count]);
++                    }
++                    match (call, index) {
++                        (
++                            Call::Indexed {
++                                index_count,
++                                base_vertex,
++                                ..
++                            },
++                            Some((_, buffer, offset, ty)),
++                        ) => {
++                            device.cmd_bind_index_buffer(command, buffer, offset, ty);
++                            device.cmd_draw_indexed(
++                                command,
++                                index_count,
++                                instance_count,
++                                0,
++                                base_vertex,
++                                base_instance,
++                            );
++                        }
++                        (
++                            Call::Direct {
++                                vertex_start,
++                                vertex_count,
++                            },
++                            _,
++                        ) => device.cmd_draw(
+                             command,
+-                            index_count,
++                            vertex_count,
+                             instance_count,
+-                            0,
+-                            base_vertex,
+-                            base_instance,
+-                        );
+-                    }
+-                    (
+-                        Call::Direct {
+                             vertex_start,
+-                            vertex_count,
+-                        },
+-                        _,
+-                    ) => device.cmd_draw(
+-                        command,
+-                        vertex_count,
+-                        instance_count,
+-                        vertex_start,
+-                        base_instance,
+-                    ),
+-                    (
+-                        Call::Patches {
+-                            patch_start,
++                            base_instance,
++                        ),
++                        (
++                            Call::Patches {
++                                patch_start,
++                                patch_count,
++                                ..
++                            },
++                            _,
++                        ) => device.cmd_draw(
++                            command,
+                             patch_count,
+-                            ..
+-                        },
+-                        _,
+-                    ) => device.cmd_draw(
+-                        command,
+-                        patch_count,
+-                        instance_count,
+-                        patch_start,
+-                        base_instance,
+-                    ),
+-                    (
+-                        Call::Indirect {
+-                            arguments, offset, ..
+-                        },
+-                        index,
+-                    ) => {
+-                        let (reached, at) = arguments.device_range();
+-                        let stride = indirect_bytes(index.is_some()) as u32;
+-                        match index {
+-                            Some((_, buffer, index_offset, ty)) => {
+-                                device.cmd_bind_index_buffer(command, buffer, index_offset, ty);
+-                                device.cmd_draw_indexed_indirect(
++                            instance_count,
++                            patch_start,
++                            base_instance,
++                        ),
++                        (
++                            Call::Indirect {
++                                arguments, offset, ..
++                            },
++                            index,
++                        ) => {
++                            let (reached, at) = arguments.device_range();
++                            let stride = indirect_bytes(index.is_some()) as u32;
++                            match index {
++                                Some((_, buffer, index_offset, ty)) => {
++                                    device.cmd_bind_index_buffer(command, buffer, index_offset, ty);
++                                    device.cmd_draw_indexed_indirect(
++                                        command,
++                                        reached,
++                                        at + offset,
++                                        1,
++                                        stride,
++                                    );
++                                }
++                                None => device.cmd_draw_indirect(
+                                     command,
+                                     reached,
+                                     at + offset,
+                                     1,
+                                     stride,
+-                                );
+-                            }
+-                            None => {
+-                                device.cmd_draw_indirect(command, reached, at + offset, 1, stride)
++                                ),
+                             }
+                         }
+-                    }
+-                    (
+-                        Call::Commands {
+-                            buffer,
+-                            first,
+-                            sequences,
+-                            counts,
+-                            ..
+-                        },
+-                        _,
+-                    ) => {
+-                        if let (Some(indirect), Some((shapes, _, preprocess))) =
+-                            (&core.indirect, &execution)
+-                        {
+-                            // One execution of each part and kind, in order, each part's first
+-                            // command pushed at the base field before every execution but the
+-                            // first, whose push is the draw's own (an execution leaves the push
+-                            // bytes undefined). Over a range a buffer holds, each part runs as many
+-                            // as its count says. An execution of two kinds runs each command as a
+-                            // part, through each kind's layout, of which only the command's own
+-                            // kind draws.
+-                            let layout = buffer.layout();
+-                            let info = crate::dgc::PipelineInfo::new(pipeline);
+-                            let base = shapes.base as usize;
+-                            let mut own = true;
+-                            for (part, from) in
+-                                (0..sequences).step_by(shapes.part as usize).enumerate()
++                        (
++                            Call::Commands {
++                                buffer,
++                                first,
++                                sequences,
++                                counts,
++                                ..
++                            },
++                            _,
++                        ) => {
++                            if let (Some(indirect), Some((shapes, _, preprocess))) =
++                                (&core.indirect, &execution)
+                             {
+-                                let count = (sequences - from).min(shapes.part);
+-                                let counted = match counts {
+-                                    0 => 0,
+-                                    counts => counts + 4 * part as u64,
+-                                };
+-                                let stream =
+-                                    buffer.records().memory.address + layout.command(first + from);
+-                                let size = u64::from(count) * u64::from(layout.stride());
+-                                let region = *preprocess + shapes.part_stride() * part as u64;
+-                                for (kind, shape, offset) in shapes.each() {
+-                                    if !own {
+-                                        let command_index = first + from;
+-                                        self.push[base..base + 4]
+-                                            .copy_from_slice(&command_index.to_le_bytes());
+-                                        device.cmd_push_constants(
+-                                            command,
+-                                            core.layout,
+-                                            PUSH_STAGES,
+-                                            0,
+-                                            &self.push,
++                                // One execution of each part and kind, in order, each part's first
++                                // command pushed at the base field before every execution but the
++                                // first, whose push is the draw's own (an execution leaves the push
++                                // bytes undefined). Over a range a buffer holds, each part runs as many
++                                // as its count says. An execution of two kinds runs each command as a
++                                // part, through each kind's layout, of which only the command's own
++                                // kind draws.
++                                let layout = buffer.layout();
++                                let info = crate::dgc::PipelineInfo::new(pipeline);
++                                let base = shapes.base as usize;
++                                let mut own = part_of_draw == 0;
++                                for (part, from) in
++                                    (0..sequences).step_by(shapes.part as usize).enumerate()
++                                {
++                                    let count = (sequences - from).min(shapes.part);
++                                    let counted = match counts {
++                                        0 => 0,
++                                        counts => counts + 4 * part as u64,
++                                    };
++                                    let stream = buffer.records().memory.address
++                                        + layout.command(first + from);
++                                    let size = u64::from(count) * u64::from(layout.stride());
++                                    let region = *preprocess + shapes.part_stride() * part as u64;
++                                    for (kind, shape, offset) in shapes.each() {
++                                        if !own {
++                                            let command_index = first + from;
++                                            self.push[base..base + 4]
++                                                .copy_from_slice(&command_index.to_le_bytes());
++                                            device.cmd_push_constants(
++                                                command,
++                                                core.layout,
++                                                PUSH_STAGES,
++                                                0,
++                                                &self.push,
++                                            );
++                                        }
++                                        own = false;
++                                        let generated = crate::dgc::CommandsInfo::new(
++                                            &info,
++                                            (shape.layout.handle(), kind.stages()),
++                                            (stream, size),
++                                            (region + offset, shape.preprocess_size()),
++                                            (count, counted),
+                                         );
++                                        (indirect.dgc.execute)(command, vk::FALSE, &generated);
+                                     }
+-                                    own = false;
+-                                    let generated = crate::dgc::CommandsInfo::new(
+-                                        &info,
+-                                        (shape.layout.handle(), kind.stages()),
+-                                        (stream, size),
+-                                        (region + offset, shape.preprocess_size()),
+-                                        (count, counted),
+-                                    );
+-                                    (indirect.dgc.execute)(command, vk::FALSE, &generated);
+                                 }
+                             }
+                         }
+-                    }
+-                    (Call::Mesh(drawn, _), _) => {
+-                        let tasks = (core.mesh.as_ref()).expect(
+-                            "a mesh state is made only on a device that enabled VK_EXT_mesh_shader",
+-                        );
+-                        match (drawn.launch, pieces) {
+-                            (Launch::Direct([x, y, z]), _) => {
+-                                tasks.cmd_draw_mesh_tasks(command, x, y, z)
++                        (Call::Mesh(drawn, _), _) => {
++                            let tasks = (core.mesh.as_ref()).expect(
++                                "a mesh state is made only on a device that enabled VK_EXT_mesh_shader",
++                            );
++                            match (drawn.launch, pieces) {
++                                (Launch::Direct([x, y, z]), _) => {
++                                    tasks.cmd_draw_mesh_tasks(command, x, y, z)
++                                }
++                                (Launch::Pieces { pieces: count, .. }, Some(placed)) => tasks
++                                    .cmd_draw_mesh_tasks_indirect(
++                                        command,
++                                        placed.buffer,
++                                        placed.offset,
++                                        count,
++                                        mesh_draw::RECORD,
++                                    ),
++                                (Launch::Pieces { .. }, None) => {}
+                             }
+-                            (Launch::Pieces { pieces: count, .. }, Some(placed)) => tasks
+-                                .cmd_draw_mesh_tasks_indirect(
+-                                    command,
+-                                    placed.buffer,
+-                                    placed.offset,
+-                                    count,
+-                                    mesh_draw::RECORD,
+-                                ),
+-                            (Launch::Pieces { .. }, None) => {}
+                         }
++                        (Call::Indexed { .. }, None) => {}
+                     }
+-                    (Call::Indexed { .. }, None) => {}
+                 }
+                 // Where a mode's query counts the first draw by bits alone, it ends after it, and
+                 // the mode's next draw begins the next.
+@@ -6802,33 +6994,24 @@ impl RenderCommandEncoder {
+         primitives: Option<(vk::PrimitiveTopology, bool)>,
+         hidden: bool,
+     ) {
++        let dirty = std::mem::take(&mut self.dirty);
++        let region_left = std::mem::take(&mut self.region_left);
++        if dirty & VIEWPORT != 0 {
++            self.find_regions();
++        }
+         let device = &self.core.device;
+         let command = self.command;
+-        let dirty = self.dirty;
+-        self.dirty = 0;
+         // SAFETY: the command buffer records; each state is dynamic in every render pipeline.
+         unsafe {
+             // As many scissors as viewports, as Vulkan's with-count states require.
+             let count = self.viewport_count as usize;
+-            if dirty & VIEWPORT != 0 {
+-                let mut viewports = [vk::Viewport::default(); MAX_VIEWPORTS];
+-                for (at, viewport) in viewports.iter_mut().zip(&self.viewports[..count]) {
+-                    *at = vk_viewport(viewport);
+-                    // The depth range twin's vertex function folds the range into its position.
+-                    if self.folded {
+-                        (at.min_depth, at.max_depth) = (0.0, 1.0);
+-                    }
+-                }
+-                device.cmd_set_viewport_with_count(command, &viewports[..count]);
++            if dirty & VIEWPORT != 0 || region_left {
++                device.cmd_set_viewport_with_count(command, &self.regions[0].viewports[..count]);
+             }
+-            if dirty & VIEWPORT != 0 || hidden != self.hidden {
+-                let mut scissors = [vk::Rect2D::default(); MAX_VIEWPORTS];
+-                if !hidden {
+-                    for (at, scissor) in scissors[..count].iter_mut().enumerate() {
+-                        *scissor = rect(self.drawn_through(at));
+-                    }
+-                }
+-                device.cmd_set_scissor_with_count(command, &scissors[..count]);
++            if dirty & VIEWPORT != 0 || region_left || hidden != self.hidden {
++                let none = Region::default();
++                let region = if hidden { &none } else { &self.regions[0] };
++                device.cmd_set_scissor_with_count(command, &region.scissors[..count]);
+                 self.hidden = hidden;
+             }
+             if dirty & CULL != 0 {
+@@ -6894,16 +7077,59 @@ impl RenderCommandEncoder {
+         }
+     }
+ 
+-    /// The pixels a draw covers through viewport `at`, per axis `[first, end)`: its scissor
+-    /// rectangle (the one rectangle where one is set, and none past those set where several are)
+-    /// cut to the pixels the viewport covers.
+-    fn drawn_through(&self, at: usize) -> [[u32; 2]; 2] {
+-        let pixels = viewport_pixels(&self.viewports[at], self.pass.area);
+-        let scissor = match (self.scissor_count, self.scissors.get(at)) {
++    /// Find what a draw records of the viewports and scissors set, amplification after
++    /// amplification. One whose mapping offsets the viewport draws a vertex function that selects
++    /// none through the one it names.
++    fn find_regions(&mut self) {
++        let count = self.viewport_count as usize;
++        let mut regions = std::mem::take(&mut self.regions);
++        regions.clear();
++        let selects =
++            (self.base.as_ref()).is_some_and(|state| state.inner.compiled.draws.selects_viewport);
++        let region = |amplification: usize, first: usize| {
++            let mut region = Region {
++                amplification: amplification as u32,
++                ..Region::default()
++            };
++            for at in 0..count {
++                let from = if at == 0 { first } else { at };
++                let v = &self.viewports[from];
++                let viewport = &mut region.viewports[at];
++                *viewport = vk_viewport(v);
++                region.scissors[at] = rect(self.drawn_through(from));
++                // The depth range twin's vertex function folds the range into its position.
++                if self.folded {
++                    (viewport.min_depth, viewport.max_depth) = (0.0, 1.0);
++                }
++            }
++            region
++        };
++        for (at, mapping) in self.amplification.mapped().iter().enumerate() {
++            // The first viewport for an offset at or past the count.
++            let first = match mapping.viewport_array_index_offset as usize {
++                offset if offset < count && !selects => offset,
++                _ => 0,
++            };
++            regions.push(region(at, first));
++        }
++        self.regions = regions;
++    }
++
++    /// Scissor rectangle `at` (the one rectangle where one is set, and none past those set where
++    /// several are), in the coordinates the encoder takes.
++    fn scissor_of(&self, at: usize) -> [[u32; 2]; 2] {
++        match (self.scissor_count, self.scissors.get(at)) {
+             (1, _) => self.scissors[0],
+             (count, Some(scissor)) if at < count as usize => *scissor,
+             _ => [[0, 0], [0, 0]],
+-        };
++        }
++    }
++
++    /// The pixels a draw covers through viewport `at`, per axis `[first, end)`: its scissor
++    /// rectangle cut to the pixels the viewport covers.
++    fn drawn_through(&self, at: usize) -> [[u32; 2]; 2] {
++        let scissor = self.scissor_of(at);
++        let pixels = viewport_pixels(&self.viewports[at], self.pass.area);
+         [0, 1].map(|axis| {
+             let first = scissor[axis][0].max(pixels[axis][0]);
+             let end = scissor[axis][1].min(pixels[axis][1]);
+@@ -6912,12 +7138,15 @@ impl RenderCommandEncoder {
+     }
+ 
+     /// The pixels a draw of `draws` covers, per axis `[first, end)`: those through viewport 0, or
+-    /// through every viewport set where its vertex function selects one, their bounds.
++    /// through every viewport set where its vertex function or its amplification selects one, their
++    /// bounds.
+     fn drawn(&self, draws: &Draws) -> [[u32; 2]; 2] {
+-        self.drawn_over(match draws.selects_viewport {
+-            true => self.viewport_count as usize,
+-            false => 1,
+-        })
++        self.drawn_over(
++            match draws.selects_viewport || self.amplification.offsets_viewport() {
++                true => self.viewport_count as usize,
++                false => 1,
++            },
++        )
+     }
+ 
+     /// The bounds of the pixels a draw covers through the first `used` viewports, per axis
+@@ -8240,6 +8469,8 @@ fn fill_push(
+             // A direct draw is every command's: the whole range, and command 0.
+             FieldValue::IndirectRange => bytes[at..at + 8].copy_from_slice(&whole.to_le_bytes()),
+             FieldValue::IndirectSequence | FieldValue::IndirectBase => bytes[at..at + 4].fill(0),
++            // Each amplification's draw writes its own (`Amplification::write`).
++            FieldValue::Amplification => {}
+             // A mesh draw's region and group counts, which it writes after (`mesh_push`).
+             FieldValue::DispatchRegion | FieldValue::GroupCounts => {}
+             // A render content has none of these (`crate::render`): no stage-in region, and its
+diff --git a/crates/metal2vulkan-runtime/src/tests/amplification.rs b/crates/metal2vulkan-runtime/src/tests/amplification.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..573fae6baff67aa7a4aa423ca10c64c4768259f9
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/amplification.rs
+@@ -0,0 +1,414 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Vertex amplification: what each viewport and each layer of a pass holds after draws whose
++//! amplifications the encoder's view mappings send there, by functions that read their
++//! amplification, its count and the indices it renders, that choose their own viewport or slice
++//! and that choose none; and the counts and draws refused. Each expected
++//! value is what plain Metal wrote for the same functions, viewports and mappings (a Metal probe
++//! on an M6 under macOS 27.2).
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod on_device {
++    use crate::tests::command::on_device::each_device;
++    use crate::tests::draw::on_device::{floats, library, pass, run, state, Buffers};
++    use crate::tests::labels::Label;
++    use crate::{
++        ClearColor, Device, DrawKind, Error, Gap, IndexBuffer, IndexType, PixelFormat,
++        PrimitiveType, Region, ScissorRect, StorageMode, Texture, TextureDescriptor, TextureType,
++        TextureUsage, VertexAmplificationViewMapping, Viewport,
++    };
++    use metal2vulkan::library::Library;
++    use metal2vulkan::metal::PrimitiveTopologyClass;
++    use metal2vulkan::pipeline::{
++        ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
++    };
++    use metal2vulkan_devtools::engine_dir;
++
++    /// The side of a viewport: two lie beside each other.
++    const SIDE: u32 = 16;
++
++    fn descriptor(
++        library: &Library,
++        [vertex, fragment]: [&str; 2],
++        format: PixelFormat,
++    ) -> RenderPipelineDescriptor {
++        let function = |name| {
++            StageSource::Function(FunctionDescriptor::new(
++                library.function(name).expect("the function"),
++            ))
++        };
++        let mut d = RenderPipelineDescriptor::new(function(vertex));
++        d.fragment = Some(function(fragment));
++        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
++        d.input_primitive_topology = PrimitiveTopologyClass::Triangle;
++        d.max_vertex_amplification_count = 2;
++        d
++    }
++
++    fn target(device: &Device, format: PixelFormat, [w, h, layers]: [u32; 3]) -> Texture {
++        let ty = match layers {
++            1 => TextureType::Type2D,
++            _ => TextureType::Type2DArray,
++        };
++        let mut d = TextureDescriptor::new(ty, format, w, h);
++        d.array_length = layers;
++        d.usage = TextureUsage::RENDER_TARGET;
++        d.storage_mode = StorageMode::Shared;
++        device.new_texture_for_views(&d).expect("a target")
++    }
++
++    /// The 32-bit words of the `[x, y, w, h]` texels of `layer`, each `words` of them.
++    fn texels(t: &Texture, [x, y, w, h]: [u32; 4], layer: u32, words: usize) -> Vec<u32> {
++        let row = w as usize * words * 4;
++        let mut bytes = vec![0; row * h as usize];
++        let region = Region {
++            origin: [x, y, 0],
++            size: [w, h, 1],
++        };
++        let size = bytes.len() as u64;
++        (t.get_bytes(&mut bytes, row as u64, size, region, 0, layer)).expect("get_bytes");
++        (bytes.chunks_exact(4))
++            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
++            .collect()
++    }
++
++    fn viewport([x, y, width, height]: [f64; 4]) -> Viewport {
++        Viewport {
++            origin_x: x,
++            origin_y: y,
++            width,
++            height,
++            znear: 0.0,
++            zfar: 1.0,
++        }
++    }
++
++    fn mapping([viewport, layer]: [u32; 2]) -> VertexAmplificationViewMapping {
++        VertexAmplificationViewMapping {
++            viewport_array_index_offset: viewport,
++            render_target_array_index_offset: layer,
++        }
++    }
++
++    /// How a case's draw is recorded.
++    #[derive(Clone, Copy, Debug)]
++    enum By {
++        Direct,
++        Indexed,
++        Indirect,
++    }
++
++    const CLEAR: u32 = 99;
++    const PLAIN: [&str; 2] = ["rt6_amplified_vertex", "rt6_amplified_fragment"];
++    const SLICE: [&str; 2] = ["rt6_amplified_vertex", "rt6_amplified_slice_fragment"];
++    const OWN: [&str; 2] = [
++        "rt6_amplified_layered_vertex",
++        "rt6_amplified_layered_fragment",
++    ];
++
++    /// The functions, the pass's layers, the count, each amplification's viewport and slice
++    /// offset (none for `nil`), the instances, the slices the vertex function reads, and what each
++    /// layer's left and right half hold.
++    #[allow(clippy::type_complexity)]
++    const CASES: &[(
++        &str,
++        [&str; 2],
++        u32,
++        u32,
++        Option<[[u32; 2]; 2]>,
++        u32,
++        u32,
++        &[[u32; 2]],
++    )] = &[
++        (
++            "a viewport each",
++            PLAIN,
++            1,
++            2,
++            Some([[0, 0], [1, 0]]),
++            1,
++            0,
++            &[[0x100, 0x101]],
++        ),
++        (
++            "swapped",
++            PLAIN,
++            1,
++            2,
++            Some([[1, 0], [0, 0]]),
++            2,
++            0,
++            &[[0x201, 0x200]],
++        ),
++        (
++            "past the viewports",
++            PLAIN,
++            1,
++            2,
++            Some([[1, 0], [5, 0]]),
++            1,
++            0,
++            &[[0x101, 0x100]],
++        ),
++        ("no mappings", PLAIN, 1, 2, None, 1, 0, &[[0x101, CLEAR]]),
++        (
++            "one at an offset",
++            PLAIN,
++            1,
++            1,
++            Some([[1, 0], [0, 0]]),
++            1,
++            0,
++            &[[CLEAR, 0x100]],
++        ),
++        (
++            "a layer each",
++            SLICE,
++            2,
++            2,
++            Some([[0, 0], [0, 1]]),
++            1,
++            0,
++            &[[0x100, CLEAR], [0x111, CLEAR]],
++        ),
++        (
++            "both",
++            SLICE,
++            2,
++            2,
++            Some([[0, 1], [1, 0]]),
++            1,
++            0,
++            &[[CLEAR, 0x110], [0x101, CLEAR]],
++        ),
++        (
++            "past the layers",
++            SLICE,
++            2,
++            2,
++            Some([[0, 1], [1, 6]]),
++            1,
++            0,
++            &[[CLEAR, 0x116], [0x101, CLEAR]],
++        ),
++        (
++            "one at a layer",
++            SLICE,
++            2,
++            1,
++            Some([[0, 1], [0, 0]]),
++            1,
++            0,
++            &[[CLEAR, CLEAR], [0x101, CLEAR]],
++        ),
++        (
++            "layers in a pass of one",
++            SLICE,
++            1,
++            2,
++            Some([[0, 0], [1, 1]]),
++            1,
++            0,
++            &[[0x100, 0x111]],
++        ),
++        (
++            "a slice of its own",
++            OWN,
++            2,
++            2,
++            Some([[0, 0], [1, 1]]),
++            1,
++            0,
++            &[[0x100, CLEAR], [CLEAR, 0x111]],
++        ),
++        (
++            "a slice of its own past the layers",
++            OWN,
++            2,
++            2,
++            Some([[0, 0], [1, 1]]),
++            1,
++            1,
++            &[[CLEAR, 0x112], [0x101, CLEAR]],
++        ),
++    ];
++
++    #[test]
++    fn every_device_draws_each_amplification_where_its_mapping_sends_it() {
++        let engine = engine_dir();
++        let Some(plain) = library(&engine.join("rt6_amplified.ll")) else {
++            return;
++        };
++        let Some(chosen) = library(&engine.join("vertex_amplification.ll")) else {
++            return;
++        };
++        let halves = [0.0, f64::from(SIDE)].map(|x| viewport([x, 0.0, 16.0, 16.0]));
++        let cuts = [0, u64::from(SIDE)].map(|x| ScissorRect {
++            x,
++            y: 0,
++            width: u64::from(SIDE),
++            height: u64::from(SIDE),
++        });
++        let clear = |value: f64| ClearColor {
++            red: value,
++            green: value,
++            blue: value,
++            alpha: value,
++        };
++        each_device(Label::Amplification, |name, _, device| {
++            let mut buffers = Buffers::new(&device);
++            let words =
++                |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
++            let queue = device.new_command_queue(4).expect("a queue");
++            let indices = buffers.of(&device, &words(&[0, 1, 2]));
++            for &(case, functions, layers, count, mappings, instances, own, want) in CASES {
++                let d = descriptor(&plain, functions, PixelFormat::R32Uint);
++                let state = state(name, &device, &d);
++                let slices = buffers.of(&device, &words(&[own; 4]));
++                for by in [By::Direct, By::Indexed, By::Indirect] {
++                    let what = format!("{name}: {case}, {by:?}");
++                    let t = target(&device, PixelFormat::R32Uint, [2 * SIDE, SIDE, layers]);
++                    let mut p = pass(&t, None);
++                    p.color_attachments[0].clear_color = clear(f64::from(CLEAR));
++                    p.color_attachments[0].store_action = crate::StoreAction::Store;
++                    p.render_target_array_length = if layers > 1 { layers } else { 0 };
++                    let ok = |r: Result<(), Error>| r.unwrap_or_else(|e| panic!("{what}: {e}"));
++                    let command_buffer = queue.command_buffer().expect("a command buffer");
++                    let mut encoder = (command_buffer.render_command_encoder(&p))
++                        .unwrap_or_else(|error| panic!("{what}: {error}"));
++                    // The count holds across the state's call.
++                    let mappings = mappings.map(|m| m.map(mapping));
++                    let mappings = mappings.as_ref().map(|m| &m[..count as usize]);
++                    ok(encoder.set_vertex_amplification_count(count, mappings));
++                    ok(encoder.set_render_pipeline_state(&state));
++                    ok(encoder.set_vertex_buffer(Some(&slices), 0, 0));
++                    ok(encoder.set_viewports(&halves));
++                    ok(encoder.set_scissor_rects(&cuts));
++                    let triangle = PrimitiveType::Triangle;
++                    let index = IndexBuffer {
++                        buffer: &indices,
++                        offset: 0,
++                        index_type: IndexType::UInt32,
++                    };
++                    match by {
++                        By::Direct => ok(encoder.draw_primitives(triangle, 0, 3, instances, 0)),
++                        By::Indexed => ok(
++                            encoder.draw_indexed_primitives(triangle, 3, index, instances, 0, 0)
++                        ),
++                        By::Indirect => {
++                            let arguments = buffers.of(&device, &words(&[3, instances, 0, 0]));
++                            ok(encoder.draw_primitives_indirect(triangle, &arguments, 0))
++                        }
++                    }
++                    encoder.end_encoding();
++                    run(&what, &command_buffer);
++                    for (layer, want) in want.iter().enumerate() {
++                        for (half, want) in want.iter().enumerate() {
++                            let at = [half as u32 * SIDE, 0, SIDE, SIDE];
++                            let got = texels(&t, at, layer as u32, 1);
++                            assert!(
++                                got.iter().all(|word| word == want),
++                                "{what}: layer {layer}, half {half}: {:#x}, not {want:#x}",
++                                got[0]
++                            );
++                        }
++                    }
++                }
++                println!("{name}: {case}: every half as Metal's");
++            }
++
++            // A function that chooses its viewport by the instance and reads the count, each
++            // amplification a quarter deeper than the one before.
++            let names = ["amp_vertex", "amp_fragment"];
++            let d = descriptor(&chosen, names, PixelFormat::RGBA32Float);
++            let state = state(name, &device, &d);
++            let moved = floats(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0]);
++            let moved = buffers.of(&device, &moved);
++            for (mappings, instances, want) in [
++                (
++                    Some([[0, 0], [1, 0]]),
++                    1,
++                    [[0.0, 4.0, 0.25], [2.0, 4.0, 1.25]],
++                ),
++                (None, 2, [[2.0, 4.0, 0.25], [2.0, 4.0, 1.25]]),
++                (
++                    Some([[0, 0], [1, 0]]),
++                    2,
++                    [[2.0, 4.0, 2.25], [2.0, 4.0, 1.25]],
++                ),
++            ] {
++                let what = format!("{name}: a viewport of its own, {mappings:?}, {instances}");
++                let t = target(&device, PixelFormat::RGBA32Float, [2 * SIDE, SIDE, 1]);
++                let mut p = pass(&t, None);
++                p.color_attachments[0].store_action = crate::StoreAction::Store;
++                let ok = |r: Result<(), Error>| r.unwrap_or_else(|e| panic!("{what}: {e}"));
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                let mut encoder = (command_buffer.render_command_encoder(&p)).expect("an encoder");
++                ok(encoder.set_render_pipeline_state(&state));
++                ok(encoder.set_vertex_buffer(Some(&moved), 0, 0));
++                ok(encoder.set_viewports(&halves));
++                ok(encoder.set_scissor_rects(&cuts));
++                let mappings = mappings.map(|m: [[u32; 2]; 2]| m.map(mapping));
++                ok(encoder.set_vertex_amplification_count(2, mappings.as_ref().map(|m| &m[..])));
++                ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, instances, 0));
++                encoder.end_encoding();
++                run(&what, &command_buffer);
++                for (half, [red, green, blue]) in want.into_iter().enumerate() {
++                    let got = texels(&t, [half as u32 * SIDE, 0, SIDE, SIDE], 0, 4);
++                    let want = [red, green, blue, 1.0f32].map(f32::to_bits);
++                    let same = got.chunks_exact(4).all(|texel| texel == want);
++                    let first = [0, 1, 2, 3].map(|c| f32::from_bits(got[c]));
++                    assert!(same, "{what}: half {half}: {first:?}");
++                }
++                println!("{what}: as Metal's");
++            }
++        });
++    }
++
++    /// Draws of one amplification follow amplified ones of the same state, and the counts and
++    /// mappings Metal has none of are refused where they are set.
++    #[test]
++    fn every_device_draws_once_again_after_an_amplified_draw() {
++        let Some(library) = library(&engine_dir().join("rt6_amplified.ll")) else {
++            return;
++        };
++        let d = descriptor(&library, PLAIN, PixelFormat::R32Uint);
++        each_device(Label::AmplificationCounts, |name, _, device| {
++            let state = state(name, &device, &d);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let t = target(&device, PixelFormat::R32Uint, [2 * SIDE, SIDE, 1]);
++            let mut p = pass(&t, None);
++            p.color_attachments[0].store_action = crate::StoreAction::Store;
++            let ok = |r: Result<(), Error>| r.unwrap_or_else(|e| panic!("{name}: {e}"));
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            let mut encoder = (command_buffer.render_command_encoder(&p)).expect("an encoder");
++            let two = [[1, 0], [0, 0]].map(mapping);
++            let gap = Error::Unsupported(Gap::Draw {
++                kind: DrawKind::VertexAmplification,
++            });
++            for (count, mappings) in [(0, None), (9, None), (2, Some(&two[..1]))] {
++                let refused = encoder.set_vertex_amplification_count(count, mappings);
++                let refused = refused.expect_err("a refusal").to_string();
++                assert_eq!(refused, gap.to_string(), "{name}: {count}");
++            }
++            ok(encoder.set_render_pipeline_state(&state));
++            let halves = [0.0, f64::from(SIDE)].map(|x| viewport([x, 0.0, 16.0, 16.0]));
++            ok(encoder.set_viewports(&halves));
++            // 0x101 on the left and 0x100 on the right; then the left alone again.
++            ok(encoder.set_vertex_amplification_count(2, Some(&two)));
++            ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++            ok(encoder.set_vertex_amplification_count(1, None));
++            ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 2, 0));
++            encoder.end_encoding();
++            run(name, &command_buffer);
++            for (half, want) in [0x200, 0x100].into_iter().enumerate() {
++                let got = texels(&t, [half as u32 * SIDE, 0, SIDE, SIDE], 0, 1);
++                assert!(
++                    got.iter().all(|&w| w == want),
++                    "{name}: {half}: {:#x}",
++                    got[0]
++                );
++            }
++            println!("{name}: an amplified draw, then one alone, and three refusals");
++        });
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs b/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs
+index 4cc09335bbce0fa032913277ab40f541b89167cf..e5d5d832c39b9a1b51cf3753d64972fb06858b1c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs
++++ b/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs
+@@ -76,7 +76,7 @@ mod on_device {
+                     slots: [0, *slots],
+                     ..Chroma::default()
+                 };
+-                let decoded = (state.for_draws(&device, (0, &Aliases::default(), chroma)))
++                let decoded = (state.for_draws(&device, (0, &Aliases::default(), chroma, None)))
+                     .unwrap_or_else(|error| panic!("{name}: {case}: {error}"));
+                 let after = device.counters().metrics();
+                 let contents = after.chroma_contents - before.chroma_contents;
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index 22979524899770df7d4542ec4ec30e1824e37512..62ebcf48812f3f9671cbe85c8685fb33d4c45adf 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -2879,9 +2879,8 @@ pub(crate) mod on_device {
+ 
+     /// A vertex function reads `[[amplification_count]]` (the owned fixture
+     /// `engine/vertex_amplification.ll`'s `amp_vertex_store`, its state's rasterization
+-    /// disabled): the runtime makes no state whose `maxVertexAmplificationCount` is above 1, and
+-    /// its render encoder sets no count, so every draw's count is Metal's default 1, the
+-    /// `SpecKey::AmplificationCount` constant the state's creation fixes. Vertex `vid` writes the
++    /// disabled) in an encoder that sets no count: Metal's default 1, the
++    /// `SpecKey::AmplificationCount` constant of the state's own content. Vertex `vid` writes the
+     /// count and its amplification id plus one, `(1 << 16) | 1`, to word `vid * 8`, and no other
+     /// word is written.
+     #[test]
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index a3a977b1e5925cd16f626a6ea132bcbe3eade537..3ff78b446443d65c97d870ab0dae3d21d9c71116 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -135,6 +135,8 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+         reads_front_facing: false,
+         reads_draw_bases: false,
+         stencil_bit: None,
++        amplification: Vec::new(),
++        reads_amplification_count: false,
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index bf7afb30b9b97c28f764f952885b3c8d58b85381..9a0d6c1896677b76a6ddee51fbf227bfcde8f017 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -125,6 +125,8 @@ labels! {
+     AllocationRetryShared = "allocation_retry_shared",
+     AllocationSites = "allocation_sites",
+     AlphaTest = "alpha_test",
++    Amplification = "amplification",
++    AmplificationCounts = "amplification_counts",
+     AnnouncedOvers = "announced_overs",
+     ArgumentSampling = "argument_sampling",
+     ArgumentSamplingAlike = "argument_sampling_alike",
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index 311dbde81f20ca0edbe8a8afef3fbf7dc098d981..e1a80ae7676018389957f7577fb9aa2f4ddbb8e7 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -6,6 +6,7 @@ mod aliased_encoders;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod allocation_retries;
+ mod alpha_test;
++mod amplification;
+ mod announced_overs;
+ mod argument_sampling;
+ mod argument_tier;
+diff --git a/crates/metal2vulkan-runtime/src/tests/translator_fields.rs b/crates/metal2vulkan-runtime/src/tests/translator_fields.rs
+index 4be5f22b9f52b5ea9198fe64ff9006481e189b86..34afe1d6d5b0be40bb11735209d2e779fcf67590 100644
+--- a/crates/metal2vulkan-runtime/src/tests/translator_fields.rs
++++ b/crates/metal2vulkan-runtime/src/tests/translator_fields.rs
+@@ -46,16 +46,22 @@ const GRAPHICS_STATE: &[(&str, Verdict)] = &[
+     ("dynamic_states", Applied),
+     (
+         "max_vertex_amplification_count",
+-        Refused("refuse() refuses the descriptor's count other than 1"),
++        Fact(
++            "render_pipeline_state() compiles every descriptor under a count of 1; an amplified \
++             draw takes the content for draws of one amplification each",
++        ),
+     ),
+     (
+         "declares_layer",
+-        Fact("it matters only to multiview, which refuse() refuses"),
++        Fact("it matters only to multiview, which no content is compiled for"),
+     ),
+     ("tessellation", Applied),
+     (
+         "vertex_writes_memory",
+-        Fact("the runtime records each draw once, in no rate-mapped pass"),
++        Fact(
++            "the runtime records each draw once for each vertex amplification, in no rate-mapped \
++             pass",
++        ),
+     ),
+     (
+         "writes_viewport_index",
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 75d823248eeed5d83965606b309e231baae3ee69..a1435b4e98a3bea64d09d35b19160568a7997bef 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2516;
++pub const SEMANTICS_VERSION: u32 = 2517;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+index b4ce65dd498db52efc0e07dd4aa3ba85f4089f6f..0bc1179d29bbc15da27e7e2cb6714f352b629095 100644
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -1731,7 +1731,9 @@ fn identity_unsourced(f: &RuntimeFact) -> bool {
+ /// vertex function under the depth range fold folds into its position
+ /// (`PushField::DepthRangeFold`); and a vertex function's indirect command buffer
+ /// execution range and command (`PushField::IndirectRange`, `PushField::IndirectSequence`,
+-/// `PushField::IndirectBase`). Its
++/// `PushField::IndirectBase`); and the amplification a draw of one is, with the offsets of its view
++/// mapping (`PushField::AmplificationId`, `PushField::AmplificationLayerOffset`,
++/// `PushField::AmplificationViewportOffset`). Its
+ /// fields past the push window are a parameter block, whose address the window holds. Its refusal
+ /// names the first form the plan holds that they do not lower ([`identity_refusal`]).
+ fn identity_admits(plan: &Plan) -> Result<(), Error> {
+@@ -1779,13 +1781,13 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
+         | PushField::TilePass
+         | PushField::ViewportCount
+         | PushField::DepthRangeFold
++        | PushField::AmplificationId
++        | PushField::AmplificationLayerOffset
++        | PushField::AmplificationViewportOffset
+         | PushField::IndirectRange
+         | PushField::IndirectSequence
+         | PushField::IndirectBase => true,
+         PushField::CaptureIndexAddress
+-        | PushField::AmplificationId
+-        | PushField::AmplificationLayerOffset
+-        | PushField::AmplificationViewportOffset
+         | PushField::ReplayRegionAddress
+         | PushField::BaseVertexInstance
+         | PushField::VerticesPerPrimitive
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 72bace44ae4b79497b49334ba32d2af8bf10971e..1fdedf7872dca916ab9ec460523ac9d28746e1a1 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -2178,6 +2178,8 @@ field	metal2vulkan-runtime::VariantMake.number	pub number: u64
+ field	metal2vulkan-runtime::VariantMake.start	pub start: VariantStart
+ field	metal2vulkan-runtime::VariantMake.variant	pub variant: DispatchVariant
+ field	metal2vulkan-runtime::VariantMake.waits	pub waits: u32
++field	metal2vulkan-runtime::VertexAmplificationViewMapping.render_target_array_index_offset	pub render_target_array_index_offset: u32
++field	metal2vulkan-runtime::VertexAmplificationViewMapping.viewport_array_index_offset	pub viewport_array_index_offset: u32
+ field	metal2vulkan-runtime::VertexDescriptor.attributes	pub attributes: BTreeMap<u32, VertexAttributeDescriptor>
+ field	metal2vulkan-runtime::VertexDescriptor.layouts	pub layouts: BTreeMap<u32, VertexBufferLayoutDescriptor>
+ field	metal2vulkan-runtime::Viewport.height	pub height: f64
+@@ -6600,6 +6602,7 @@ method	metal2vulkan-runtime::RenderCommandEncoder::set_tile_sampler_state	pub fn
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_tile_sampler_state_with_lod_clamps	pub fn set_tile_sampler_state_with_lod_clamps(&mut self, sampler: Option<&SamplerState>, lod_min_clamp: f32, lod_max_clamp: f32, index: u32) -> Result<(), Error>
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_tile_texture	pub fn set_tile_texture(&mut self, texture: Option<&Texture>, index: u32) -> Result<(), Error>
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_triangle_fill_mode	pub fn set_triangle_fill_mode(&mut self, mode: TriangleFillMode) -> Result<(), Error>
++method	metal2vulkan-runtime::RenderCommandEncoder::set_vertex_amplification_count	pub fn set_vertex_amplification_count(&mut self, count: u32, view_mappings: Option<&[VertexAmplificationViewMapping]>) -> Result<(), Error>
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_vertex_buffer	pub fn set_vertex_buffer(&mut self, buffer: Option<&Buffer>, offset: u64, index: u32) -> Result<(), Error>
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_vertex_buffer_offset	pub fn set_vertex_buffer_offset(&mut self, offset: u64, index: u32) -> Result<(), Error>
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_vertex_buffer_offset_with_attribute_stride	pub fn set_vertex_buffer_offset_with_attribute_stride(&mut self, offset: u64, stride: u64, index: u32) -> Result<(), Error>
+@@ -7429,6 +7432,7 @@ struct	metal2vulkan-runtime::TextureSwizzleChannels	#[cfg_attr(feature = "serde"
+ struct	metal2vulkan-runtime::TileRenderPipelineState	#[derive(Clone)] pub struct TileRenderPipelineState
+ struct	metal2vulkan-runtime::Timed	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] #[non_exhaustive] pub struct Timed
+ struct	metal2vulkan-runtime::VariantMake	#[derive(Clone, Copy, Debug, PartialEq, Eq)] #[non_exhaustive] pub struct VariantMake
++struct	metal2vulkan-runtime::VertexAmplificationViewMapping	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub struct VertexAmplificationViewMapping
+ struct	metal2vulkan-runtime::VertexDescriptor	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct VertexDescriptor
+ struct	metal2vulkan-runtime::Viewport	#[derive(Clone, Copy, Debug, PartialEq)] pub struct Viewport
+ struct	metal2vulkan-runtime::VisibleFunctionTable	#[derive(Clone)] pub struct VisibleFunctionTable
+@@ -8957,6 +8961,7 @@ variant	metal2vulkan-runtime::DrawKind::TileAttachment	TileAttachment
+ variant	metal2vulkan-runtime::DrawKind::TileSamples	TileSamples
+ variant	metal2vulkan-runtime::DrawKind::TileTexture	TileTexture { slot: u32 }
+ variant	metal2vulkan-runtime::DrawKind::TileThreads	TileThreads
++variant	metal2vulkan-runtime::DrawKind::VertexAmplification	VertexAmplification
+ variant	metal2vulkan-runtime::DrawKind::VertexStride	VertexStride
+ variant	metal2vulkan-runtime::DrawKind::Viewport	Viewport
+ variant	metal2vulkan-runtime::DrawKind::Viewports	Viewports
+diff --git a/crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv b/crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv
+index afd250b38343f915f4f1817aaad56f4d112eb8a3..18712ed31e1d35f5a2b0ac9f9eb1932bc5540518 100644
+--- a/crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv
++++ b/crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv
+@@ -1907,10 +1907,10 @@ engine/logic_integer_targets.ll	lit_fill_u	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	o
+ engine/logic_integer_targets.ll	lit_fill_i	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/men2_eight_bit_points.air.ll	men2_eight_bit_points	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}
+ engine/men2_eight_bit_points.ll	men2_eight_bit_points	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}	NeedsInput{VertexDescriptor { attribute: 2 }}
+-engine/mesh_amplified.air.ll	mesh_amplified	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader), Feature(MultiDrawIndirect)]]}
++engine/mesh_amplified.air.ll	mesh_amplified	ok	ok	ok	ok	ok	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	ok	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader), Feature(MultiDrawIndirect)]]}
+ engine/mesh_amplified.air.ll	mesh_amplified_gated	ok	ok	ok	ok	ok	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	ok	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader), Feature(MultiDrawIndirect)]]}
+ engine/mesh_amplified.air.ll	mesh_layered	ok	ok	ok	ok	ok	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	ok	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader), Feature(MultiDrawIndirect)]]}
+-engine/mesh_amplified.ll	mesh_amplified	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader), Feature(MultiDrawIndirect)]]}
++engine/mesh_amplified.ll	mesh_amplified	ok	ok	ok	ok	ok	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	ok	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader), Feature(MultiDrawIndirect)]]}
+ engine/mesh_amplified.ll	mesh_amplified_gated	ok	ok	ok	ok	ok	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	ok	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader), Feature(MultiDrawIndirect)]]}
+ engine/mesh_amplified.ll	mesh_layered	ok	ok	ok	ok	ok	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader)]]}	ok	ok	Unsupported{MeshShading; AnyOf[[Extension(ExtMeshShader), Feature(TaskShader), Feature(MeshShader), Feature(MultiDrawIndirect)]]}
+ engine/mesh_barrier.air.ll	mesh_barrier_fragment	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+diff --git a/docs/CONFORMANCE-COVERAGE.md b/docs/CONFORMANCE-COVERAGE.md
+index 0772d25837486ddc67b1716047ff2a0ee0b8a088..16225be84f61aa7a25147ce0bc8f66539fcc1aad 100644
+--- a/docs/CONFORMANCE-COVERAGE.md
++++ b/docs/CONFORMANCE-COVERAGE.md
+@@ -31,7 +31,7 @@ Its limits, measured rather than asserted:
+ 
+ | | |
+ |---|---|
+-| implemented Metal items | 680 |
++| implemented Metal items | 681 |
+ | of those, unreachable: `objc2-metal` binds no name for them | 2 |
+ | so reachable by some case | 652 |
+ | of the reachable, exercised by the suite's Metal leg | 570 |
+@@ -362,7 +362,7 @@ Every container with an implemented item, by how much of it the suite reaches. *
+ 
+ | container | implemented | no binding | exercised | unexercised | families |
+ |---|---|---|---|---|---|
+-| `MTLRenderCommandEncoder` | 87 | 0 | 67 | 20 | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`… |
++| `MTLRenderCommandEncoder` | 88 | 0 | 67 | 21 | `alpha_coverage_pairs`, `blend_interactions`, `blend_sweeps`, `blit_indirect_commands`… |
+ | `MTLArgument` | 17 | 0 | 0 | 17 |  |
+ | `MTLRasterizationRateLayerDescriptor` | 9 | 0 | 2 | 7 | `rate_map_degenerate_forms`, `rate_map_sweeps`, `rate_maps` |
+ | `MTLDevice` | 31 | 1 | 24 | 6 | `alpha_coverage_pairs`, `argument_encoder_crossings`, `argument_encoders`, `astc_textures`… |
+@@ -453,7 +453,7 @@ A container is one Objective-C type; the SDK header it sits in is the family of
+ 
+ | header | implemented | exercised | unexercised |
+ |---|---|---|---|
+-| `MTLRenderCommandEncoder.h` | 87 | 67 | 20 |
++| `MTLRenderCommandEncoder.h` | 88 | 67 | 21 |
+ | `MTLArgument.h` | 77 | 59 | 18 |
+ | `MTLRasterizationRate.h` | 25 | 12 | 13 |
+ | `MTLDevice.h` | 41 | 33 | 8 |
+@@ -1353,6 +1353,7 @@ One row per implemented item of the SDK, in the coverage map's order. *exercised
+ | `setViewport:` | yes | `draw_state_changes`, `indirect_command_depth`, `pass_bound_pairs`, `pass_sequence_actions`, `viewport_cuts`, `wide_points` | 13 |
+ | `setViewports:count:` | yes | `render_state` | 3 |
+ | `setFrontFacingWinding:` | yes | `depth_stencil_space`, `render_state`, `tessellation_rendered` | 12 |
++| `setVertexAmplificationCount:viewMappings:` | no | — | — |
+ | `setCullMode:` | yes | `depth_stencil_space`, `render_state`, `tessellation_rendered` | 12 |
+ | `setDepthClipMode:` | yes | `render_depth_stencil_state` | 3 |
+ | `setDepthBias:slopeScale:clamp:` | yes | `render_depth_stencil_state` | 3 |
+diff --git a/docs/METAL-COVERAGE.md b/docs/METAL-COVERAGE.md
+index b0c9eb40d4abdd4be2a1cb20cdba257a335ca2ec..0694dd4f29a3dc5f4714d55e2adf20b9a0e9b45d 100644
+--- a/docs/METAL-COVERAGE.md
++++ b/docs/METAL-COVERAGE.md
+@@ -10,12 +10,12 @@ Every public item of the macOS 27.3 SDK (Xcode 27.3, 27C47)'s Metal headers, by
+ 
+ | Status | Items | Of which deprecated |
+ |---|---|---|
+-| implemented | 681 | 29 |
+-| missing | 1030 | 34 |
++| implemented | 682 | 29 |
++| missing | 1029 | 34 |
+ | out of scope | 424 | 5 |
+ | all | 2135 | 68 |
+ 
+-Implemented by the runtime: 324; by the translator's values: 357. Missing by size: S 184, M 189, L 281, XL 376.
++Implemented by the runtime: 325; by the translator's values: 357. Missing by size: S 184, M 189, L 280, XL 376.
+ 
+ ## Missing, in build order
+ 
+@@ -33,7 +33,7 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
+ | a buffer made with bytes | S | 1 | `MTLDevice.newBufferWithBytes:length:options:` |
+ | pipeline creation forms (from a function, with a completion handler) | S | 6 | `MTLDevice.newRenderPipelineStateWithDescriptor:options:completionHandler:`, `MTLDevice.newComputePipelineStateWithFunction:error:`, `MTLDevice.newComputePipelineStateWithFunction:options:reflection:error:`, ... |
+ | render pass descriptor fields | S/M/L | 5 | `MTLRenderPassAttachmentDescriptor.storeActionOptions`, `MTLRenderPassDescriptor.imageblockSampleLength`, `MTLRenderPassDescriptor.threadgroupMemoryLength`, ... |
+-| encoder calls (stride setters, indirect draws, store action options, a render encoder's heap uses) | S/M/L | 13 | `MTLBlitCommandEncoder.synchronizeTexture:slice:level:`, `MTLBlitCommandEncoder.copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:`, `MTLBlitCommandEncoder.copyFromTexture:toTexture:`, ... |
++| encoder calls (stride setters, indirect draws, store action options, a render encoder's heap uses) | S/M | 12 | `MTLBlitCommandEncoder.synchronizeTexture:slice:level:`, `MTLBlitCommandEncoder.copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:`, `MTLBlitCommandEncoder.copyFromTexture:toTexture:`, ... |
+ | `textureBarrier` | S | 1 | `MTLRenderCommandEncoder.textureBarrier` |
+ | a pipeline state's reflection after creation | S | 2 | `MTLComputePipelineState.reflection`, `MTLRenderPipelineState.reflection` |
+ | function handles by name, and a handle's type and ID | S | 6 | `MTLComputePipelineState.functionHandleWithName:`, `MTLFunctionHandle.functionType`, `MTLFunctionHandle.name`, ... |
+@@ -2027,7 +2027,7 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
+ | `MTLRenderCommandEncoder.setViewport:` | method | implemented | `RenderCommandEncoder::set_viewport` (runtime) |
+ | `MTLRenderCommandEncoder.setViewports:count:` | method | implemented | `RenderCommandEncoder::set_viewports` (runtime) |
+ | `MTLRenderCommandEncoder.setFrontFacingWinding:` | method | implemented | `RenderCommandEncoder::set_front_facing_winding` (runtime) |
+-| `MTLRenderCommandEncoder.setVertexAmplificationCount:viewMappings:` | method | missing | L: vertex amplification; a state that asks for it is refused (`RenderPipelineKind::VertexAmplification`) |
++| `MTLRenderCommandEncoder.setVertexAmplificationCount:viewMappings:` | method | implemented | `RenderCommandEncoder::set_vertex_amplification_count` (runtime): each amplification a draw of its own; not for mesh, patch or indirect command buffer draws |
+ | `MTLRenderCommandEncoder.setCullMode:` | method | implemented | `RenderCommandEncoder::set_cull_mode` (runtime) |
+ | `MTLRenderCommandEncoder.setDepthClipMode:` | method | implemented | `RenderCommandEncoder::set_depth_clip_mode` (runtime) |
+ | `MTLRenderCommandEncoder.setDepthBias:slopeScale:clamp:` | method | implemented | `RenderCommandEncoder::set_depth_bias` (runtime) |
+diff --git a/scripts/metal-coverage/coverage.tsv b/scripts/metal-coverage/coverage.tsv
+index 480ebe40ee6d87e1151e74ce78470147a3c4dc18..ae8dd630b4ebfbfdf076222a7f2a5df16788d9e9 100644
+--- a/scripts/metal-coverage/coverage.tsv
++++ b/scripts/metal-coverage/coverage.tsv
+@@ -1572,7 +1572,7 @@ MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setVertexAccelerationSt
+ MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setViewport:		I	runtime	RenderCommandEncoder::set_viewport			
+ MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setViewports:count:		I	runtime	RenderCommandEncoder::set_viewports			
+ MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setFrontFacingWinding:		I	runtime	RenderCommandEncoder::set_front_facing_winding			
+-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setVertexAmplificationCount:viewMappings:		M			vertex amplification; a state that asks for it is refused (`RenderPipelineKind::VertexAmplification`)	L	encoder-calls
++MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setVertexAmplificationCount:viewMappings:		I	runtime	RenderCommandEncoder::set_vertex_amplification_count	each amplification a draw of its own; not for mesh, patch or indirect command buffer draws		
+ MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setCullMode:		I	runtime	RenderCommandEncoder::set_cull_mode			
+ MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setDepthClipMode:		I	runtime	RenderCommandEncoder::set_depth_clip_mode			
+ MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setDepthBias:slopeScale:clamp:		I	runtime	RenderCommandEncoder::set_depth_bias			

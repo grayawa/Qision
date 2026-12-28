@@ -1,0 +1,517 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:27:06 +0800
+Subject: [PATCH] Address constants held in structs carried between blocks
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ .../src/tests/aggregate_globals.rs            | 226 ++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   2 +
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ crates/metal2vulkan/src/lower/access/local.rs |  13 +-
+ crates/metal2vulkan/src/lower/access/mod.rs   |  22 ++
+ .../metal2vulkan/src/lower/arith/aggregate.rs |  42 +++-
+ crates/metal2vulkan/src/lower/arith/mod.rs    |  10 +-
+ 8 files changed, 308 insertions(+), 10 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/aggregate_globals.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/aggregate_globals.rs b/crates/metal2vulkan-runtime/src/tests/aggregate_globals.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..70b79ccaf624b157275a30faf8faee25b3195064
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/aggregate_globals.rs
+@@ -0,0 +1,226 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Pointers to globals that travel in an aggregate, on every device of the cfg's kind
++//! (`metal2vulkan`'s `lower::arith::aggregate`, `ArithStrategy::Address`): a struct of pointers
++//! passed by value, as visionOS's soft shadow receiver passes the constants its lighting reads.
++//! Each kernel puts pointers beside its thread's index, so the struct is no constant, and takes
++//! them out in another block:
++//!
++//! - `scalar`: a constant global of one word;
++//! - `element`: a constant global's third element, by a constant `getelementptr`;
++//! - `table`: a constant global, stepped by the thread's index;
++//! - `mixed`: a constant global whose bytes are read as words and as halves (the constant blob);
++//! - `nested`: a constant global in a struct in a struct;
++//! - `local`: a stack variable, which the kernel writes first;
++//! - `group`: a threadgroup global, which each thread writes at its own place and reads back.
++//!
++//! Every answer is the arithmetic of the kernel's own text. `llvm-as` assembles the kernels;
++//! without it the test skips visibly.
++
++use crate::tests::command::on_device::{each_device, finished};
++use crate::tests::labels::Label;
++use crate::{
++    Buffer, ComputePipelineDescriptor, DispatchType, FunctionDescriptor, Library, MemoryClass,
++    StageSource,
++};
++use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
++
++/// The threads of each dispatch, one threadgroup.
++const THREADS: u32 = 16;
++
++/// Each kernel's body between its `entry` label and its store of `%x`, and thread `t`'s answer.
++const KERNELS: [(&str, &str, fn(u32) -> u32); 7] = [
++    (
++        "scalar",
++        "  %a = insertvalue { ptr addrspace(2), i32 } poison, ptr addrspace(2) @word, 0
++  %b = insertvalue { ptr addrspace(2), i32 } %a, i32 %gid, 1
++  br label %next
++next:
++  %p = extractvalue { ptr addrspace(2), i32 } %b, 0
++  %i = extractvalue { ptr addrspace(2), i32 } %b, 1
++  %v = load i32, ptr addrspace(2) %p, align 4
++  %x = add i32 %v, %i
++",
++        |t| 700 + t,
++    ),
++    (
++        "element",
++        "  %a = insertvalue { i32, ptr addrspace(2) } poison, i32 %gid, 0
++  %b = insertvalue { i32, ptr addrspace(2) } %a, ptr addrspace(2) getelementptr inbounds ([16 x i32], ptr addrspace(2) @squares, i64 0, i64 2), 1
++  br label %next
++next:
++  %p = extractvalue { i32, ptr addrspace(2) } %b, 1
++  %i = extractvalue { i32, ptr addrspace(2) } %b, 0
++  %v = load i32, ptr addrspace(2) %p, align 4
++  %x = add i32 %v, %i
++",
++        |t| 9 + t,
++    ),
++    (
++        "table",
++        "  %a = insertvalue { ptr addrspace(2), i32 } poison, ptr addrspace(2) @squares, 0
++  %b = insertvalue { ptr addrspace(2), i32 } %a, i32 %gid, 1
++  br label %next
++next:
++  %p = extractvalue { ptr addrspace(2), i32 } %b, 0
++  %i = extractvalue { ptr addrspace(2), i32 } %b, 1
++  %q = getelementptr inbounds i32, ptr addrspace(2) %p, i32 %i
++  %x = load i32, ptr addrspace(2) %q, align 4
++",
++        |t| (t + 1) * (t + 1),
++    ),
++    (
++        "mixed",
++        "  %a = insertvalue { ptr addrspace(2), i32 } poison, ptr addrspace(2) @halves, 0
++  %b = insertvalue { ptr addrspace(2), i32 } %a, i32 %gid, 1
++  br label %next
++next:
++  %p = extractvalue { ptr addrspace(2), i32 } %b, 0
++  %i = extractvalue { ptr addrspace(2), i32 } %b, 1
++  %k = and i32 %i, 3
++  %q = getelementptr inbounds i16, ptr addrspace(2) %p, i32 %k
++  %h = load i16, ptr addrspace(2) %q, align 2
++  %w = load i32, ptr addrspace(2) %p, align 4
++  %hw = zext i16 %h to i32
++  %x = add i32 %hw, %w
++",
++        |t| (t & 3) + 1 + 0x0002_0001,
++    ),
++    (
++        "nested",
++        "  %a = insertvalue { i32, { ptr addrspace(2), i32 } } poison, ptr addrspace(2) @word, 1, 0
++  %b = insertvalue { i32, { ptr addrspace(2), i32 } } %a, i32 %gid, 1, 1
++  br label %next
++next:
++  %s = extractvalue { i32, { ptr addrspace(2), i32 } } %b, 1
++  %p = extractvalue { ptr addrspace(2), i32 } %s, 0
++  %i = extractvalue { ptr addrspace(2), i32 } %s, 1
++  %v = load i32, ptr addrspace(2) %p, align 4
++  %x = add i32 %v, %i
++",
++        |t| 700 + t,
++    ),
++    (
++        "local",
++        "  %l = alloca [4 x i32], align 4
++  %l2 = getelementptr inbounds [4 x i32], ptr %l, i32 0, i32 2
++  %m = mul i32 %gid, 5
++  store i32 %gid, ptr %l, align 4
++  store i32 %m, ptr %l2, align 4
++  %a = insertvalue { ptr, i32 } poison, ptr %l2, 0
++  %b = insertvalue { ptr, i32 } %a, i32 %gid, 1
++  br label %next
++next:
++  %p = extractvalue { ptr, i32 } %b, 0
++  %i = extractvalue { ptr, i32 } %b, 1
++  %v = load i32, ptr %p, align 4
++  %x = add i32 %v, %i
++",
++        |t| 6 * t,
++    ),
++    (
++        "group",
++        "  %a = insertvalue { ptr addrspace(3), i32 } poison, ptr addrspace(3) @shared, 0
++  %b = insertvalue { ptr addrspace(3), i32 } %a, i32 %gid, 1
++  br label %next
++next:
++  %p = extractvalue { ptr addrspace(3), i32 } %b, 0
++  %i = extractvalue { ptr addrspace(3), i32 } %b, 1
++  %q = getelementptr inbounds i32, ptr addrspace(3) %p, i32 %i
++  %m = mul i32 %i, 11
++  store i32 %m, ptr addrspace(3) %q, align 4
++  tail call void @air.wg.barrier(i32 2, i32 1)
++  %x = load i32, ptr addrspace(3) %q, align 4
++",
++        |t| 11 * t,
++    ),
++];
++
++/// The module of every kernel.
++fn module() -> String {
++    let mut text = String::from(
++        r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++@word = internal addrspace(2) constant i32 700, align 4
++@squares = internal addrspace(2) constant [16 x i32] [i32 1, i32 4, i32 9, i32 16, i32 25, i32 36, i32 49, i32 64, i32 81, i32 100, i32 121, i32 144, i32 169, i32 196, i32 225, i32 256], align 4
++@halves = internal addrspace(2) constant [4 x i16] [i16 1, i16 2, i16 3, i16 4], align 4
++@shared = internal addrspace(3) global [16 x i32] undef, align 4
++
++declare void @air.wg.barrier(i32, i32) #0
++attributes #0 = { convergent nounwind }
++"#,
++    );
++    for (name, body, _) in KERNELS {
++        text += &format!(
++            "
++define void @{name}(ptr addrspace(1) %out, i32 %gid) {{
++entry:
++{body}  %g = zext i32 %gid to i64
++  %o = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %g
++  store i32 %x, ptr addrspace(1) %o, align 4
++  ret void
++}}
++"
++        );
++    }
++    let nodes: Vec<String> = (0..KERNELS.len()).map(|k| format!("!{}", 20 + k)).collect();
++    text += &format!("\n!air.kernel = !{{{}}}\n", nodes.join(", "));
++    for (k, (name, ..)) in KERNELS.iter().enumerate() {
++        text += &format!("!{} = !{{ptr @{name}, !1, !2}}\n", 20 + k);
++    }
++    text + r#"!1 = !{}
++!2 = !{!3, !4}
++!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
++!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
++"#
++}
++
++/// The words of `buffer`, read once its writer completed.
++fn words(buffer: &Buffer) -> Vec<u32> {
++    let contents = buffer.contents().expect("a Shared buffer");
++    // SAFETY: the work that wrote the buffer completed, and its writes reach the host; the buffer
++    // holds `THREADS` words.
++    unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<u32>(), THREADS as usize) }
++        .to_vec()
++}
++
++#[test]
++fn every_device_follows_a_global_s_address_through_an_aggregate() {
++    let bitcode = match llvm_assemble_text(&module()) {
++        Ok(bitcode) => bitcode,
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED: {why}");
++            return;
++        }
++        Err(error) => panic!("aggregate_globals: {error:?}"),
++    };
++    let library = Library::from_air(&bitcode).expect("the library");
++    each_device(Label::AggregateGlobals, |name, _, device| {
++        let block = (device.take_block(MemoryClass::Shared, 1 << 16)).expect("a block");
++        let queue = device.new_command_queue(1).expect("a queue");
++        for (entry, _, answer) in KERNELS {
++            let function = library.function(entry).expect("the kernel");
++            let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
++                FunctionDescriptor::new(function),
++            ));
++            let state = (device
++                .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers))
++            .unwrap_or_else(|error| panic!("{name}: {entry}: {error}"));
++            let out = (device.new_buffer(block.id, 0, 4096, Some(0))).expect("a buffer");
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            let mut encoder =
++                (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
++            encoder.set_compute_pipeline_state(&state).expect("a state");
++            encoder.set_buffer(Some(&out), 0, 0).expect("out");
++            (encoder.dispatch_threadgroups([1, 1, 1], [THREADS, 1, 1]))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            encoder.end_encoding();
++            command_buffer.commit().expect("a commit");
++            finished(name, &command_buffer);
++            assert_eq!(command_buffer.error(), None, "{name}: {entry}");
++            let want: Vec<u32> = (0..THREADS).map(answer).collect();
++            assert_eq!(words(&out), want, "{name}: {entry}");
++        }
++        (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
++    });
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 2ed99e14e2bccfc9f8dcce2faa1c3b71e269d6ae..92ba94ff22e533db35a354cedef2b4a1fdcda6f3 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -464,6 +464,7 @@ labels! {
+     ExportSubmits = "export_submits",
+     ExportedOvers = "exported_overs",
+     ExtendedRangeArgumentBuffer = "extended_range_argument_buffer",
++    AggregateGlobals = "aggregate_globals",
+     OwnCoverage = "own_coverage",
+     PaddedPhotoPlanes = "padded_photo_planes",
+     PaddedPhotoHeap = "padded_photo_heap",
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index 968a058a69f5a1bb193e05c025657c18b51e7780..b5320cdd3e33d7a2f24d23177f4db479b0ddc9bf 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -1,3 +1,5 @@
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod aggregate_globals;
+ mod ahead;
+ mod alias;
+ mod aliased_encoders;
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 3ccdec2cb6bbfb00d7ee15ed707e221cf6a42371..79c167f2f0e47798fce0fe6b851c469c3fdd7e80 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2511;
++pub const SEMANTICS_VERSION: u32 = 2512;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/access/local.rs b/crates/metal2vulkan/src/lower/access/local.rs
+index eec4a9146259cd1fff6d144efd77712cd7753e56..274e8fd1c32ce1ae509e6abd31c44da666bf5b51 100644
+--- a/crates/metal2vulkan/src/lower/access/local.rs
++++ b/crates/metal2vulkan/src/lower/access/local.rs
+@@ -122,6 +122,7 @@ use crate::air::ir::{
+ use crate::budget::{tree_bytes, Meter, PRIVATE_ARENA_BYTES};
+ use crate::device::requirements::VkFeature;
+ use crate::error::{AccessCause, Capability, Error, Feature, Limit, LowerFamily, Unsupported};
++use crate::lower::arith::aggregate;
+ use crate::lower::emit::EmitCx;
+ use crate::lower::select::{Plan, SelectCx};
+ use crate::lower::sync::barrier::{memory_model, semantics};
+@@ -1557,15 +1558,18 @@ impl Shapes {
+ struct Open<'b> {
+     at: InstId,
+     inst: &'b Inst,
++    /// The pointer an `extractvalue` reads out of its aggregate (`arith::aggregate::supplied`).
++    supplied: Option<Value>,
+     next: usize,
+     joined: Sh,
+     below: usize,
+ }
+ 
+ /// Operand `k` of a definition the shape walk reads: a GEP's base, a cast's or `freeze`'s
+-/// operand, a select's arms, a phi's incoming values.
+-fn shape_operand(kind: &InstKind, k: usize) -> Option<Value> {
++/// operand, a select's arms, a phi's incoming values, the pointer an `extractvalue` is `supplied`.
++fn shape_operand(kind: &InstKind, supplied: Option<Value>, k: usize) -> Option<Value> {
+     match kind {
++        InstKind::ExtractValue { .. } => supplied.filter(|_| k == 0),
+         InstKind::Gep { base, .. } => (k == 0).then_some(*base),
+         InstKind::Cast { v, .. } | InstKind::Freeze(v) => (k == 0).then_some(*v),
+         InstKind::Select { t, f, .. } => [*t, *f].get(k).copied(),
+@@ -1663,7 +1667,9 @@ fn shape_of(cx: &mut SelectCx<'_>, v: Value, m: &mut Meter) -> Result<Sh, Error>
+                         .insts
+                         .get(i)
+                         .ok_or_else(|| cx.invariant("a pointer without a definition"))?;
++                    let supplied = aggregate::supplied(cx, inst)?;
+                     match &inst.kind {
++                        InstKind::ExtractValue { .. } if supplied.is_some() => {}
+                         InstKind::Alloca { .. }
+                         | InstKind::Gep { .. }
+                         | InstKind::Cast {
+@@ -1678,6 +1684,7 @@ fn shape_of(cx: &mut SelectCx<'_>, v: Value, m: &mut Meter) -> Result<Sh, Error>
+                     open.push(Open {
+                         at: i,
+                         inst,
++                        supplied,
+                         next: 0,
+                         joined: Sh::Empty,
+                         below: 0,
+@@ -1700,7 +1707,7 @@ fn shape_of(cx: &mut SelectCx<'_>, v: Value, m: &mut Meter) -> Result<Sh, Error>
+                 done.below = done.below.max(r.height);
+                 done.next += 1;
+             }
+-            if let Some(x) = shape_operand(&done.inst.kind, done.next) {
++            if let Some(x) = shape_operand(&done.inst.kind, done.supplied, done.next) {
+                 open.push(done);
+                 next = x;
+                 break;
+diff --git a/crates/metal2vulkan/src/lower/access/mod.rs b/crates/metal2vulkan/src/lower/access/mod.rs
+index 319d687dac51509dbbf7c2f8a7ec94ca99619c80..e9b55f210b102255eecf638e28bf9146caa43c00 100644
+--- a/crates/metal2vulkan/src/lower/access/mod.rs
++++ b/crates/metal2vulkan/src/lower/access/mod.rs
+@@ -670,6 +670,28 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<DemoteTy, Error> {
+     Ok(DemoteTy::FatPtr)
+ }
+ 
++/// The value of constant pointer `v` that is a global's address (or a constant `getelementptr` or
++/// cast of one), where its representation is an offset (`DemoteTy::ArenaOffset`): into the constant
++/// blob, the threadgroup arena, or the one typed object it addresses. `None` for any other value
++/// (a null or undefined pointer, a static sampler, an instruction's result).
++pub fn constant_address(cx: &SelectCx<'_>, v: Value) -> Result<Option<u32>, Error> {
++    let Value::Const(c) = v else {
++        return Ok(None);
++    };
++    if local::addressed_global(cx, c).is_none() {
++        return Ok(None);
++    }
++    let address = match local::home_of(cx, v) {
++        Some(home) => local::local_ptr(cx, v, home)?,
++        None if blob::is_blob(cx, v)? => blob::blob_ptr(cx, v)?,
++        None => return Ok(None),
++    };
++    match address {
++        local::LocalPtr::Offset(offset) => Ok(Some(offset)),
++        local::LocalPtr::Value(_) => Err(cx.invariant("a constant pointer with a value")),
++    }
++}
++
+ /// The SPIR-V type of a pointer representation `ty`: `uvec2` for a fat pointer, `u32` for an arena
+ /// offset or a handle index, `u64` for a device address, `None` for the others.
+ pub fn spirv_type(mb: &mut ModuleBuilder, ty: &DemoteTy) -> BResult<Option<TypeId>> {
+diff --git a/crates/metal2vulkan/src/lower/arith/aggregate.rs b/crates/metal2vulkan/src/lower/arith/aggregate.rs
+index a533643c6b220ee0bda7ad3b0b7310bc5d876139..8195de49aa8d7ba03e2775ee9732ca58528cc34b 100644
+--- a/crates/metal2vulkan/src/lower/arith/aggregate.rs
++++ b/crates/metal2vulkan/src/lower/arith/aggregate.rs
+@@ -18,6 +18,9 @@
+ //!   insertion does, is the null pointer in the result's own representation
+ //!   ([`ArithStrategy::Null`]), as such a member of a member-wise phi is (below): the null fat
+ //!   pointer, the null handle index, or an arena offset of 0 for an undefined one;
++//! - an `extractvalue` of a pointer member that a constant or threadgroup global's address (or a
++//!   constant `getelementptr` or cast of one) supplies is that address, a constant offset into the
++//!   object the result points into ([`ArithStrategy::Address`]);
+ //! - any other `extractvalue` whose member one `insertvalue` of the chain supplies wholly (a heap
+ //!   handle loaded from an argument buffer, a handle with several candidates, a buffer, arena,
+ //!   or buffer-table pointer, a non-pointer member) is that inserted value itself
+@@ -58,9 +61,9 @@
+ //! - `PointerAggregateOther` too: a member of an aggregate holding no pointer, reached past that
+ //!   aggregate's own value; an extraction of a member that insertions supply member by member, or
+ //!   of a member that is no pointer of an undefined or null aggregate, where no member-wise phi
+-//!   holds it; a pointer constant other than null or undefined (a constant global's address), and
+-//!   a null pointer of no representation (a threadgroup or private one); an incoming member that
+-//!   has no lowered value, or that a member-wise phi holds in another representation; and a
++//!   holds it; a member-wise phi's pointer constant other than null or undefined (a constant
++//!   global's address), and a null pointer of no representation (a threadgroup or private one); an
++//!   incoming member that has no lowered value, or that a member-wise phi holds in another representation; and a
+ //!   pointer provenance did not reach;
+ //! - `Lowering(Access)`, `HandleClass`: an extraction of a handle of a class other than a
+ //!   texture's or a sampler's;
+@@ -82,6 +85,7 @@ use crate::air::ir::{
+ };
+ use crate::budget::Meter;
+ use crate::error::{AccessCause, ArithCause, Error, Limit, Unsupported};
++use crate::lower::access;
+ use crate::lower::arith::legal::{self, oversized, LoweredConst};
+ use crate::lower::arith::{ArithPlan, ArithStrategy};
+ use crate::lower::emit::EmitCx;
+@@ -138,8 +142,18 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<ArithStr
+     if is_ptr && null_constant(cx, src, inst.ty) {
+         return null_member(cx, at, inst.ty);
+     }
+-    // The inserted value must be one emission produces (a constant of no lowered form, such as a
+-    // constant global's address, has none), in the representation the result has.
++    // A global's address has no lowered form of its own: it is an offset into the object the
++    // result points into, which one source gives the result.
++    if is_ptr && cx.memory.repr(Value::Inst(at)) == cx.memory.repr(src) {
++        if let Some(offset) = access::constant_address(cx, src)? {
++            return match cx.lowered_repr(Value::Inst(at), inst.ty)? {
++                DemoteTy::ArenaOffset => Ok(ArithStrategy::Address(offset)),
++                _ => Err(joined()),
++            };
++        }
++    }
++    // The inserted value must be one emission produces (any other constant of no lowered form has
++    // none), in the representation the result has.
+     let here = cx.lowered_repr(Value::Inst(at), inst.ty)?;
+     let there = match src {
+         Value::Const(_) if cx.constant(src).is_none() => return Err(other()),
+@@ -162,6 +176,24 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<ArithStr
+     Ok(ArithStrategy::Forward(id))
+ }
+ 
++/// The pointer that supplies `extractvalue` `inst` of an aggregate that holds pointers: the value
++/// or constant its insertion chain inserted, `None` where there is no one such pointer (a
++/// member-wise phi's member, an undefined one) or `inst` is no such `extractvalue`. The result
++/// points where the supplied pointer does.
++pub fn supplied(cx: &SelectCx<'_>, inst: &Inst) -> Result<Option<Value>, Error> {
++    let InstKind::ExtractValue { agg, indices } = &inst.kind else {
++        return Ok(None);
++    };
++    if !involved(cx, inst) {
++        return Ok(None);
++    }
++    Ok(match member(cx, *agg, indices)? {
++        Member::Value(v) => Some(v),
++        Member::Const(c) => Some(Value::Const(c)),
++        _ => None,
++    })
++}
++
+ /// The value a forwarding `extractvalue` `at` reads in place of its aggregate operand, if it is
+ /// one ([`ArithStrategy::Forward`]): `select` and `emit` carry that value to the
+ /// `extractvalue`'s block as they carry an operand.
+diff --git a/crates/metal2vulkan/src/lower/arith/mod.rs b/crates/metal2vulkan/src/lower/arith/mod.rs
+index 77f3fca6dbf2a651669d626091312aeb95c67337..6b0850a4fc646108c5956897990c3cdf7942a12e 100644
+--- a/crates/metal2vulkan/src/lower/arith/mod.rs
++++ b/crates/metal2vulkan/src/lower/arith/mod.rs
+@@ -388,6 +388,10 @@ pub enum ArithStrategy {
+     /// undefined aggregate, supplied: the null pointer in the result's representation
+     /// ([`aggregate`]).
+     Null(DemoteTy),
++    /// An `extractvalue` of a pointer member that a global's address supplied: that address, a
++    /// `u32` offset into the object the result's representation names
++    /// (`access::constant_address`).
++    Address(u32),
+     /// An `extractvalue` of member `path` of the member-wise phi `of` ([`aggregate::phi_type`]): a
+     /// composite extract from the phi's value.
+     Member {
+@@ -497,6 +501,7 @@ impl FamilyStrategy for ArithStrategy {
+             S::Handle(_) => "arith.aggregate.handle",
+             S::Forward(_) => "arith.aggregate.forward",
+             S::Null(_) => "arith.aggregate.null",
++            S::Address(_) => "arith.aggregate.address",
+             S::Member { .. } => "arith.aggregate.member",
+         })
+     }
+@@ -507,7 +512,7 @@ impl FamilyStrategy for ArithStrategy {
+         use ArithStrategy as S;
+         match self {
+             S::IndexExtension | S::PointerAggregate => 0,
+-            S::Handle(_) | S::Forward(_) => 4,
++            S::Handle(_) | S::Forward(_) | S::Address(_) => 4,
+             S::Member { path, .. } => {
+                 6u32.saturating_add(u32::try_from(path.len()).unwrap_or(u32::MAX))
+             }
+@@ -2603,6 +2608,7 @@ pub fn emit(
+         S::Handle(k) => crate::memory::leaf::k32(fb, *k)?,
+         S::Forward(v) => cx.operand(fb, *v)?,
+         S::Null(d) => aggregate::null_value(cx, fb, d)?,
++        S::Address(offset) => crate::memory::leaf::k32(fb, *offset)?,
+         S::Member { of, path, bools } => {
+             let x = cx.operand(fb, *of)?;
+             let x = fb.composite_extract(x, path)?;
+@@ -2660,6 +2666,7 @@ fn arity(s: &ArithStrategy) -> Option<usize> {
+         | S::Handle(_)
+         | S::Forward(_)
+         | S::Null(_)
++        | S::Address(_)
+         | S::Member { .. } => Some(0),
+         S::Chunked { parts, .. } => parts.first().and_then(|(_, p)| arity(p)),
+         _ => None,
+@@ -2684,6 +2691,7 @@ fn value(
+         | S::Handle(_)
+         | S::Forward(_)
+         | S::Null(_)
++        | S::Address(_)
+         | S::Member { .. } => return Err(cx.fail("a strategy with no value of its own")),
+         S::Chunked {
+             lanes,

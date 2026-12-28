@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cane <13256051+hicane0@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:54:11 +0800
+Subject: [PATCH] Bound idle single-sample targets by the host memory budget
+
+A stream of temporary colour attachments can leave hundreds of MiB
+committed after the textures go. The idle list of lazy images had its
+own 256 MiB limit even when the host requested 64 MiB for idle memory.
+
+Apply the existing lower limit to committed single-sample images in
+that list, oldest first, within the original overall limit. Do not
+charge the multisample frame target against the smaller allowance.
+Committing it again on a descriptor write costs several milliseconds.
+
+The device test keeps one frame target and room for two small filters,
+returns four filters and then reuses all three remaining images.
+
+Upstream-Status: Pending
+Signed-off-by: Cane <13256051+hicane0@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  4 +-
+ .../src/tests/memoryless.rs                   | 39 +++++++++++++++++++
+ crates/metal2vulkan-runtime/src/transient.rs  | 30 ++++++++++++++
+ 3 files changed, 72 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index e33bad29079434e86af1f552929bd4a946696a15..c8d9df455cff8f964d73e086a6c8958dac7a081d 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -3214,7 +3214,9 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+   driver also commits all of it where a descriptor set takes it as an input attachment, 7.6 ms for
+   105.8 MiB, so a pass's set 3 takes only the colours its draws read in place, and a target with
+   pages committed is kept, image and memory, once its work retired, for the next one of its form:
+-  at most 256 MiB of them, but always the newest, freed by the idle rule (`crate::transient`, test
++  at most 256 MiB of them, keeping the newest even when larger. Within that total the host's
++  lower `M2V_IDLE_LONG_MIB` also bounds the single-sample targets, oldest freed first, so a burst
++  of window filters cannot displace the expensive multisample target. The idle rule frees the rest (`crate::transient`, test
+   `every_device_keeps_a_lazily_allocated_target_for_the_next_frame`). A multisampled colour target
+   of 16 MiB or more takes the image another texture of its form still holds, once a submission has
+   moved that home, so frames in flight share one: their passes follow each other and none reads what
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+index c4b39dab12e758deb9c2d4a7c362080f469fe977..d1437ee25c93838d39513b558d79c5837fbefb10 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+@@ -533,6 +533,45 @@ mod on_device {
+             assert_eq!(core.transients.counts().0, 0, "{name}: targets left idle");
+             if stands_in && !core.feedback_loop {
+                 assert_eq!(kept, 3, "{name}: each frame takes the last one's target");
++                // Keep the frame's multisample target through a burst of single-sample
++                // filters. Only two of them fit the host's idle budget.
++                use crate::tests::command::on_device::within;
++                let _clock = core.pool.hold_idle_clock();
++                drop(made(1024, 1));
++                within("the frame target returned", || {
++                    core.transients.counts().0 == 1
++                });
++                let frame_bytes = core.transients.counts().1;
++                let filter = || {
++                    let mut td = TextureDescriptor::new(
++                        TextureType::Type2D,
++                        PixelFormat::R32Float,
++                        512,
++                        512,
++                    );
++                    td.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
++                    td.storage_mode = StorageMode::Memoryless;
++                    device.new_texture_for_views(&td).unwrap()
++                };
++                drop(filter());
++                within("the first filter returned", || {
++                    core.transients.counts().0 == 2
++                });
++                let bound = 2 * (core.transients.counts().1 - frame_bytes);
++                core.pool.idle_long.store(bound, Ordering::Relaxed);
++                drop([filter(), filter(), filter(), filter()]);
++                within("the filters returned", || {
++                    device.counters().gauges().releases_waiting == 0
++                });
++                let (count, bytes, taken) = core.transients.counts();
++                assert_eq!(bytes, frame_bytes + bound, "{name}: idle bytes");
++                assert_eq!(count, 3, "{name}: frame and two filters");
++                let _held = (made(1024, 1), filter(), filter());
++                assert_eq!(
++                    core.transients.counts().2,
++                    taken + 3,
++                    "{name}: newest reused"
++                );
+             }
+             println!(
+                 "memoryless kept: {name}: stands in {stands_in}: {kept} of 3 frames took the last \
+diff --git a/crates/metal2vulkan-runtime/src/transient.rs b/crates/metal2vulkan-runtime/src/transient.rs
+index 9b44e44f002dbc2f33955f658aacb8e4e6f47194..04dc8fc022050a44f7e3f6150ff45def4dcadea4 100644
+--- a/crates/metal2vulkan-runtime/src/transient.rs
++++ b/crates/metal2vulkan-runtime/src/transient.rs
+@@ -300,6 +300,17 @@ impl Targets {
+         if committed == 0 {
+             return false;
+         }
++        // A stream of small single-sample attachments of different sizes can fill the
++        // entire cache. Honour the host's lower bound for these without evicting the
++        // multisample image a frame needs again (its first descriptor write is costly).
++        let single = form.samples == vk::SampleCountFlags::TYPE_1;
++        let bound = core
++            .pool
++            .idle_long
++            .load(std::sync::atomic::Ordering::Relaxed);
++        if single && committed > bound && bound < IDLE_BYTES {
++            return false;
++        }
+         // The gauge counts what textures hold: it rises again where one takes the target.
+         core.counters.fall_by(Gauge::TextureOwnBytes, bytes);
+         let idle_since = core.pool.stamp();
+@@ -314,6 +325,25 @@ impl Targets {
+                 committed,
+                 idle_since,
+             });
++            if single && bound < IDLE_BYTES {
++                let filter = |t: &Target| t.form.samples == vk::SampleCountFlags::TYPE_1;
++                let mut bytes: u64 = state
++                    .idle
++                    .iter()
++                    .filter(|t| filter(t))
++                    .map(|t| t.committed)
++                    .sum();
++                while bytes > bound {
++                    let at = state
++                        .idle
++                        .iter()
++                        .position(filter)
++                        .expect("single-sample bytes");
++                    let oldest = state.idle.remove(at);
++                    bytes -= oldest.committed;
++                    gone.push(oldest);
++                }
++            }
+             let mut bytes: u64 = state.idle.iter().map(|target| target.committed).sum();
+             while bytes > IDLE_BYTES && state.idle.len() > 1 {
+                 let oldest = state.idle.remove(0);
