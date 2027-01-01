@@ -14,7 +14,7 @@ import java.util.List;
 
 /**
  * Pision: with what visionOS starts, and what of it the app keeps. It has one way to show, all around the wearer:
- * a picture for each eye (ikernel's --vision-eyes), of the size VisionStart.ACROSS gives.
+ * a picture for each eye (ikernel's --vision-eyes), of the size Headset.across() gives on the headset in hand.
  *
  * What the visionOS that runs was started with is in a file beside its root, for it may outlive this app process.
  */
@@ -173,12 +173,13 @@ final class VisionMode {
         }
         VisionRestore.starting(home);
         String known = knowsEyes(c) ? prefs(c).getString(EYES, null) : null, held = shown;
-        String eyes = held != null ? held : known != null ? known : XrEyes.NOMINAL;
+        Headset headset = Headset.current();
+        String eyes = held != null ? held : known != null ? known : XrEyes.nominal(headset);
         // Without the file visionOS's calibration keeps its own distance.
         if (known != null) write(home, APART, String.format(java.util.Locale.ROOT, "%.2f", XrEyes.apart(XrEyes.parse(eyes))));
         Log.i(TAG, "visionOS starts with " + (held != null ? "the eyes on show" : known != null
                 ? "the eyes the headset's runtime said" : "the usual eyes: the headset has not said any"));
-        begin(home, new VisionStart(eyes, prefs(c).getInt(EYE_LIMIT, 0), extra));
+        begin(home, new VisionStart(eyes, prefs(c).getInt(EYE_LIMIT, 0), extra, headset.across()));
     }
 
     static void begin(File home, VisionStart s) {

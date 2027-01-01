@@ -42,7 +42,9 @@ public final class VisionAllowActivity extends Activity {
 
     static int[] says(Context c) {
         java.util.List<String> refused = XrActivity.refused(c);
-        return says(refused.contains(XrActivity.HAND_TRACKING), refused.contains(XrActivity.EYE_TRACKING));
+        Headset headset = Headset.current();
+        return says(refused.contains(headset.handPermission()),
+                headset.eyeTracking && refused.contains(headset.eyePermission()));
     }
 
     @Override

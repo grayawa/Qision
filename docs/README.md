@@ -12,6 +12,7 @@
 | [vision/README.md](vision/README.md) | developers | how visionOS runs here, and one note for each subject |
 | [vision/development.md](vision/development.md) | developers | starting and testing by `adb`, options, measuring |
 | [pico/headset.md](pico/headset.md) | developers | what the headset itself offers |
+| [quest3/headset.md](quest3/headset.md) | developers | the Meta Quest 3 adaptation: what differs, how to build it, what is not yet known |
 | [AGENTS.md](../AGENTS.md) | coding agents | rules, code boundaries, commands, traps |
 | [upstream.md](upstream.md) | maintainers | which iDroid release Pision is based on, and how to merge the next |
 

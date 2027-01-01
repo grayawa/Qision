@@ -51,6 +51,7 @@ cc -O1 -Wall -o "$O/wait_test" app/xr/tests/wait_test.c && "$O/wait_test"
 cc -O1 -Wall -o "$O/split_test" app/xr/tests/split_test.c && "$O/split_test"
 cc -O1 -Wall -o "$O/marker_test" app/xr/tests/marker_test.c && "$O/marker_test"
 cc -O1 -Wall -o "$O/slow_test" app/xr/tests/slow_test.c && "$O/slow_test"
+cc -O1 -Wall -o "$O/quest_test" app/xr/tests/quest_test.c && "$O/quest_test"
 cc -std=gnu11 -O1 -Wall -o "$O/directoffertest" tests/host/directoffertest.c && "$O/directoffertest"
 cc -std=gnu11 -O1 -Wall -o "$O/displayslowtest" tests/host/displayslowtest.c && "$O/displayslowtest"
 c++ -std=c++17 -O1 -Wall -o "$O/displayslowwaittest" tests/host/displayslowwaittest.cpp -lpthread && "$O/displayslowwaittest"
@@ -68,6 +69,6 @@ cp "$L/jni/arm64-v8a/libopenxr_loader.so" "$O/"
   echo
 } > "$O/LICENSES.txt"
 rm -f "$O/ray_test" "$O/vision_test" "$O/buttons_test" "$O/sync_test" "$O/wait_test" "$O/split_test" "$O/room_test" "$O/scene_test" "$O/gaze_check_test" \
-  "$O/directoffertest" "$O/marker_test" "$O/hang_test" "$O/slow_test" "$O/displayslowtest" "$O/displayslowwaittest" \
+  "$O/directoffertest" "$O/marker_test" "$O/hang_test" "$O/slow_test" "$O/quest_test" "$O/displayslowtest" "$O/displayslowwaittest" \
   "$O/host_test"
 ls -l "$O"

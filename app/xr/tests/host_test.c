@@ -274,6 +274,19 @@ static void turning(void) {
   }
 }
 
+// A Meta Quest 3's runtime: its name makes the host choose Meta's bindings and refresh rate, and nothing of PICO's.
+static void meta_quest(void) {
+  if (tick == 1) {
+    CHECK(g.runtime_meta && g.has_touch_plus && !g.has_bd_controller);
+    CHECK(world.touch_plus_on);
+    CHECK(fake_profile_suggested("/interaction_profiles/meta/touch_controller_plus"));
+    CHECK(fake_profile_suggested("/interaction_profiles/oculus/touch_controller"));
+    CHECK(!fake_profile_suggested("/interaction_profiles/bytedance/pico4_controller"));
+    CHECK(world.rate_requests == 1 && world.rate_asked > 89.9f && world.rate_asked < 90.1f);
+  }
+  if (tick == 20) stop();
+}
+
 // What the log says of the strip a turn leaves empty: how far the head is from the pose of the picture on
 // show, and how often a picture is shown again. 60 degrees a second, a picture every five XR frames.
 static void measured(void) {
@@ -2448,6 +2461,16 @@ int main(void) {
   world.presence = 1;
   Java_dev_pision_app_XrHost_nativeOfferTracking(&fake_env, NULL, JNI_TRUE);
   session("taken off by the runtime's word, and eyes are seen all the same", doff_with_eyes);
+  // A Meta Quest 3's runtime: name "Oculus OpenXR Runtime", Touch Plus offered, and 72/80/90/120 Hz.
+  world.runtime_name = "Oculus OpenXR Runtime";
+  world.offers_touch_plus = true;
+  world.offers_rates = true;
+  world.rate_count = 4;
+  world.rates[0] = 72, world.rates[1] = 80, world.rates[2] = 90, world.rates[3] = 120;
+  session("a Meta Quest 3's runtime: Touch Plus bindings and 90 Hz", meta_quest);
+  world.runtime_name = NULL;
+  world.offers_touch_plus = world.offers_rates = false;
+  world.rate_count = 0;
   if (failures) return fprintf(stderr, "host_test: %d failed\n", failures), 1;
   puts("host_test: ok");
   return 0;

@@ -33,6 +33,15 @@ final class XrEyes {
         return s.toString();
     }
 
+    /**
+     * The eyes visionOS is started with before the runtime has given the wearer's own: the Space Pro's are its own
+     * view; another headset (the Quest 3) starts with ikernel's neutral 90 degrees each way and 63 mm apart, and takes
+     * the runtime's eyes from the next start on.
+     */
+    static String nominal(Headset headset) {
+        return headset.nominalEyes();
+    }
+
     /** The numbers of an option's text, or null if ikernel would not take it. */
     static float[] parse(String text) {
         if (text == null) return null;

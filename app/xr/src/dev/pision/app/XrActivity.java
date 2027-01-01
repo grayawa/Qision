@@ -36,7 +36,7 @@ import java.util.concurrent.TimeUnit;
 public final class XrActivity extends Activity implements PanelLink.Listener, XrHost.Listener {
     private static final String TAG = "PisionXR";
     private final Handler main = new Handler(Looper.getMainLooper());
-    /** PICO's runtime permissions for eye and hand tracking (both "dangerous"). */
+    /** PICO's runtime permissions for eye and hand tracking (both "dangerous"); Meta's names are in Headset. */
     static final String EYE_TRACKING = "com.picovr.permission.EYE_TRACKING";
     static final String HAND_TRACKING = "com.picovr.permission.HAND_TRACKING";
     private static final String CHECK_GAZE = "check_gaze", SETTINGS = "settings";
@@ -183,10 +183,10 @@ public final class XrActivity extends Activity implements PanelLink.Listener, Xr
     }
 
     private void askThenStart() {
-        // Gaze and pinch want PICO's eye- and hand-tracking permissions, asked here, before the
+        // Gaze and pinch want the runtime's eye- and hand-tracking permissions, asked here, before the
         // session, so the system's prompt is not under an immersive frame loop. Whatever the
         // answer, the session can start: without the eyes the head's direction is the gaze. A page
-        // says so first (VisionAllowActivity).
+        // says so first (VisionAllowActivity). The Quest 3 has no eye tracking and is asked for hands alone.
         java.util.List<String> ask = refused(this);
         if (ask.isEmpty() || VisionAllowActivity.goesOn()) startHost();
         else requestPermissions(ask.toArray(new String[0]), PERMISSIONS);
@@ -206,10 +206,14 @@ public final class XrActivity extends Activity implements PanelLink.Listener, Xr
         finishAndRemoveTask();
     }
 
-    /** Which of the two permissions this headset has are not given. */
+    /** Which of the permissions this headset has are not given. */
     static java.util.List<String> refused(Context c) {
         java.util.List<String> refused = new java.util.ArrayList<>();
-        for (String p : new String[] {EYE_TRACKING, HAND_TRACKING})
+        Headset headset = Headset.current();
+        java.util.List<String> wanted = new java.util.ArrayList<>();
+        if (headset.eyeTracking) wanted.add(headset.eyePermission());
+        wanted.add(headset.handPermission());
+        for (String p : wanted)
             if (defined(c, p) && c.checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) refused.add(p);
         return refused;
     }
@@ -348,7 +352,7 @@ public final class XrActivity extends Activity implements PanelLink.Listener, Xr
             if (entries != null && entries.getInt("enable_mr_safeguard") == 1)
                 Log.w(TAG, "TEST PACKAGE, not for wearing: PICO's MR safety, no boundary");
             else
-                Log.i(TAG, "PICO's VR boundary");
+                Log.i(TAG, Headset.current().boundaryWords());
         } catch (PackageManager.NameNotFoundException e) {
             Log.w(TAG, "no manifest of our own", e);
         }
@@ -357,7 +361,9 @@ public final class XrActivity extends Activity implements PanelLink.Listener, Xr
     private void startHost() {
         if (started || isFinishing()) return;
         saySafety();
-        final boolean eyes = defined(this, EYE_TRACKING) && checkSelfPermission(EYE_TRACKING) == PackageManager.PERMISSION_GRANTED;
+        final Headset headset = Headset.current();
+        final boolean eyes = headset.eyeTracking && defined(this, headset.eyePermission())
+                && checkSelfPermission(headset.eyePermission()) == PackageManager.PERMISSION_GRANTED;
         Log.i(TAG, "eye tracking permission " + (eyes ? "granted" : "not granted"));
         trials(getIntent());
         XrHost.markerAble(new java.io.File(getFilesDir(), "xr-marker").exists());  // a developer's: no setting shows it

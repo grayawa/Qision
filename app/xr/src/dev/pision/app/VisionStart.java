@@ -22,9 +22,10 @@ final class VisionStart {
     private final List<String> extra;
 
     /**
-     * The pixels across of each eye's picture: the one place that says how large visionOS draws. It is the most that
-     * keeps its pace on the headset (docs/vision/picture.md); 2592 is what PICO recommends. A developer's
-     * --panel in ikernel.args wins.
+     * The pixels across of each eye's picture on the PICO Space Pro: the one place that says how large visionOS draws.
+     * It is the most that keeps its pace on the headset (docs/vision/picture.md); 2592 is what PICO recommends.
+     * Headset.across() gives another headset's default (the Quest 3's is in Headset.java). A developer's --panel in
+     * ikernel.args wins.
      */
     static final int ACROSS = 2016;
 
@@ -33,9 +34,17 @@ final class VisionStart {
      * extra: ikernel.args.
      */
     VisionStart(String eyes, int recommended, List<String> extra) {
+        this(eyes, recommended, extra, ACROSS);
+    }
+
+    /**
+     * across: the most pixels across for one eye on this headset (Headset.across()). recommended: the runtime's, which
+     * still caps it.
+     */
+    VisionStart(String eyes, int recommended, List<String> extra, int across) {
         this.extra = new ArrayList<>(extra);
         options = Collections.unmodifiableList(Arrays.asList(
-                XrEyes.PANEL, XrEyes.panel(eyes, ACROSS, recommended), XrEyes.OPTION, eyes));
+                XrEyes.PANEL, XrEyes.panel(eyes, across, recommended), XrEyes.OPTION, eyes));
     }
 
     /** What visionOS draws for: the eyes' text, or null for one picture. */

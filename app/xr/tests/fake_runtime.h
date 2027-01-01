@@ -157,6 +157,14 @@ static struct {
   int colour_space, colours_told;  // what the runtime was told last, and how often
   int presence;  // XR_EXT_user_presence: 0 not offered, 1 it works, 2 offered, and no instance with it
   bool presence_on;
+  // Meta Quest 3's runtime: its name (xrGetInstanceProperties), its Touch Plus profile and its refresh rates.
+  const char* runtime_name;  // NULL: none said
+  bool offers_touch_plus, touch_plus_on;
+  bool offers_rates;
+  float rates[8];
+  uint32_t rate_count;
+  float rate_asked;
+  int rate_requests;
   int64_t gaze_late;  // ns that its samples are older than usual
   int hand_reads, gaze_reads;  // of the joints with their velocities, and of the gaze with its sample's time
   bool joints_apart;  // each joint has its own place, and moves
@@ -174,6 +182,8 @@ static struct {
 static XroomPose world_local(int64_t time) {
   return world.local_changes && time >= world.local_changes ? world.local_next : world.local;
 }
+
+static int fake_profile_count;  // the bindings of the last instance
 
 static void world_event(const void* e, size_t size) { memcpy(&world.events[world.event_count++], e, size); }
 
@@ -485,16 +495,21 @@ XrResult xrPollEvent(XrInstance i, XrEventDataBuffer* e) {
     return XR_SUCCESS;                                         \
   }
 XrResult xrCreateInstance(const XrInstanceCreateInfo* i, XrInstance* out) {
-  world.levels_on = world.presence_on = world.colours_on = false;
+  world.levels_on = world.presence_on = world.colours_on = world.touch_plus_on = false;
+  world.rate_asked = 0, world.rate_requests = 0;
+  fake_profile_count = 0;
   for (uint32_t k = 0; k < i->enabledExtensionCount; ++k) {
     CHECK(strcmp(i->enabledExtensionNames[k], XR_FB_PASSTHROUGH_EXTENSION_NAME) || world.offers_passthrough);
     if (!strcmp(i->enabledExtensionNames[k], XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME)) world.levels_on = true;
     if (!strcmp(i->enabledExtensionNames[k], XR_EXT_USER_PRESENCE_EXTENSION_NAME)) world.presence_on = true;
     if (!strcmp(i->enabledExtensionNames[k], XR_FB_COLOR_SPACE_EXTENSION_NAME)) world.colours_on = true;
+    if (!strcmp(i->enabledExtensionNames[k], "XR_META_touch_controller_plus")) world.touch_plus_on = true;
+    if (!strcmp(i->enabledExtensionNames[k], XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) CHECK(world.offers_rates);
   }
   CHECK(!world.levels_on || world.offers_levels);
   CHECK(!world.colours_on || world.offers_colours);
   CHECK(!world.presence_on || world.presence);
+  CHECK(!world.touch_plus_on || world.offers_touch_plus);
   if (world.presence_on && world.presence == 2) return world.presence_on = false, XR_ERROR_VALIDATION_FAILURE;
   ++world.objects;
   return *out = HANDLE(XrInstance, 1), XR_SUCCESS;
@@ -628,7 +643,9 @@ XrResult xrEnumerateInstanceExtensionProperties(const char* l, uint32_t cap, uin
                          world.offers_colours ? XR_FB_COLOR_SPACE_EXTENSION_NAME : "XR_X_no_colours",
                          world.offers_levels ? XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME : "XR_X_no_levels",
                          world.offers_fade ? XR_KHR_COMPOSITION_LAYER_COLOR_SCALE_BIAS_EXTENSION_NAME : "XR_X_nor_this",
-                         world.presence ? XR_EXT_USER_PRESENCE_EXTENSION_NAME : "XR_X_no_presence"};
+                         world.presence ? XR_EXT_USER_PRESENCE_EXTENSION_NAME : "XR_X_no_presence",
+                         world.offers_touch_plus ? "XR_META_touch_controller_plus" : "XR_X_no_touch_plus",
+                         world.offers_rates ? XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME : "XR_X_no_refresh"};
   *n = sizeof names / sizeof *names;
   for (uint32_t i = 0; i < cap; ++i) strcpy(p[i].extensionName, names[i]);
   return XR_SUCCESS;
@@ -665,7 +682,10 @@ XrResult xrGetActionStatePose(XrSession s, const XrActionStateGetInfo* i, XrActi
 XrResult xrGetCurrentInteractionProfile(XrSession s, XrPath p, XrInteractionProfileState* st) {
   return (void)s, (void)p, (void)st, XR_SUCCESS;
 }
-XrResult xrGetInstanceProperties(XrInstance i, XrInstanceProperties* p) { return (void)i, (void)p, XR_SUCCESS; }
+XrResult xrGetInstanceProperties(XrInstance i, XrInstanceProperties* p) {
+  snprintf(p->runtimeName, sizeof p->runtimeName, "%s", world.runtime_name ? world.runtime_name : "");
+  return (void)i, XR_SUCCESS;
+}
 XrResult xrGetSystem(XrInstance i, const XrSystemGetInfo* n, XrSystemId* y) { return (void)i, (void)n, *y = 1, XR_SUCCESS; }
 XrResult xrGetSystemProperties(XrInstance i, XrSystemId y, XrSystemProperties* p) {
   (void)i, (void)y;
@@ -692,8 +712,20 @@ XrResult xrStringToPath(XrInstance i, const char* s, XrPath* p) {
   while (*s) h = h * 33 + (unsigned char)*s++;
   return *p = h, XR_SUCCESS;
 }
+// The interaction profiles the host suggested bindings for, in order, and the refresh rate it asked for.
+static XrPath fake_profiles[32];
+static bool fake_profile_suggested(const char* name) {
+  XrPath want = 0;
+  xrStringToPath(XR_NULL_HANDLE, name, &want);
+  for (int i = 0; i < fake_profile_count; ++i)
+    if (fake_profiles[i] == want) return true;
+  return false;
+}
 XrResult xrSuggestInteractionProfileBindings(XrInstance i, const XrInteractionProfileSuggestedBinding* b) {
-  return (void)i, (void)b, XR_SUCCESS;
+  (void)i;
+  if (fake_profile_count < (int)(sizeof fake_profiles / sizeof *fake_profiles))
+    fake_profiles[fake_profile_count++] = b->interactionProfile;
+  return XR_SUCCESS;
 }
 
 static XrResult fake_loader(const XrLoaderInitInfoBaseHeaderKHR* i) { return (void)i, XR_SUCCESS; }
@@ -768,6 +800,18 @@ static XrResult fake_set_colour_space(XrSession s, XrColorSpaceFB space) {
   world.colour_space = (int)space;
   return XR_SUCCESS;
 }
+// XR_FB_display_refresh_rate: what the runtime offers, and the one rate the host asked for.
+static XrResult fake_refresh_rates(XrSession s, uint32_t cap, uint32_t* n, float* rates) {
+  CHECK(s && world.offers_rates);
+  *n = world.rate_count;
+  for (uint32_t i = 0; i < cap && i < world.rate_count; ++i) rates[i] = world.rates[i];
+  return XR_SUCCESS;
+}
+static XrResult fake_request_rate(XrSession s, float rate) {
+  CHECK(s && world.offers_rates);
+  world.rate_asked = rate, ++world.rate_requests;
+  return XR_SUCCESS;
+}
 // The runtime speaks of a domain.
 static void world_level(XrPerfSettingsDomainEXT d, XrPerfSettingsSubDomainEXT of, XrPerfSettingsNotificationLevelEXT to) {
   const XrEventDataPerfSettingsEXT e = {XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT, NULL, d, of,
@@ -799,7 +843,9 @@ XrResult xrGetInstanceProcAddr(XrInstance i, const char* name, PFN_xrVoidFunctio
              {"xrPerfSettingsSetPerformanceLevelEXT", (void*)fake_set_level},
              {"xrPassthroughLayerResumeFB", (void*)fake_resume_passthrough_layer},
              {"xrEnumerateColorSpacesFB", (void*)fake_colour_spaces},
-             {"xrSetColorSpaceFB", (void*)fake_set_colour_space}};
+             {"xrSetColorSpaceFB", (void*)fake_set_colour_space},
+             {"xrEnumerateDisplayRefreshRatesFB", (void*)fake_refresh_rates},
+             {"xrRequestDisplayRefreshRateFB", (void*)fake_request_rate}};
   *f = NULL;
   for (size_t k = 0; k < sizeof all / sizeof *all; ++k)
     if (!strcmp(all[k].name, name)) *f = (PFN_xrVoidFunction)all[k].f;

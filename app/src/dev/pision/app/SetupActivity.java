@@ -301,6 +301,7 @@ public final class SetupActivity extends Activity {
                 case NO_OPENXR: item(R.string.headset_openxr, getString(R.string.headset_no_openxr), color); break;
                 case OTHER_MAKER: item(R.string.headset_item, getString(R.string.headset_other_maker, check.name), color); break;
                 case OTHER_PICO: item(R.string.headset_item, getString(R.string.headset_other_pico, check.name), color); break;
+                case OTHER_META: item(R.string.headset_item, getString(R.string.headset_other_meta, check.name), color); break;
                 case OLD_SYSTEM: item(R.string.headset_system, getString(R.string.headset_old_system, check.system), color); break;
                 case LITTLE_MEMORY: item(R.string.device_memory, getString(R.string.headset_little_memory, memory), color); break;
             }
@@ -696,8 +697,8 @@ public final class SetupActivity extends Activity {
 
     private void background() {
         // Pision: a PICO's settings and words; whether its two buttons lead there is not tried yet, so the
-        // computer's way stands below them from the start.
-        boolean pico = vision();
+        // computer's way stands below them from the start. A Quest 3 takes the generic Android steps below.
+        boolean pico = vision() && Headset.current().pico();
         title.setText(words(getText(pico ? R.string.pico_limit_title : R.string.background_title)));
         text(body, getString(pico ? R.string.pico_limit_body : R.string.background_body), 16, WHITE);
 

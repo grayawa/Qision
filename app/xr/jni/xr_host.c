@@ -58,6 +58,7 @@
 #include "xr_recentre.h"
 #include "xr_hang.h"
 #include "xr_gaze_check.h"
+#include "xr_quest.h"
 
 #define TAG "PisionXR"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -466,6 +467,8 @@ static struct {
   jmethodID on_picture;
   XrSpace local, view;
   bool has_bd_controller, has_hand_interaction, has_refresh_rate, has_timespec;
+  // Meta's runtime (Horizon OS on a Quest 3): its controllers and its refresh rates. A PICO leaves both false.
+  bool runtime_meta, has_touch_plus;
   bool has_eye_gaze, has_hand_tracking;  // the extensions, enabled
   bool has_color_scale;
   struct Xperf perf;
@@ -749,6 +752,10 @@ static bool create_instance(JNIEnv* env) {
     want[count++] = XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME;
   if ((g.has_hand_tracking = has_extension(props, n, XR_EXT_HAND_TRACKING_EXTENSION_NAME)))
     want[count++] = XR_EXT_HAND_TRACKING_EXTENSION_NAME;
+  // Meta's own Touch Plus profile (Quest 3's controllers): enabled where offered, so that look-and-click works with
+  // a controller beside the hands. PICO's runtime does not offer it and nothing changes there.
+  if ((g.has_touch_plus = has_extension(props, n, "XR_META_touch_controller_plus")))
+    want[count++] = "XR_META_touch_controller_plus";
   g.has_presence = has_extension(props, n, XR_EXT_USER_PRESENCE_EXTENSION_NAME);
   if (g.has_presence) want[count++] = XR_EXT_USER_PRESENCE_EXTENSION_NAME;  // the last of our own
   free(props);
@@ -775,6 +782,7 @@ static bool create_instance(JNIEnv* env) {
   xrGetInstanceProperties(g.instance, &ip);
   LOGI("runtime: %s %u.%u.%u", ip.runtimeName, XR_VERSION_MAJOR(ip.runtimeVersion),
        XR_VERSION_MINOR(ip.runtimeVersion), XR_VERSION_PATCH(ip.runtimeVersion));
+  g.runtime_meta = xq_runtime_meta(ip.runtimeName);
   if (g.has_timespec) {
     xrGetInstanceProcAddr(g.instance, "xrConvertTimeToTimespecTimeKHR", (PFN_xrVoidFunction*)&g.to_timespec);
     xrGetInstanceProcAddr(g.instance, "xrConvertTimespecTimeToTimeKHR", (PFN_xrVoidFunction*)&g.from_timespec);
@@ -1003,6 +1011,10 @@ static bool create_actions(void) {
   } profiles[] = {
       {"/interaction_profiles/khr/simple_controller", true, "select/click", true},
       {"/interaction_profiles/bytedance/pico4_controller", g.has_bd_controller, "trigger/value", true},
+      // Meta Quest 3's Touch Plus, by its own profile where the runtime offers it, and by the Oculus Touch profile
+      // every Meta runtime still accepts. The menu button on the left controller stays "exit" to the 2D panel.
+      {"/interaction_profiles/meta/touch_controller_plus", g.has_touch_plus, "trigger/value", true},
+      {"/interaction_profiles/oculus/touch_controller", g.runtime_meta, "trigger/value", true},
       {"/interaction_profiles/ext/hand_interaction_ext", g.has_hand_interaction, "pinch_ext/value", false},
   };
   for (size_t p = 0; p < sizeof profiles / sizeof *profiles; ++p) {
@@ -1105,9 +1117,8 @@ static bool create_session(void) {
     uint32_t nr = 0;
     float list[16];
     if (rates && rates(g.session, 16, &nr, list) == XR_SUCCESS && nr) {
-      float best = 0;
-      for (uint32_t i = 0; i < nr; ++i)
-        if (list[i] > best) best = list[i];
+      // The highest rate offered; on Meta's Quest 3 at most 90 Hz (xr_quest.h). PICO is left as it was.
+      const float best = xq_refresh_rate(list, nr, g.runtime_meta);
       XrResult r = request ? request(g.session, best) : XR_ERROR_FUNCTION_UNSUPPORTED;
       char offered[128] = "";
       for (uint32_t i = 0; i < nr; ++i)

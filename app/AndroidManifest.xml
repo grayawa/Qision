@@ -48,6 +48,11 @@
     <!-- Gaze and pinch in space: PICO's own runtime permissions, asked by XrActivity. -->
     <uses-permission android:name="com.picovr.permission.EYE_TRACKING" />
     <uses-permission android:name="com.picovr.permission.HAND_TRACKING" />
+    <!-- Meta Quest 3 (Horizon OS): the runtime's hand-tracking permission and the features it checks. The Quest 3 has
+         no eye tracking, so none is declared or asked for; XrActivity picks the names by the headset in hand. -->
+    <uses-permission android:name="com.oculus.permission.HAND_TRACKING" />
+    <uses-feature android:name="oculus.software.handtracking" android:required="false" />
+    <uses-feature android:name="com.oculus.feature.PASSTHROUGH" android:required="false" />
 
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
@@ -72,6 +77,12 @@
              declare them (app/xr; ignored elsewhere). -->
         <meta-data android:name="handtracking" android:value="1" />
         <meta-data android:name="picovr.software.eye_tracking" android:value="1" />
+        <!-- Pision: Meta's switches, ignored on PICO. supportedDevices names the Quest 3 alone; focusaware lets the
+             runtime tell the host when its menu takes the front (xr_slow.h); hand tracking V2 lets the app start
+             without controllers (docs/quest3/headset.md). -->
+        <meta-data android:name="com.oculus.supportedDevices" android:value="quest3" />
+        <meta-data android:name="com.oculus.vr.focusaware" android:value="true" />
+        <meta-data android:name="com.oculus.handtracking.version" android:value="V2.0" />
         <!-- Pision: nothing here on safety, so PICO gives its VR boundary. scripts/build-apk.sh adds
              enable_mr_safeguard for tests nobody wears (docs/vision/full-vr.md). -->
         <!-- The window of the guests before visionOS. Pision opens XrActivity, below; this one goes on there
@@ -96,7 +107,7 @@
             android:screenOrientation="portrait" />
         <!-- Pision: what the launcher opens, visionOS all around the wearer: an immersive OpenXR activity
              in a task of its own (app/xr). PICO opens an activity immersively by its own meta-data and
-             categories. -->
+             categories; Quest by com.oculus.intent.category.VR in the filter below. -->
         <activity
             android:name=".XrActivity"
             android:exported="true"
@@ -114,6 +125,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" />
                 <category android:name="com.picovr.intent.category.VR" />
+                <category android:name="com.oculus.intent.category.VR" />
             </intent-filter>
         </activity>
         <!-- Pision: apps from outside for visionOS, and the way to the wearer's settings: a plain page (app/xr) that

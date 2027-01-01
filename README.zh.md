@@ -5,7 +5,7 @@
 <h1 align="center">Pision</h1>
 
 <p align="center">
-  在 PICO Space Pro 上原生运行 visionOS。<br>
+  在 PICO Space Pro 上原生运行 visionOS，并已适配 Meta Quest 3。<br>
   不用 root，不用刷机，不模拟 CPU。
 </p>
 
@@ -36,10 +36,15 @@ Pision 是一个基于 [iDroid](https://github.com/tiann/iDroid) 开发的 Andro
 
 | | |
 | --- | --- |
-| 头显 | PICO Space Pro，其他设备不支持 |
+| 头显 | PICO Space Pro；Meta Quest 3（源码已适配，尚未在头显上实测） |
 | 系统 | PICO OS 6.3.3 或更新 |
 | 存储 | 40 GB 可用空间，装好后占约 21 GB |
 | 固件 | visionOS 27.3（24N311），下载约 12.5 GB |
+
+### Meta Quest 3
+
+本仓库已针对 Meta Quest 3（Horizon OS）做了适配：启动类别、手势追踪权限、Touch Plus 手柄绑定、刷新率上限 90 Hz，以及针对 8 GB 内存的较小初始画面。Quest 3 没有眼动追踪，因此由头部指向、手势捏合选择。相关改动已由主机端测试检查；尚未构建发行包，也尚未在 Quest 3 上实际运行。改动内容、构建方法和首次启动需要验证的事项见
+[docs/quest3/headset.md](docs/quest3/headset.md)。
 
 ## 安装
 

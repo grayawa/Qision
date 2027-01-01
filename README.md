@@ -5,7 +5,7 @@
 <h1 align="center">Pision</h1>
 
 <p align="center">
-  Runs visionOS natively on the PICO Space Pro.<br>
+  Runs visionOS natively on the PICO Space Pro, with an adaptation for the Meta Quest 3.<br>
   No root, no flashing, no CPU emulation.
 </p>
 
@@ -41,10 +41,18 @@ The App Store, iCloud, push notifications, the microphone, external keyboards an
 
 | | |
 | --- | --- |
-| Headset | PICO Space Pro; other devices are not supported |
+| Headset | PICO Space Pro; Meta Quest 3 (adapted from source here, not yet tried on a headset) |
 | System | PICO OS 6.3.3 or later |
 | Storage | 40 GB free; about 21 GB in use after installation |
 | Firmware | visionOS 27.3 (24N311), a download of about 12.5 GB |
+
+### Meta Quest 3
+
+This tree adapts Pision for the Meta Quest 3 (Horizon OS): its launch category, its hand-tracking permission, its
+Touch Plus controllers, a 90 Hz cap and a smaller starting picture for its 8 GB. The Quest 3 has no eye tracking, so
+the head points and a hand's pinch selects. The changes are checked by the host tests; no release has been built or
+run on a Quest 3 yet. What was changed, how to build it and what a first start has to establish is in
+[docs/quest3/headset.md](docs/quest3/headset.md).
 
 ## Installation
 
