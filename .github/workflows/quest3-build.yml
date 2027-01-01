@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Builds Pision for the Meta Quest 3 from this tree on GitHub's xcode-27 arm64 image: Xcode 27.3 with the visionOS 27.3
+# SDK, Go 1.26, Rust with rustup, JDK 21, Android SDK 37 and NDK 29 are there. Nothing of Apple's firmware is downloaded or
+# needed; the output is a developer package (dev.pision.panel) that installs on a headset with USB debugging.
+#
+# The steps follow docs/dev-setup.md, "All parts, in order". The first run downloads the GPU sources, builds them,
+# downloads the Metal toolchain and Rust's Android target, so it can take well over an hour. Every action is pinned by
+# its commit. Manual runs: Actions -> "Quest 3 build" -> Run workflow, or `gh workflow run quest3-build.yml`.
+name: Quest 3 build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/quest3]
+
+concurrency:
+  group: quest3-build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select Xcode 27.3, Metal toolchain and Android NDK 29
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_27.3.app
+          xcodebuild -version
+          xcrun --sdk xros --show-sdk-path
+          # The Metal toolchain has been a separate download since Xcode 16; the GPU's guest bundles need it.
+          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk macosx metal --version
+          test -d "$ANDROID_HOME/ndk/29.0.14206865"
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME_21_arm64" >> "$GITHUB_ENV"
+          df -h /
+
+      - name: Tools for Mesa and the GPU build
+        run: |
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          for formula in bison glslang meson; do
+            brew list --versions "$formula" >/dev/null 2>&1 || brew install "$formula"
+          done
+          [ -x /opt/homebrew/opt/go@1.26/bin/go ] || brew install go@1.26
+          python3 -m venv "$HOME/.local/share/pision-mesa-venv"
+          "$HOME/.local/share/pision-mesa-venv/bin/pip" install --quiet --upgrade pip mako packaging pyyaml
+          echo "/opt/homebrew/opt/go@1.26/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/share/pision-mesa-venv/bin" >> "$GITHUB_PATH"
+          export PATH="/opt/homebrew/opt/go@1.26/bin:/opt/homebrew/opt/bison/bin:$HOME/.local/share/pision-mesa-venv/bin:$PATH"
+          go version
+          meson --version
+          glslangValidator --version | head -1
+          bison --version | head -1
+
+      - name: Java checks of the headset adaptation
+        run: scripts/test-java.sh HeadsetTest HeadsetCheckTest VisionStartTest XrEyesTest VisionAllowTest
+
+      - name: GPU sources (reims-vgpu, metal2vulkan, libadrenotools, Mesa, PanVK)
+        run: scripts/gpu-sources.sh
+
+      - name: Rust target for the GPU library
+        run: |
+          set -euo pipefail
+          cd work/src/reims-vgpu
+          rustup target add aarch64-linux-android
+
+      - name: GPU library, Metal bundles and gpu-host
+        run: scripts/build-gpu.sh
+
+      - name: Vulkan adapter and Turnip driver
+        env:
+          PANVK: none
+        run: scripts/build-gpu.sh driver
+
+      - name: ikernel
+        run: scripts/build.sh
+
+      - name: OpenXR host and its tests
+        run: scripts/build-xr.sh
+
+      - name: Guest programs inside visionOS
+        run: |
+          set -euo pipefail
+          scripts/build-audio.sh
+          scripts/build-dns.sh
+          scripts/build-arkit.sh
+          scripts/build-vision-installer.sh
+          scripts/build-vision-apps.sh
+
+      - name: Android app (APK)
+        run: scripts/build-apk.sh
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pision-quest3-debug-apk
+          path: build/apk/idroid.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build logs when a step failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quest3-build-logs
+          path: |
+            build/**/*.log
+            build/**/*.txt
+          if-no-files-found: warn
+          retention-days: 7
