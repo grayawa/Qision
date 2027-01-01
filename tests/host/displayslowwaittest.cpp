@@ -20,6 +20,15 @@ using Clock = std::chrono::steady_clock;
 static double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 static void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
+#ifdef __APPLE__
+// macOS coalesces timers, and a shared CI runner may hold a woken thread past its deadline: on GitHub's xcode-27 image
+// a 200 ms wait took 214 to 276 ms and a 100 ms wait 105 to 174 ms in ten runs. The waits must still happen and stay
+// bounded; only the overshoot beyond the nominal deadline is allowed for.
+constexpr double kLateMs = 100;
+#else
+constexpr double kLateMs = 0;
+#endif
+
 int main() {
   DisplaySlowPace pace;
   // No word: no present waits.
@@ -35,7 +44,7 @@ int main() {
   const double first = ms_since(t);  // what was left of the 200 ms since the last present above
   CHECK(pace.wait());
   const double second = ms_since(t) - first;
-  CHECK(first > 150 && first < 260 && second > 190 && second < 260);
+  CHECK(first > 150 && first < 260 + kLateMs && second > 190 && second < 260 + kLateMs);
 
   // The full pace is said while a present waits: it goes on at once. How long that took is printed: it is the host's
   // part of the time until visionOS has its pace again.
@@ -78,7 +87,7 @@ int main() {
   t = Clock::now();
   CHECK(pace.wait());
   const double ended = ms_since(t);
-  CHECK(ended > 80 && ended < 160);
+  CHECK(ended > 80 && ended < 160 + kLateMs);
   CHECK(!pace.wait());
 
   if (failures) return 1;
