@@ -597,6 +597,15 @@ public final class SetupActivity extends Activity {
     private void askGpu() {
         if (gpuFor != Device.current(this) && !probing) gpu = null;
         if (gpu != null || probing) return;
+        // Pision on Quest 3: starting the GPU host for this probe touches Qualcomm's system Vulkan driver, and in two
+        // captured runs Horizon OS froze a few seconds later while the VR shell loaded its environment, before any
+        // firmware was unpacked (docs/quest3/headset.md, "Setup and the GPU probe"). Do not probe on the Quest 3; the
+        // driver is tried for real when visionOS starts. The Space Pro keeps its probe.
+        if (Headset.current() == Headset.META_QUEST_3) {
+            gpu = Gpu.Probe.YES;
+            gpuFor = Device.current(this);
+            return;
+        }
         probing = true;
         final android.content.Context app = getApplicationContext();
         final Device asked = Device.current(this);

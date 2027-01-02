@@ -108,6 +108,23 @@ starting picture. The GPU floors are the ones in [gpu/README.md](../../gpu/READM
 Select with a tracked hand's pinch while looking with the head, or point a controller and pull its trigger. The left
 controller's menu button is "back to the 2D panel". The right controller's system button belongs to Horizon OS.
 
+## Setup and the GPU probe
+
+On the Quest 3 used for bring-up (Horizon OS, Android 14, build `UP1A.231005.007.A1`, 7,943,084 kB of `MemTotal`) the
+system froze twice when `SetupActivity` opened and ran its GPU check, before any firmware was unpacked:
+
+- `libgpuhost.so` started at 12:21:33.105 and loaded `/vendor/lib64/hw/vulkan.adreno.so` (AdrenoVK 0837.0.9, API 1.4.0)
+  through the `AUTO`/system attempt. It exited around 12:21:34. `MemAvailable` stayed between 2.5 and 3.0 GiB, Pision's
+  RSS was 130 to 132 MiB, and `libfwprep.so` never appeared; `files/vision/fwprep.log` stayed 0 bytes from 10:39.
+- No `lmkd`/OOM, `Watchdog` or kernel panic text was logged. `logcat` and `dmesg -w` both stopped abruptly (12:21:36.618
+  and kernel uptime 1762.1 s) while VRShell was loading its home environment after the setup panel replaced the
+  immersive activity. The device came back with boot reason `reboot` (an earlier captured freeze ended the same way
+  right after `MrVisionManager pause.`).
+
+`SetupActivity.askGpu()` therefore treats the GPU as usable on the Quest 3 without starting `gpu-host`; PICO keeps its
+probe. The driver is still chosen and tried for real when visionOS starts. This is a workaround to let installation be
+reached, not a diagnosis of the system freeze.
+
 ## What is not yet known
 
 These are the things a first run on a Quest 3 has to establish; none is claimed as working:
